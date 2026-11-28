@@ -132,7 +132,8 @@ static void t_narrow_rect(void)
 {
    static const uint32_t dims[] = { 1, 2, 3, 5, 7, 13, 17, 31, 33, 37, 63, 65, 67 }, offs[] = { 0, 1, 2, 3, 5, 64, 65, 4, 68 };
    static const uint32_t bpts[] = { 1, 2, 4 }, extra[] = { 0, 1, 3 };
-   const size_t N = 1 << 16;
+   /* The largest destination slice is 320 * 74 = 23680 bytes; leave 896 guard bytes. */
+   const size_t N = 24 * 1024;
    uint8_t *a = mk(N, 1), *b = mk(N, 99), *e = malloc(N);
    /* Include high offset bits: a 256-byte pitch must not alias row zero. */
    for (size_t i = 0; i < N; i++) a[i] = (uint8_t)(i * 31 + (i >> 8) * 17 + 1);

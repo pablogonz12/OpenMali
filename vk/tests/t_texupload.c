@@ -788,10 +788,11 @@ rect_push(struct push *p, const float r[4], uint32_t w, uint32_t h)
  * resolve, 4x S8 stencilLoadOp LOAD of what the previous pass stored, stencil-then-cover; run twice after a stencil-clearing pass.
  * MS_ICON_SCLEAR: the zink shape without the threaded context: the stencil is first dirtied by a draw, then cleared inside the pass
  * (vkCmdClearAttachments, zink clear_in_rp), stencil-then-cover, colour STORE and a separate vkCmdResolveImage. */
-enum { MS_PATTERN, MS_PATTERN_CMD, MS_EDGE, MS_EDGE_CMD, MS_LOAD, MS_STENCIL, MS_AREA, MS_DISCARD, MS_ICON_SLOAD, MS_ICON_SCLEAR, MS_NMODES };
+enum { MS_PATTERN, MS_PATTERN_CMD, MS_EDGE, MS_EDGE_CMD, MS_LOAD, MS_STENCIL, MS_AREA, MS_DISCARD, MS_ICON_SLOAD,
+       MS_ICON_SCLEAR, MS_ICON_SCLEAR_AVG, MS_NMODES };
 static const char *const ms_names[] = { "pattern-resolve", "pattern-cmdresolve", "edge-resolve", "edge-cmdresolve", "load-resolve",
                                         "stencil-cover", "subarea-resolve", "pattern-resolve-discard",
-                                        "icon-sload", "icon-sclear" };
+                                        "icon-sload", "icon-sclear", "icon-sclear-average" };
 
 static void
 t_msaa(void)
@@ -822,7 +823,8 @@ t_msaa(void)
       VkPipeline p_set = sfmt ? make_pipe_s(m_vs, m_gen, f->f, false, S4, 3, sfmt) : VK_NULL_HANDLE;
       for (unsigned s = 0; s < sizeof sz / sizeof sz[0]; s++)
          for (int mode = 0; mode < MS_NMODES; mode++) {
-            const bool stm = mode == MS_STENCIL || mode == MS_ICON_SLOAD || mode == MS_ICON_SCLEAR;
+            const bool sclear = mode == MS_ICON_SCLEAR || mode == MS_ICON_SCLEAR_AVG;
+            const bool stm = mode == MS_STENCIL || mode == MS_ICON_SLOAD || sclear;
             if (stm && !sfmt) continue;
             if (!pp.limits.standardSampleLocations && (stm || mode == MS_EDGE || mode == MS_EDGE_CMD)) continue;
             const uint32_t w = sz[s][0], h = sz[s][1];
@@ -863,7 +865,7 @@ t_msaa(void)
                                    .colorAttachmentCount = 1, .pColorAttachments = &att, .pStencilAttachment = st.i ? &satt : NULL,
                                    .pDepthAttachment = st.i && sfmt != VK_FORMAT_S8_UINT ? &satt : NULL };
             VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 };
-            if (mode == MS_ICON_SLOAD || mode == MS_ICON_SCLEAR) {
+            if (mode == MS_ICON_SLOAD || sclear) {
                /* an earlier pass leaves junk in the stencil: INVERT over the whole attachment (0xff everywhere) */
                CmdBeginRendering(cb, &ri);
                CmdSetViewport(cb, 0, 1, &vp);
@@ -888,7 +890,8 @@ t_msaa(void)
                }
             }
             /* outer / inner rectangles on half pixels: the "disc with a knocked-out letter" of a footer glyph */
-            const float outer[4] = { (float)(w / 8) + .5f, (float)(h / 8) + .5f, (float)(w - w / 8) - .5f, (float)(h - h / 8) - .5f };
+            float outer[4] = { (float)(w / 8) + .5f, (float)(h / 8) + .5f, (float)(w - w / 8) - .5f, (float)(h - h / 8) - .5f };
+            if (mode == MS_ICON_SLOAD && outer[0] < 1.0f) outer[0] = 1.0f; /* reserve column 0 for the marker */
             const float inner[4] = { (float)(w / 3) + .5f, (float)(h / 3), (float)(w - w / 3), (float)(h - h / 3) - .5f };
             const unsigned npass = mode == MS_ICON_SLOAD ? 2 : 1;
             for (unsigned pass = 0; pass < npass; pass++) {
@@ -904,7 +907,7 @@ t_msaa(void)
                rect_push(&pc, outer, w, h);
                draw(p_draw, pc);
             } else {
-               if (mode == MS_ICON_SCLEAR) {
+               if (sclear) {
                   /* Establish 0xff independently of LOAD; the in-pass clear must remove it. */
                   draw(p_set, (struct push){ .a = { 255, 1, 127, 0 }, .rect = { -1, -1, 1, 1 } });
                   VkClearAttachment ca = { .aspectMask = saspect };
@@ -912,10 +915,13 @@ t_msaa(void)
                   VkClearRect cr = { .rect = area, .layerCount = 1 };
                   CmdClearAttachments(cb, 1, &ca, 1, &cr);
                }
-               rect_push(&pc, outer, w, h);
-               draw(p_st, pc);
-               rect_push(&pc, inner, w, h);
-               draw(p_st, pc);
+               if (mode != MS_ICON_SCLEAR_AVG) {
+                  rect_push(&pc, outer, w, h);
+                  draw(p_st, pc);
+                  rect_push(&pc, inner, w, h);
+                  draw(p_st, pc);
+               }
+               /* The average-control mode covers immediately: any uncleared sample writes white. */
                pc.rect[0] = pc.rect[1] = -1; pc.rect[2] = pc.rect[3] = 1;
                if (mode == MS_ICON_SLOAD && !pass) {
                   /* Preserve the corner marker across the first cover and STORE. */
@@ -957,6 +963,7 @@ t_msaa(void)
                   unsigned cov = 0;
                   if (mode == MS_EDGE || mode == MS_EDGE_CMD) cov = __builtin_popcount(cover_mask(x, y, outer));
                   if (stm) cov = __builtin_popcount(cover_mask(x, y, outer) ^ cover_mask(x, y, inner));
+                  if (mode == MS_ICON_SCLEAR_AVG) cov = 0;
                   if (mode == MS_ICON_SLOAD && x == 0 && y == 0) cov = 4;
                   for (unsigned c = 0; c < f->nc; c++) {
                      unsigned byte = f->f == VK_FORMAT_B8G8R8A8_UNORM && c != 1 && c != 3 ? 2 - c : c;
@@ -972,18 +979,11 @@ t_msaa(void)
                   uint8_t want[4];
                   expect_sample(f, m + ((size_t)y * w + x) * f->bs, false, want);
                   const uint8_t *got = rb.p + ((size_t)y * w + x) * 4;
-                  /* Explicit normalized resolves may select a sample rather than average. */
+                  /* Explicit normalized resolves may use implementation-defined weights: only uniform pixels have a portable oracle. */
                   if (cmdres && (mode == MS_EDGE_CMD || mode == MS_ICON_SCLEAR)) {
-                     uint8_t zero[4] = {0}, full[4] = {255, 255, 255, 255}, wz[4], wf[4];
-                     expect_sample(f, zero, false, wz); expect_sample(f, full, false, wf);
                      unsigned mask = cover_mask(x, y, outer);
                      if (stm) mask ^= cover_mask(x, y, inner);
-                     bool z = true, one_sample = true;
-                     for (unsigned c = 0; c < 4; c++) {
-                        z &= abs((int)got[c] - wz[c]) <= 1;
-                        one_sample &= abs((int)got[c] - wf[c]) <= 1;
-                     }
-                     if ((mask != 15 && z) || (mask != 0 && one_sample)) memcpy(want, got, 4);
+                     if (mask != 0 && mask != 15) continue;
                   }
                   cmp_px(&d, x, y, got, want, 4, 1);
                }
