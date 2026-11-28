@@ -193,7 +193,7 @@ module(const uint32_t *code, size_t bytes)
    return m;
 }
 
-/* stencil: 0 none, 1 "stencil" pass (INVERT, colour writes off), 2 "cover" pass (NOT_EQUAL 0, zero it, write colour) */
+/* stencil: 0 none, 1 INVERT, 2 cover (NOT_EQUAL 0, zero it), 3 REPLACE with 0xff. */
 static VkPipeline
 make_pipe_s(VkShaderModule vs, VkShaderModule fs, VkFormat fmt, bool blend, VkSampleCountFlagBits samples, int stencil, VkFormat sfmt)
 {
@@ -205,7 +205,7 @@ make_pipe_s(VkShaderModule vs, VkShaderModule fs, VkFormat fmt, bool blend, VkSa
    VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1.0f };
    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = samples };
-   VkPipelineColorBlendAttachmentState ba = { .colorWriteMask = stencil == 1 ? 0 : 0xf, .blendEnable = blend,
+   VkPipelineColorBlendAttachmentState ba = { .colorWriteMask = stencil == 1 || stencil == 3 ? 0 : 0xf, .blendEnable = blend,
       .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE, .colorBlendOp = VK_BLEND_OP_ADD,
       .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .alphaBlendOp = VK_BLEND_OP_ADD };
    VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
@@ -213,9 +213,10 @@ make_pipe_s(VkShaderModule vs, VkShaderModule fs, VkFormat fmt, bool blend, VkSa
    VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dy };
    VkPipelineRenderingCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt,
       .depthAttachmentFormat = sfmt == VK_FORMAT_S8_UINT ? VK_FORMAT_UNDEFINED : sfmt, .stencilAttachmentFormat = sfmt };
-   VkStencilOpState so = { .failOp = VK_STENCIL_OP_KEEP, .passOp = stencil == 1 ? VK_STENCIL_OP_INVERT : VK_STENCIL_OP_ZERO,
-      .depthFailOp = VK_STENCIL_OP_KEEP, .compareOp = stencil == 1 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_NOT_EQUAL,
-      .compareMask = 0xff, .writeMask = 0xff, .reference = 0 };
+   VkStencilOpState so = { .failOp = VK_STENCIL_OP_KEEP, .passOp = stencil == 1 ? VK_STENCIL_OP_INVERT :
+         stencil == 3 ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_ZERO,
+      .depthFailOp = VK_STENCIL_OP_KEEP, .compareOp = stencil == 2 ? VK_COMPARE_OP_NOT_EQUAL : VK_COMPARE_OP_ALWAYS,
+      .compareMask = 0xff, .writeMask = 0xff, .reference = stencil == 3 ? 255 : 0 };
    VkPipelineDepthStencilStateCreateInfo dss = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
       .stencilTestEnable = stencil != 0, .front = so, .back = so };
    VkGraphicsPipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2, .pStages = st,
@@ -809,6 +810,8 @@ t_msaa(void)
       printf("SKIP msaa: 4x not advertised\n");
       return;
    }
+   if (!pp.limits.standardSampleLocations)
+      printf("SKIP msaa edge/stencil coverage: standard sample locations not advertised\n");
    for (unsigned fi = 0; fi < 4; fi++) {
       const struct fmt *f = &fmts[fi];
       const VkSampleCountFlagBits S4 = VK_SAMPLE_COUNT_4_BIT;
@@ -816,10 +819,12 @@ t_msaa(void)
       VkPipeline p_blend = make_pipe_s(m_vs, m_gen, f->f, true, S4, 0, VK_FORMAT_UNDEFINED);
       VkPipeline p_st = sfmt ? make_pipe_s(m_vs, m_gen, f->f, false, S4, 1, sfmt) : VK_NULL_HANDLE;
       VkPipeline p_cv = sfmt ? make_pipe_s(m_vs, m_gen, f->f, false, S4, 2, sfmt) : VK_NULL_HANDLE;
+      VkPipeline p_set = sfmt ? make_pipe_s(m_vs, m_gen, f->f, false, S4, 3, sfmt) : VK_NULL_HANDLE;
       for (unsigned s = 0; s < sizeof sz / sizeof sz[0]; s++)
          for (int mode = 0; mode < MS_NMODES; mode++) {
             const bool stm = mode == MS_STENCIL || mode == MS_ICON_SLOAD || mode == MS_ICON_SCLEAR;
             if (stm && !sfmt) continue;
+            if (!pp.limits.standardSampleLocations && (stm || mode == MS_EDGE || mode == MS_EDGE_CMD)) continue;
             const uint32_t w = sz[s][0], h = sz[s][1];
             struct img ms = make_img_s(f->f, w, h, 1, S4, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
             struct img one = make_img(f->f, w, h, 1, true), st = { 0 };
@@ -871,6 +876,12 @@ t_msaa(void)
                   /* the stencil-clearing pass Skia's atlas starts with, then the icon passes LOAD what it stored */
                   satt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                   CmdBeginRendering(cb, &ri);
+                  CmdSetViewport(cb, 0, 1, &vp);
+                  CmdSetScissor(cb, 0, 1, &area);
+                  struct push marker = { .a = { 255, 1, 127, 0 } };
+                  const float corner[4] = { 0, 0, 1, 1 };
+                  rect_push(&marker, corner, w, h);
+                  draw(p_st, marker); /* a marker outside the glyph must survive both LOADs */
                   CmdEndRendering(cb);
                   barrier_all();
                   satt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -894,10 +905,8 @@ t_msaa(void)
                draw(p_draw, pc);
             } else {
                if (mode == MS_ICON_SCLEAR) {
-                  /* draws first, so the clear cannot fold into the loadOp (the in-pass vkCmdClearAttachments zink emits); two
-                   * colour-masked INVERTs leave the 0xff junk in place, which a dropped clear would hand to the cover draw */
-                  draw(p_st, (struct push){ .a = { 255, 1, 127, 0 }, .rect = { -1, -1, 1, 1 } });
-                  draw(p_st, (struct push){ .a = { 255, 1, 127, 0 }, .rect = { -1, -1, 1, 1 } });
+                  /* Establish 0xff independently of LOAD; the in-pass clear must remove it. */
+                  draw(p_set, (struct push){ .a = { 255, 1, 127, 0 }, .rect = { -1, -1, 1, 1 } });
                   VkClearAttachment ca = { .aspectMask = saspect };
                   ca.clearValue.depthStencil.depth = 1.0f;
                   VkClearRect cr = { .rect = area, .layerCount = 1 };
@@ -908,6 +917,11 @@ t_msaa(void)
                rect_push(&pc, inner, w, h);
                draw(p_st, pc);
                pc.rect[0] = pc.rect[1] = -1; pc.rect[2] = pc.rect[3] = 1;
+               if (mode == MS_ICON_SLOAD && !pass) {
+                  /* Preserve the corner marker across the first cover and STORE. */
+                  VkRect2D sc = { { 1, 0 }, { w - 1, h } };
+                  CmdSetScissor(cb, 0, 1, &sc);
+               }
                draw(p_cv, pc);
             }
             CmdEndRendering(cb);
@@ -943,6 +957,7 @@ t_msaa(void)
                   unsigned cov = 0;
                   if (mode == MS_EDGE || mode == MS_EDGE_CMD) cov = __builtin_popcount(cover_mask(x, y, outer));
                   if (stm) cov = __builtin_popcount(cover_mask(x, y, outer) ^ cover_mask(x, y, inner));
+                  if (mode == MS_ICON_SLOAD && x == 0 && y == 0) cov = 4;
                   for (unsigned c = 0; c < f->nc; c++) {
                      unsigned byte = f->f == VK_FORMAT_B8G8R8A8_UNORM && c != 1 && c != 3 ? 2 - c : c;
                      unsigned v = (x * 7 + y * 13 + c * 61 + s * 29) & 127;
@@ -956,7 +971,21 @@ t_msaa(void)
                for (uint32_t x = 0; x < w; x++) {
                   uint8_t want[4];
                   expect_sample(f, m + ((size_t)y * w + x) * f->bs, false, want);
-                  cmp_px(&d, x, y, rb.p + ((size_t)y * w + x) * 4, want, 4, 1);
+                  const uint8_t *got = rb.p + ((size_t)y * w + x) * 4;
+                  /* Explicit normalized resolves may select a sample rather than average. */
+                  if (cmdres && (mode == MS_EDGE_CMD || mode == MS_ICON_SCLEAR)) {
+                     uint8_t zero[4] = {0}, full[4] = {255, 255, 255, 255}, wz[4], wf[4];
+                     expect_sample(f, zero, false, wz); expect_sample(f, full, false, wf);
+                     unsigned mask = cover_mask(x, y, outer);
+                     if (stm) mask ^= cover_mask(x, y, inner);
+                     bool z = true, one_sample = true;
+                     for (unsigned c = 0; c < 4; c++) {
+                        z &= abs((int)got[c] - wz[c]) <= 1;
+                        one_sample &= abs((int)got[c] - wf[c]) <= 1;
+                     }
+                     if ((mask != 15 && z) || (mask != 0 && one_sample)) memcpy(want, got, 4);
+                  }
+                  cmp_px(&d, x, y, got, want, 4, 1);
                }
             char name[96];
             snprintf(name, sizeof name, "msaa fmt=%s w=%u h=%u %s", f->name, w, h, ms_names[mode]);

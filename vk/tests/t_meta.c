@@ -134,6 +134,8 @@ static void t_narrow_rect(void)
    static const uint32_t bpts[] = { 1, 2, 4 }, extra[] = { 0, 1, 3 };
    const size_t N = 1 << 16;
    uint8_t *a = mk(N, 1), *b = mk(N, 99), *e = malloc(N);
+   /* Include high offset bits: a 256-byte pitch must not alias row zero. */
+   for (size_t i = 0; i < N; i++) a[i] = (uint8_t)(i * 31 + (i >> 8) * 17 + 1);
    unsigned n = 0, bad = 0;
    for (unsigned bi = 0; bi < 3; bi++)
       for (unsigned wi = 0; wi < 13; wi++)
