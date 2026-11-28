@@ -2,7 +2,7 @@
 # Host frontend+kbase race test; fake kernel, ThreadSanitizer.
 set -euo pipefail
 V=$(cd "$(dirname "$0")/.." && pwd); D=$V/..; KB=$D/libkbase
-B=${MESA_BUILD:-$HOME/.cache/nova-build/mali-open/shared/third_party/build-vk-x86-x11}
+B=${MESA_BUILD:-$D/third_party/build-vk}; [ -z "${MESA_BUILD:-}" ] && [ -f "$D/third_party/build-vk-x86-x11/build.ninja" ] && B=$D/third_party/build-vk-x86-x11
 OUT=${OUT:-$V/out/native}; mkdir -p "$OUT"
 cd "$B"
 CMDS=$(ninja -t commands src/panfrost/vulkan/libvulkan_panfrost.so)
