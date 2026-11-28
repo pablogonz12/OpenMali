@@ -111,6 +111,8 @@ struct mali_backend_ops {
    /* The CPU is about to reach this BO through a fresh mapping (vkMapMemory): it may write from now on, so the
     * next CPU->device MEM_SYNC must cover it and a later submit may skip it. */
    void (*bo_host_touch)(struct mali_kdev *kdev, struct mali_bo *bo);
+   /* A bound buffer can be read by CPU index/indirect expansion. Only imports need this conservative pin. */
+   void (*bo_import_buffer_reader)(struct mali_kdev *kdev, struct mali_bo *bo);
    /* The mapping is gone (vkUnmapMemory): the bytes written so far still need the next sync, so the BO stays dirty;
     * only "the CPU can write at any moment" ends here. */
    void (*bo_host_unmap)(struct mali_kdev *kdev, struct mali_bo *bo);
