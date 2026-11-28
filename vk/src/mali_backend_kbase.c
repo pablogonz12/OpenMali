@@ -431,46 +431,68 @@ kbase_bo_wrote(struct mali_kdev *k, struct mali_bo *b)
  * bo_lock. Without the lock the clear can overwrite a map() that happened just after the sync loop read cpu_mapped, and
  * the CPU's later writes would never be pushed. So take bo_lock here too, so a touch that overlaps a sync lands either
  * before the loop reads the flags or after it cleared them (and leaves the BO dirty for the next submit).
- * The buffer path passes a NULL kdev (mali_buffer.c bo_host_touch after a rebind, before any submit of that buffer), so
- * there is no lock to take there; kdev is what carries it. */
+ * Buffer binding also passes the device: another thread can be sweeping the same imported memory. */
 static void
 kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
 {
-   if (!b || !b->priv)
+   if (!k || !b || !b->priv)
       return;
    struct kb_bo *bo = b->priv;
-   if (k) pthread_mutex_lock(&k->bo_lock);
+   pthread_mutex_lock(&k->bo_lock);
+   const char *always = getenv("MALI_SYNC_IMPORTS_ALWAYS");
+   if (bo->imported && !bo->import_cpu_reader) {
+      /* The import's dma-buf mmap exists even before vkMapMemory and may have speculative cache lines.
+       * Invalidate immediately before exposing it to the first reader, even if its preceding fence wait
+       * skipped it. Thereafter retain it in every blocking sweep: pointers and cache lines can outlive a
+       * vkUnmapMemory (e.g. an indirect buffer bound for CPU expansion). The escape hatch preserves
+       * the old ioctl sequence exactly. */
+      if ((kb_bo_extra_flags & 0x800) && !(always && always[0] == '1')) {
+         struct {
+            uint64_t handle, user_addr, size;
+            uint8_t type, pad[7];
+         } ms = {bo->gpu_va, (uint64_t)(uintptr_t)bo->cpu, bo->size, 2, {0}};
+         /* On failure the BO remains in later sweeps, but this immediate reader may see stale data. */
+         kb_ioctl_fd(kb_fd(bo->ctx), _IOW(KBASE_IOCTL_TYPE, 15, ms), &ms);
+      }
+      bo->import_cpu_reader = true;
+   }
    bo->host_lazy = false;
    /* MALI_SYNC_DIRTY: the CPU may write through this mapping at any time, so the BO is dirty until it is unmapped and
     * a sync has covered it (mem_sync_bos keeps it dirty while cpu_mapped is set). */
    bo->cpu_dirty = true;
    bo->cpu_mapped = true;
-   if (k) pthread_mutex_unlock(&k->bo_lock);
+   pthread_mutex_unlock(&k->bo_lock);
 }
 
-/* MALI_SYNC_DIRTY: vkUnmapMemory. The bytes the CPU wrote are still not visible to the GPU, so cpu_dirty stays set:
- * only the per-submit sync clears it, and only when the CPU can no longer write behind our back. */
+static void
+kbase_bo_import_buffer_reader(struct mali_kdev *k, struct mali_bo *b)
+{
+   if (b && b->priv && ((struct kb_bo *)b->priv)->imported)
+      kbase_bo_host_touch(k, b);
+}
+
+/* MALI_SYNC_DIRTY: vkUnmapMemory leaves dirty set until the next sync. */
 static void
 kbase_bo_host_unmap(struct mali_kdev *k, struct mali_bo *b)
 {
-   if (!b || !b->priv)
+   if (!k || !b || !b->priv)
       return;
    struct kb_bo *bo = b->priv;
-   if (k) pthread_mutex_lock(&k->bo_lock);
+   pthread_mutex_lock(&k->bo_lock);
    bo->cpu_mapped = false;   /* cpu_dirty stays set: only the sync under bo_lock clears it */
-   if (k) pthread_mutex_unlock(&k->bo_lock);
+   pthread_mutex_unlock(&k->bo_lock);
 }
 
 /* MALI_SYNC_DIRTY: vkFlushMappedMemoryRanges / a driver CPU copy into an app BO (bo_host_touch already covers maps). */
 static void
 kbase_bo_host_dirty(struct mali_kdev *k, struct mali_bo *b)
 {
-   if (!b || !b->priv)
+   if (!k || !b || !b->priv)
       return;
    struct kb_bo *bo = b->priv;
-   if (k) pthread_mutex_lock(&k->bo_lock);
+   pthread_mutex_lock(&k->bo_lock);
    bo->cpu_dirty = true;
-   if (k) pthread_mutex_unlock(&k->bo_lock);
+   pthread_mutex_unlock(&k->bo_lock);
 }
 
 static int
@@ -491,13 +513,13 @@ kbase_bo_import(struct mali_kdev *k, int dmabuf_fd, size_t size, uint32_t flags,
     * COHERENT_LOCAL too (bo.c: kb_bo_extra_flags), so after a GPU write its CPU mapping needs the CSYNC before
     * the CPU reads it. Marked as foreign so mem_sync_bos does not push our CPU copy at the GPU before a submit
     * (that direction stays for BOs this driver allocated; an exported one is still ours to push). */
+   bo->imported = true; /* immutable and initialised before publication under bo_lock */
    if (!track_bo(k, bo, true)) {
       /* Without a registry slot the import would never be part of the device->CPU sweep: give it back. */
       kb_bo_free(bo);
       free(bo);
       return -ENOMEM;
    }
-   bo->imported = true;
    return 0;
 }
 
@@ -640,7 +662,7 @@ out:
 }
 
 static void mem_sync_all(struct mali_kdev *k, unsigned op);
-enum sync_sel { SYNC_ALL, SYNC_HOT, SYNC_COLD, SYNC_POLL };
+enum sync_sel { SYNC_ALL, SYNC_HOT, SYNC_COLD, SYNC_POLL, SYNC_FENCE };
 static void mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel);
 static int
 kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
@@ -686,7 +708,7 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       int r = kb_fence_wait(k->ctx, fence_fd, slice);
       pthread_mutex_unlock(&k->wait_lock);
       if (r == 0) {
-         mem_sync_all(k, 2); /* device -> CPU (CSYNC): CPU caches may hold stale lines of COHERENT_LOCAL BOs */
+         mem_sync_bos(k, 2, SYNC_FENCE); /* blocking wait: sync observable imports and native BOs */
          return 0;
       }
       if (r == -EIO) {
@@ -738,6 +760,7 @@ mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel)
     * not place (bo_wrote(NULL)) sweeps everything once. The CPU->device direction (op 1) is unchanged. */
    const bool dev2cpu = op == 2;
    const char *e = getenv("MALI_SYNC_ALL"), *t = getenv("MALI_SYNC_TRACK");   /* read per call: the tests flip them */
+   const char *always = sel == SYNC_FENCE ? getenv("MALI_SYNC_IMPORTS_ALWAYS") : NULL;
    pthread_mutex_lock(&k->bo_lock);
    bool sweep_all = dev2cpu && (k->sync_all_pending || (e && e[0] == '1') || (t && t[0] == '0'));
    k->sync_all_pending = false;
@@ -757,6 +780,8 @@ mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel)
          continue;
       if (sel == SYNC_POLL && b->imported)
          continue;   /* see the poll path in kbase_fence_wait */
+      if (sel == SYNC_FENCE && b->imported && !b->import_cpu_reader && !(always && always[0] == '1'))
+         continue;
       /* MALI_SYNC_DIRTY (CPU -> device direction only): a BO the CPU has not written since the last sync has nothing
        * to push. Concretely: a VkDeviceMemory BO that was never mapped (host_lazy, skipped above) or whose last mapping
        * was unmapped and already synced is skipped; a BO that is mapped RIGHT NOW is always synced, because the CPU can
@@ -909,6 +934,7 @@ const struct mali_backend_ops mali_backend_kbase = {
    .gpu_timestamp = kbase_gpu_timestamp,
    .host_sync = kbase_host_sync,
    .bo_host_touch = kbase_bo_host_touch,
+   .bo_import_buffer_reader = kbase_bo_import_buffer_reader,
    .bo_host_unmap = kbase_bo_host_unmap,
    .bo_host_dirty = kbase_bo_host_dirty,
    .bo_wrote = kbase_bo_wrote,

@@ -321,9 +321,10 @@ int ioctl(int fd, unsigned long req, ...)
 		struct { uint64_t handle, user_addr, size; uint8_t type; } *m = arg;
 		struct region *r = find_region(m->handle);
 		if (r && r->shadow && r->cpu) {
+			void *cpu = r->kind == R_IMPORT ? (void *)(uintptr_t)m->user_addr : r->cpu;
 			/* type 1 = CPU -> device (clean), type 2 = device -> CPU (invalidate) */
-			if (m->type == 2) memcpy(r->cpu, r->shadow, r->len);
-			else if (m->type == 1) memcpy(r->shadow, r->cpu, r->len);
+			if (m->type == 2) memcpy(cpu, r->shadow, r->len);
+			else if (m->type == 1) memcpy(r->shadow, cpu, r->len);
 		}
 		for (int i = 0; i < nsync; i++) if (syncs[i].va == m->handle) { syncs[i].n++; OK; }
 		if (nsync < 256) syncs[nsync++] = (struct synccnt){ m->handle, 1 };
