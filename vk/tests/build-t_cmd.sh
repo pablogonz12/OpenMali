@@ -39,7 +39,7 @@ pids=()
 for f in $ICD $M8; do
    if newer "$OUT/$f.o" "$V/src/$f.c"; then eval "$CC $W -o $OUT/$f.o -c $V/src/$f.c" & pids+=($!); fi
 done
-for f in ctx bo queue sync heap fb draw draw_v13 backend_fake; do
+for f in ctx bo queue sync wait_worker heap fb draw draw_v13 backend_fake; do
    if newer "$OUT/kb_$f.o" "$KB/src/$f.c"; then eval "$CC -D_GNU_SOURCE -I$KB/include -I$KB/src -w -o $OUT/kb_$f.o -c $KB/src/$f.c" & pids+=($!); fi
 done
 if newer "$OUT/mali_entrypoints.o" "$GEN/mali_entrypoints.c"; then eval "$CC -D_GNU_SOURCE $W -o $OUT/mali_entrypoints.o -c $GEN/mali_entrypoints.c" & pids+=($!); fi
@@ -63,7 +63,7 @@ LIBS="$PANLIBS src/vulkan/util/libvulkan_util.a src/compiler/nir/libnir.a src/co
 for l in src/loader/libloader_wayland_helper.a src/x11/libloader_x11.a src/loader/libloader.a; do [ -f "$l" ] && LIBS="$LIBS $l"; done   # WSI trees (wayland/x11) need the loader archives; absent in the default tree
 for l in src/util/libmesa_util_clflush.a src/util/libmesa_util_clflushopt.a; do [ -f "$l" ] && LIBS="$LIBS $l"; done
 OBJS=""; for f in $ICD $M8; do OBJS="$OBJS $OUT/$f.o"; done
-for f in ctx bo queue sync heap fb draw draw_v13 backend_fake; do OBJS="$OBJS $OUT/kb_$f.o"; done
+for f in ctx bo queue sync wait_worker heap fb draw draw_v13 backend_fake; do OBJS="$OBJS $OUT/kb_$f.o"; done
 for a in 10 11 13; do
    if [ -x "$OUT/t_cmd$a" ] && [ -z "$(find "$OUT" -maxdepth 1 -name '*.o' -newer "$OUT/t_cmd$a" -print -quit)" ]; then continue; fi
    # shellcheck disable=SC2086
@@ -73,7 +73,7 @@ done
 wait
 
 # Hand-built libkbase references (same compile as libkbase/check.sh); rebuilt only when a libkbase file is newer.
-KSRC="$KB/src/ctx.c $KB/src/bo.c $KB/src/queue.c $KB/src/sync.c $KB/src/fb.c $KB/src/heap.c $KB/src/draw.c $KB/src/backend_fake.c"
+KSRC="$KB/src/ctx.c $KB/src/bo.c $KB/src/queue.c $KB/src/sync.c $KB/src/wait_worker.c $KB/src/fb.c $KB/src/heap.c $KB/src/draw.c $KB/src/backend_fake.c"
 stale() { [ ! -x "$1" ] || [ -n "$(find "$KB/src" "$KB/include" "$KB/tests" -type f -newer "$1" -print -quit)" ]; }
 if stale "$OUT/ref_uniform11"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/ref_uniform11" "$KB/tests/t_uniform.c" $KSRC -lm & fi
 if stale "$OUT/ref_uniform13"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/ref_uniform13" "$KB/tests/t_uniform_v13.c" $KSRC "$KB/src/draw_v13.c" -lm & fi
