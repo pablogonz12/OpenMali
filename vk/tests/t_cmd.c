@@ -144,6 +144,45 @@ test_numwg_stream(void)
    }
 }
 
+static void *
+wls_alloc(void *user, size_t size, size_t align, uint64_t *va)
+{
+   struct numwg_mem *m = user;
+   (void)align;
+   if (m->n == 8 || size > 1024 * 1024) return NULL;
+   unsigned i = m->n++;
+   m->p[i] = calloc(1, size);
+   m->size[i] = size;
+   *va = 0x100000 + (uint64_t)i * 0x100000;
+   return m->p[i];
+}
+
+static void
+test_large_wls(void)
+{
+   struct numwg_mem m = {0};
+   struct mali_hw hw = {.user = &m, .alloc = wls_alloc, .env = {.arch = ARCH}};
+   struct mali_compiled cs = {.bin_size = 8, .fau_count = 8, .wls_size = 32768,
+                              .local_size = {128, 1, 1}};
+   struct mali_frame f = {.compute = true};
+   f.disp.cs = &cs;
+   f.disp.cs_va = 0x400000;
+   f.disp.groups[0] = f.disp.groups[1] = f.disp.groups[2] = 1;
+   uint64_t *stream = NULL;
+   unsigned count = 0;
+   int rc = mali_frame_build(&hw, &f, &stream, &count);
+   CHECK(rc == 0, "32 KiB WLS build rc=%d", rc);
+   CHECK(m.n == 6, "32 KiB WLS allocation count %u", m.n);
+   if (m.n == 6) {
+      uint32_t *tsd = m.p[4];
+      CHECK(m.size[5] == 32768u * 16u, "32 KiB WLS size %zu", m.size[5]);
+      CHECK(tsd[1] == (16u << 8), "32 KiB WLS descriptor %x", tsd[1]);
+      CHECK(tsd[4] == 0x600000 && tsd[5] == 0, "32 KiB WLS address");
+   }
+   free(stream);
+   for (unsigned i = 0; i < m.n; i++) free(m.p[i]);
+}
+
 #define W 256
 #define H 256
 
@@ -1722,6 +1761,7 @@ int main(int argc, char **argv)
    setenv("MALI_BACKEND", "fake", 1);
    setenv("MALI_FAKE_GPU", ARCH == 13 ? "v13" : ARCH == 10 ? "v10" : "v11", 1);
    test_numwg_stream();
+   test_large_wls();
    test_clear_words();
    test_poly_assemble();
    test_store_op();

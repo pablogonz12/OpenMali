@@ -1045,8 +1045,6 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
          log2i--;
       }
       size_t total = (size_t)adj * inst * WLS_CORE_ID_RANGE;
-      if (total > WLS_MAX_TOTAL)
-         return -ENOMEM;
       void *w = A(hw, total, 4096, &va_wls);
       if (!w)
          return -ENOMEM;
