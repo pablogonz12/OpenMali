@@ -431,8 +431,8 @@ int main(void)
       EXPECT(write(p[1], &n, sizeof n) == sizeof n, "write OOM notification");
       injected_ctx = &fake;
       EXPECT(!atomic_load(&mali_crc_off), "CRC initially enabled");
-      EXPECT(b->fence_wait(k, fence, 10) == -ETIMEDOUT, "nonfatal OOM keeps existing fence-wait behavior");
-      EXPECT(atomic_load(&mali_crc_off), "OOM disables CRC independent of fatal flag");
+      EXPECT(b->fence_wait(k, fence, 10) == -EIO, "fatal OOM fails the fence wait");
+      EXPECT(atomic_load(&mali_crc_off), "fatal OOM disables process-wide CRC");
       injected_ctx = NULL;
       close(p[0]); close(p[1]); close(fence);
    }
