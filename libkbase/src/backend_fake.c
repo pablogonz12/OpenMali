@@ -400,11 +400,19 @@ bool kb_fake_incoherent(uint64_t va) { struct region *r = find_region(va); retur
 struct synccnt { uint64_t va; unsigned n; };
 static struct synccnt syncs[256];
 static int nsync;
+static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned n_mem_alloc, n_mem_free;
 unsigned kb_fake_mem_alloc_count(void) { return n_mem_alloc; }   /* test hooks (t_bopool.c) */
 unsigned kb_fake_mem_free_count(void) { return n_mem_free; }
 unsigned kb_fake_memsync_count(uint64_t va);   /* test hook (t_memsync.c) */
-unsigned kb_fake_memsync_count(uint64_t va) { for (int i = 0; i < nsync; i++) if (syncs[i].va == va) return syncs[i].n; return 0; }
+unsigned kb_fake_memsync_count(uint64_t va)
+{
+	unsigned n = 0;
+	pthread_mutex_lock(&sync_lock);
+	for (int i = 0; i < nsync; i++) if (syncs[i].va == va) { n = syncs[i].n; break; }
+	pthread_mutex_unlock(&sync_lock);
+	return n;
+}
 
 int ioctl(int fd, unsigned long req, ...)
 {
@@ -538,6 +546,7 @@ int ioctl(int fd, unsigned long req, ...)
 	}
 	case 15: { /* MEM_SYNC: counted per gpu_va for tests (kb_fake_memsync_count) */
 		struct { uint64_t handle, user_addr, size; uint8_t type; } *m = arg;
+		pthread_mutex_lock(&sync_lock);
 		struct region *r = find_region(m->handle);
 		if (r && r->shadow && r->cpu) {
 			void *cpu = r->kind == R_IMPORT ? (void *)(uintptr_t)m->user_addr : r->cpu;
@@ -545,8 +554,10 @@ int ioctl(int fd, unsigned long req, ...)
 			if (m->type == 2) memcpy(cpu, r->shadow, r->len);
 			else if (m->type == 1) memcpy(r->shadow, cpu, r->len);
 		}
-		for (int i = 0; i < nsync; i++) if (syncs[i].va == m->handle) { syncs[i].n++; OK; }
-		if (nsync < 256) syncs[nsync++] = (struct synccnt){ m->handle, 1 };
+		int i;
+		for (i = 0; i < nsync; i++) if (syncs[i].va == m->handle) { syncs[i].n++; break; }
+		if (i == nsync && nsync < 256) syncs[nsync++] = (struct synccnt){ m->handle, 1 };
+		pthread_mutex_unlock(&sync_lock);
 		OK;
 	}
 	default: errno = ENOTTY; return -1;

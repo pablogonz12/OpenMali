@@ -80,5 +80,6 @@ if stale "$OUT/ref_uniform13"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/r
 wait
 cd "$D/.."
 timeout -k 5 120 env KB_FAKE_ARCH=10 "$OUT/t_cmd10" --loadstore >/dev/null
+timeout -k 5 20 env MALI_ASYNC_EXT_WAIT=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --gate-read
 # The 5 s budget covers record + submit + decode + diff (everything after the build).
 exec timeout -k 5 120 python3 -I "$V/tests/cmp_cmd.py" "$OUT" "$KB/tools/decode_stream.py" "$(date +%s.%N)" "$@"

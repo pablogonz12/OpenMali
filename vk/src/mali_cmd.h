@@ -128,9 +128,16 @@ mali_cmd_buffer_from_vk(struct vk_command_buffer *cmd)
 static inline bool
 mali_cmd_has_cpu_reads(const struct mali_cmd_buffer *cmd)
 {
-   for (unsigned i = 0; i < cmd->nframes; i++)
+   for (unsigned i = 0; i < cmd->nframes; i++) {
       if (cmd->frames[i].any_ind_cpu || cmd->frames[i].poly_cpu)
          return true;
+      /* MALI_IND_CPU=1 intentionally suppresses the intra-command drain, but
+       * does not make its CPU argument read safe across foreign gates. */
+      if (cmd->frames[i].any_ind)
+         for (unsigned j = 0; j < cmd->frames[i].ndraws; j++)
+            if (cmd->frames[i].draws[j].ind && !cmd->frames[i].draws[j].ind_va)
+               return true;
+   }
    return false;
 }
 

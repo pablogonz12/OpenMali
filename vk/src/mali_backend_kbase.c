@@ -2,6 +2,7 @@
 /* Real backend over libkbase (driver/libkbase): probe GPU id/arch/cores from kbase_props and own
  * one kernel context plus one CSF queue per VkDevice. */
 #include "mali_backend.h"
+#include "mali_ring_wait.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -641,14 +642,15 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
                fprintf(stderr, "mali_vk: %sevent: %s\n", ev.fatal ? "FATAL " : "", ev.text);
          pthread_mutex_unlock(&k->wait_lock);
       }
-      if (kb_queue_faulted(&k->queue))
-         return -EIO;
-      if (k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size)
-         return 0;
+      bool faulted = kb_queue_faulted(&k->queue);
+      bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
+      uint64_t gate = 0;
+      if (i >= 200000)
+         gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
+      int decision = mali_ring_wait_decide(faulted, space, i >= 200000, gate, k->gate_target);
+      if (decision != -EAGAIN)
+         return decision;
       if (i >= 200000) {
-         uint64_t gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
-         if (gate >= k->gate_target)
-            return -ETIMEDOUT;
          /* A foreign producer can take arbitrarily long. Keep checking for
           * faults while preserving backpressure rather than losing device. */
          i = 0;
