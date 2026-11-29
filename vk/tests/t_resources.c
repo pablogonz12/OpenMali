@@ -169,13 +169,23 @@ run(void)
       }
       p_DestroyImage(dev, crc_image, NULL);
       CHECK(mali_fake_live_bos(md->kdev) == before, "CRC BO released with image");
-      for (unsigned k = 0; k < 5; k++) {
+       VkExternalMemoryImageCreateInfo external = {
+          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+          .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+       };
+       for (unsigned k = 0; k < 11; k++) {
          VkImageCreateInfo bad = crc_ci;
          if (k == 0) bad.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
          if (k == 1) bad.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
          if (k == 2) bad.tiling = VK_IMAGE_TILING_LINEAR;
          if (k == 3) bad.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
-         if (k == 4) bad.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+          if (k == 4) bad.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+          if (k == 5) bad.samples = VK_SAMPLE_COUNT_4_BIT;
+          if (k == 6) bad.arrayLayers = 2;
+          if (k == 7) bad.mipLevels = 2;
+          if (k == 8) bad.pNext = &external;
+          if (k == 9) bad.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+          if (k == 10) bad.format = VK_FORMAT_R8_UNORM;
          CHECK(p_CreateImage(dev, &bad, NULL, &crc_image) == VK_SUCCESS, "ineligible image %u", k);
          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind ineligible %u", k);
          CHECK(!mali_image_from_handle(crc_image)->crc_have, "CRC ineligible %u", k);
@@ -189,8 +199,15 @@ run(void)
          CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after buffer");
          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind overlapping image");
          CHECK(!mali_image_from_handle(crc_image)->crc_have, "prior overlapping buffer disables CRC");
-         p_DestroyImage(dev, crc_image, NULL);
-         p_DestroyBuffer(dev, alias, NULL);
+          p_DestroyImage(dev, crc_image, NULL);
+          p_DestroyBuffer(dev, alias, NULL);
+          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "prior disjoint buffer");
+          CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind prior disjoint buffer");
+          CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after disjoint buffer");
+          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image disjoint");
+          CHECK(mali_image_from_handle(crc_image)->crc_have, "prior disjoint buffer retains CRC");
+          p_DestroyImage(dev, crc_image, NULL);
+          p_DestroyBuffer(dev, alias, NULL);
          CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image before buffer");
          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image first");
          CHECK(mali_image_from_handle(crc_image)->crc_have, "unaliased image gets CRC");
