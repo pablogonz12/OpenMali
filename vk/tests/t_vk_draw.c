@@ -32,7 +32,7 @@ static float g_pcfs[4] = {0.75f, 0.25f, 0.5f, 1.0f};   /* MODE_PUSHFS fragment c
 static VkFormat g_texfmt, g_texvfmt;   /* MODE_TEX source image / view format (0 = R8G8B8A8_UNORM; differs = MUTABLE_FORMAT) */
 static const float *g_clear_f;   /* clear the colour attachment to these four floats (SNORM / UNORM16 / float RAW targets) */
 static int g_nofs;      /* pipeline without a fragment stage (depth/stencil-only draw, no rasterizer discard) */
-static int g_no_color_blend; /* FS has no colour output, but blend state names constant-colour factors */
+static int g_no_color_blend; /* 1: no FS colour output; 2: colour attachment 0 unused */
 static int g_hostread;  /* record the colour-write -> HOST_READ dependency: the test reads the image through its mapping */
 static int g_sparse;    /* vertex attributes at locations 0 and 2 (layout_skip): the skipped slot 1 is filled by the driver */
 static int g_clearzs;   /* clearquad: the CmdClearAttachments after the draw also clears depth+stencil of the sub-rect */
@@ -252,7 +252,7 @@ scene_create(struct scene *s, int depth)
    s->mode = mode;
    s->depth = depth;
    const char *vsn = g_inst ? "inst_attr.vert.spv" : g_sparse ? "rot_sparse.vert.spv" : g_fx.on ? "fxz.vert.spv" : "rot.vert.spv", *fsn = "var.frag.spv";
-   if (g_no_color_blend) fsn = "no_color.frag.spv";
+   if (g_no_color_blend == 1) fsn = "no_color.frag.spv";
    if (g_fx.dual) fsn = "dual.frag.spv";
    if (mode == MODE_TEX) { vsn = "tex.vert.spv"; fsn = "tex.frag.spv"; }
    if (mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) fsn = "ubo.frag.spv";
@@ -386,6 +386,7 @@ scene_create(struct scene *s, int depth)
    if (g_nocol)
       ad[0] = ad[1];   /* the depth attachment becomes attachment 0; the colour image is created but not attached */
    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   if (g_no_color_blend == 2) cref.attachment = VK_ATTACHMENT_UNUSED;
    VkAttachmentReference rref = {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
    VkAttachmentReference dref = {datt_i, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
    VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = g_nocol ? 0 : 1,
@@ -605,6 +606,10 @@ scene_create(struct scene *s, int depth)
    }
    VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = g_nocol ? 0 : 1, .pAttachments = &cba};
+   if (g_no_color_blend) {
+      cbs.blendConstants[0] = 0.1f; cbs.blendConstants[1] = 0.2f;
+      cbs.blendConstants[2] = 0.3f; cbs.blendConstants[3] = 0.4f;
+   }
    if (g_fx.on && g_fx.logic) { cbs.logicOpEnable = VK_TRUE; cbs.logicOp = (VkLogicOp)(g_fx.logic - 1); }
    VkDynamicState dyn[11] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
                             VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -3478,12 +3483,18 @@ main(int argc, char **argv)
    GetDeviceQueue(dev, 0, 0, &queue);
 
    int ok = 1;
-   if (g_only && CASE_ON("no_color_blend")) {
+   if (g_only && (CASE_ON("no_color_blend") || CASE_ON("unused_color_blend"))) {
       struct scene s = {.mode = MODE_TRI};
-      g_no_color_blend = 1;
+      VkFence fence = VK_NULL_HANDLE;
+      VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      float rot[1][4] = {{1, 0, 0, 0}};
+      g_no_color_blend = CASE_ON("unused_color_blend") ? 2 : 1;
       ok &= scene_create(&s, 0);
+      if (ok) ok &= CreateFence(dev, &fi, NULL, &fence) == VK_SUCCESS;
+      if (ok) ok &= scene_draw(&s, 1, rot, fence);
+      if (fence) DestroyFence(dev, fence, NULL);
+      scene_destroy(&s);
       g_no_color_blend = 0;
-      if (ok) scene_destroy(&s);
    }
    if (CASE_ON("triangle") || CASE_ON("rot")) ok &= test_triangle();
    if (ok && g_only && CASE_ON("indirect_gpu")) ok &= test_indirect_gpu();

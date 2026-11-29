@@ -456,6 +456,9 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
          bl[0] &= ~(1u << 11);   /* no rounding for integer targets */
    } else
       kb_draw_blend_opaque_rgba8(bl);
+   /* No attachment, or no output for attachment zero: blend state cannot
+    * affect pixels and must not reject an otherwise valid draw. */
+   bool blend_live = f->has_colour && (f->colour_slot != 0 || fs->fs_blend0_type);
    if (g->blend_va && d->fx.blend_en) {
       /* blend shader (mode 0): word0 = load dest | enable | round-to-FB-precision (no sRGB RT formats are exposed), word3 = shader PC
        * (16-aligned, same 4G region as the FS) */
@@ -463,7 +466,7 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
       bl[1] = 0;
       bl[2] = 0;
       bl[3] = (uint32_t)g->blend_va;
-   } else if (apply_blend(bl, &d->fx)) {
+   } else if (apply_blend(bl, &d->fx) && blend_live) {
       if (getenv("MALI_PIPE_DBG"))
          fprintf(stderr, "mali_vk: draw blend refused blend_va=%llx enabled=%u factors=%u,%u,%u,%u ops=%u,%u\n",
                  (unsigned long long)g->blend_va, d->fx.blend_en, d->fx.src_c, d->fx.dst_c, d->fx.src_a, d->fx.dst_a,
