@@ -47,12 +47,12 @@ crc_prof_init(void)
 }
 
 static void
-crc_prof_note(const struct mali_frame *f, bool intersect)
+crc_prof_note(const struct mali_frame *f, bool intersect, bool crc_active)
 {
    if (!f->has_colour)
       return;
    unsigned reason;
-   if (mali_frame_crc_write(f, intersect))
+   if (crc_active)
       reason = 1;
    else if (!f->colour.crc_va)
       reason = 2;
@@ -1386,7 +1386,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    }
    emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, crc_active);
    if (crc_prof_enabled)
-      crc_prof_note(f, d0 != 0);
+      crc_prof_note(f, d0 != 0, crc_active);
    if (geometry && !getenv("MALI_NOTF")) {
       M32(&c, R->flush_id, 0);
       E(&c, kb_cs_flush_cache2(1, 1, 0, R->flush_id));

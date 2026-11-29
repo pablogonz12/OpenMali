@@ -895,6 +895,18 @@ test_crc_geometry_fault(bool during_pack)
       free(cs);
    }
    CHECK(!g_crc_fault_after_decision, "fault hook fired");
+   if (during_pack) {
+      FILE *log = tmpfile(); int saved = dup(STDERR_FILENO);
+      CHECK(log && saved >= 0, "CRC profile capture");
+      if (log && saved >= 0) {
+         fflush(stderr); dup2(fileno(log), STDERR_FILENO); mali_crc_prof_print();
+         fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+         rewind(log); char line[1024] = {0};
+         if (!fgets(line, sizeof line, log)) line[0] = '\0';
+         CHECK(strstr(line, "passes=2 crc_write=1"), "profile uses captured decision: %s", line);
+         fclose(log);
+      }
+   }
    CHECK(atomic_load(&snap.dead), "fault kills image at build");
    mali_frame_finish(&f);
    pthread_mutex_destroy(&snap.lock);
