@@ -6,6 +6,7 @@
  *   colour storeOp      -> DONT_CARE/NONE: RT Write Enable off (unless an MSAA resolve writes through it); STORE: Clean Tile Write on;
  *   depth loadOp CLEAR  -> Z clear value; depth storeOp DONT_CARE/NONE -> Z write enable off (zs_no_store).
  * FBD word 12 bits 31:28 are NOT set on v13 (they fault the queue, V13-NEXT2.md). */
+#include <assert.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -314,6 +315,15 @@ mali_preload_mode_stats(unsigned *out)
    pthread_mutex_unlock(&g_pf_lock);
 }
 
+bool
+mali_frame_crc_write(const struct mali_frame *f, bool intersect_active)
+{
+   return f->colour.crc_va && !intersect_active && f->has_colour && f->colour.store &&
+          f->samples <= 1 && !f->colour.resolve_va && f->area[0] == 0 && f->area[1] == 0 &&
+          f->area[2] >= 0 && f->area[3] >= 0 &&
+          (unsigned)f->area[2] == f->width && (unsigned)f->area[3] == f->height;
+}
+
 int
 mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
                      uint64_t sample_locations_va)
@@ -401,6 +411,13 @@ mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, 
       p.zs_no_clean_tile_write = 1;
    }
    p.arch = env->arch == 13 ? 13 : 0;
+   if (mali_frame_crc_write(f, pf_dcds_va != 0)) {
+      p.crc_write = 1;
+      p.crc_read = 0;
+      p.crc_gpu_va = f->colour.crc_va;
+      p.crc_row_stride = f->colour.crc_row_stride;
+   }
+   assert(!p.crc_read);
    int rc = kb_fb_pack(out, &p);
    if (rc)
       return rc;

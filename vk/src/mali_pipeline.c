@@ -853,6 +853,14 @@ res_image_view(VkImageView h, struct mali_cmd_target *out)
    VkImageAspectFlags a = v->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ? (v->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) : VK_IMAGE_ASPECT_COLOR_BIT;
    int r = target_of(img, a, v->vk.base_mip_level, v->vk.base_array_layer,
                      v->vk.view_type == VK_IMAGE_VIEW_TYPE_3D, out);
+   out->crc_va = 0;
+   out->crc_row_stride = 0;
+   if (!r && img->crc_have && !out->is_zs && v->vk.base_mip_level == 0 &&
+       v->vk.base_array_layer == 0 && v->vk.layer_count == 1 &&
+       out->width == img->vk.extent.width && out->height == img->vk.extent.height) {
+      out->crc_va = img->crc_bo.gpu_va + 64;
+      out->crc_row_stride = img->crc_row_stride;
+   }
    /* VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: an SRGB view of a UNORM image (zink paints the window that way: notes/apilog.md,
     * vfmt=50 over ifmt=44) or the reverse renders with the VIEW's encoding, and target_of() above resolved the image's.
     * PanVK takes the colour attachment format from the image view (panvk_vX_cmd_draw.c:159,171; the blend conversion

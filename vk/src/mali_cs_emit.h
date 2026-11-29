@@ -242,6 +242,8 @@ void mali_rtfmt_clear_words(const struct mali_rtfmt *rt, const float c[4], uint3
 struct mali_att {
    const struct mali_rtfmt *rt;           /* colour only */
    uint64_t va;                           /* 64-byte aligned */
+   uint64_t crc_va;
+   uint32_t crc_row_stride;
    uint32_t row_stride;                   /* bytes, multiple of 16 */
    int zs_format;                         /* depth only: 1 D32F, 2 D24X8, 3 D16 (enum kb_zs_format); colour is RGBA8 */
    bool clear;                            /* loadOp CLEAR (false = DONT_CARE, handled as clear to 0; LOAD is rejected by the caller) */
@@ -321,6 +323,7 @@ size_t mali_poly_assemble(unsigned mode, unsigned prim, const uint32_t *restart,
 unsigned mali_fbd_tile_log2(const struct mali_env *env, const struct mali_frame *f);
 void mali_fbd_bounds(const struct mali_env *env, const struct mali_frame *f, uint32_t *out /* 4: minx,miny,maxx,maxy */);
 /* mali_render.c: framebuffer descriptor (v11 and v13) and per-frame blocks. out: 256 B (KB_FB_DESC_SIZE_ZS), 64-aligned. */
+bool mali_frame_crc_write(const struct mali_frame *f, bool intersect_active);
 int mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
                          uint64_t sample_locations_va);
 /* mali_render.c: how the colour loadOp LOAD of a frame is done. INTERSECT = pre-frame shader 0 in mode INTERSECT with Clean

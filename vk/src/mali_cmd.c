@@ -1272,6 +1272,10 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
     * to a1_63 and 64 edge pixels at 0. */
    psrc.bytes[0] = t.row_stride * t.height * (t.samples > 1 ? t.samples : 1);
    f->colour.va = t.va;
+   if (ri->colorAttachmentCount == 1) {
+      f->colour.crc_va = t.crc_va;
+      f->colour.crc_row_stride = t.crc_row_stride;
+   }
    f->samples = t.samples > 1 ? t.samples : 1;
    f->colour.surface_stride = t.surface_stride;
    f->colour.rt = t.rt;

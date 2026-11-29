@@ -51,6 +51,8 @@ void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);
 /* A render target or depth image as the command buffer needs it. */
 struct mali_cmd_target {
    uint64_t va;
+   uint64_t crc_va;
+   uint32_t crc_row_stride;
    uint32_t row_stride;
    unsigned width, height;
    const struct mali_rtfmt *rt;   /* colour: NULL = R8G8B8A8_UNORM */
