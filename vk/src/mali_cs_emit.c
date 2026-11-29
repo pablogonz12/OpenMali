@@ -530,7 +530,7 @@ fau:;
       vfau[6] = d->first_vertex;
       vfau[7] = d->first_instance;
       vfau[8] = d->draw_id;
-      vfau[9] = !d->ind_va && d->first_instance && has_nonunit_divisor(g);
+      vfau[9] = has_nonunit_divisor(g) && (d->ind_va || d->first_instance);
    }
    kb_draw_fau_imm(ffau, (const uint32_t(*)[2])fs->imm, fs->nimm);
    for (int st = 0; st < 2; st++) {
@@ -725,7 +725,7 @@ same_draw_words(const struct dwp *a, const struct mali_draw *b)
  * slot: the WAIT is what makes the values visible to RUN_IDVS, and the shadow forgets the five registers rather than
  * comparing a later M32 against a value the load replaced. */
 static void
-emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t vfau_va)
+emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t vfau_va, uint64_t vsset_va)
 {
    const unsigned first = v13 ? KB13_IDVS_INDEX_COUNT : KB_IDVS_INDEX_COUNT;
    M48(c, KB_CS_SCRATCH, d->ind_va);
@@ -743,6 +743,26 @@ emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t v
       M48(c, KB_CS_SCRATCH2, vfau_va);
       E(c, kb_cs_store_multiple(v13 ? KB13_IDVS_VERTEX_OFFSET : KB_IDVS_VERTEX_OFFSET, KB_CS_SCRATCH2, 0x3, 24));
       E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+   }
+   if (has_nonunit_divisor(&d->gfx)) {
+      const unsigned base_reg = v13 ? KB13_IDVS_INSTANCE_OFFSET : KB_IDVS_INSTANCE_OFFSET;
+      M48(c, KB_CS_SCRATCH2, vsset_va);
+      for (unsigned i = 0; i < d->gfx.nattr; i++) {
+         const struct mali_attr *attr = &d->gfx.attr[i];
+         if (!attr->instance)
+            continue;
+         uint32_t stride = d->gfx.dyn_stride ? d->vb_stride[attr->binding] : attr->stride;
+         if (!stride)
+            continue;
+         uint64_t ins[160];
+         unsigned n = kb_cs_mul_imm32(ins, 78, 79, base_reg, stride, attr->offset);
+         for (unsigned k = 0; k < n; k++)
+            E(c, ins[k]);
+         E(c, kb_cs_store_multiple(78, KB_CS_SCRATCH2, 1, i * KB_DESC_SET_STRIDE + 8));
+      }
+      E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      c->sv[78 >> 3] &= (uint8_t)~((1u << (78 & 7)) | (1u << (79 & 7)));
+      M32(c, base_reg, 0);
    }
 }
 
@@ -815,7 +835,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M48(c, KB_IDVS_FRAGMENT_SRT, kb_draw_srt_ptr(o->fst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
       }
       if (d->ind_va) {
-         emit_indirect_args(c, false, d, o->vfau_va);
+         emit_indirect_args(c, false, d, o->vfau_va, o->vsset_va);
       } else {
          M32(c, KB_IDVS_INDEX_COUNT, d->count);
          M32(c, KB_IDVS_INSTANCE_COUNT, d->instance_count);
@@ -854,7 +874,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M48(c, KB13_IDVS_FRAGMENT_SRT, kb_draw_srt_ptr(o->fst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
       }
       if (d->ind_va) {
-         emit_indirect_args(c, true, d, o->vfau_va);
+         emit_indirect_args(c, true, d, o->vfau_va, o->vsset_va);
       } else {
          M32(c, KB13_IDVS_INDEX_COUNT, d->count);
          M32(c, KB13_IDVS_INSTANCE_COUNT, d->instance_count);

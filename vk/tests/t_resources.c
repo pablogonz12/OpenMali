@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "kbase_draw.h"
+#include "kbase_cs.h"
 #include "mali_image.h"
 #include "mali_crc.h"
 #include "mali_cs_emit.h"
@@ -427,6 +428,39 @@ static int
 test_attr_instance(void)
 {
    uint32_t a[8];
+   /* Execute the actual generated CSF arithmetic for indirect firstInstance,
+    * including both signed halves of the input domain and wraparound. */
+   static const uint32_t bases[] = {0, 1, 3, 4, 20, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+   static const uint32_t strides[] = {0, 1, 4, 12, 20, 0xffffffffu};
+   for (unsigned i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+      for (unsigned j = 0; j < sizeof(strides) / sizeof(strides[0]); j++) {
+         uint64_t ins[160];
+         uint32_t regs[4] = {bases[i], 0, 0, 0};
+         unsigned n = kb_cs_mul_imm32(ins, 1, 2, 0, strides[j], 17);
+         CHECK(n <= 160, "indirect multiply overflow");
+         for (unsigned pc = 0; pc < n; pc++) {
+            uint64_t w = ins[pc];
+            unsigned op = w >> 56, dst = (w >> 48) & 255, src = (w >> 40) & 255;
+            if (op == KB_CS_OP_MOVE32) regs[dst] = (uint32_t)w;
+            else if (op == KB_CS_OP_ADD_IMM32) regs[dst] = regs[src] + (uint32_t)w;
+            else if (op == KB_CS_OP_BRANCH) {
+               unsigned cond = (w >> 28) & 15;
+               if (cond == 6 || (cond == 5 && (int32_t)regs[src] >= 0))
+                  pc += (int16_t)w;
+            } else CHECK(0, "unknown multiply opcode %u", op);
+         }
+         CHECK(regs[1] == 17u + bases[i] * strides[j] && regs[0] == bases[i],
+               "indirect base %u stride %u result %u", bases[i], strides[j], regs[1]);
+         static const uint32_t divs[] = {0, 1, 4, 20};
+         for (unsigned d = 0; d < sizeof(divs) / sizeof(divs[0]); d++)
+            for (uint32_t instance = 0; instance < 42; instance++) {
+               uint32_t advance = divs[d] ? instance / divs[d] : 0;
+               uint32_t actual = regs[1] + advance * strides[j];
+               uint32_t want = 17u + (bases[i] + advance) * strides[j];
+               CHECK(actual == want, "indirect divisor %u instance %u", divs[d], instance);
+            }
+      }
+   }
    static const uint32_t base_divisors[] = {0, 1, 4, 20};
    for (unsigned i = 0; i < sizeof(base_divisors) / sizeof(base_divisors[0]); i++) {
       uint32_t divisor = base_divisors[i];
