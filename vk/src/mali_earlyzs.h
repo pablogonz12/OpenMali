@@ -4,7 +4,7 @@
 
 #include <stdbool.h>
 
-/* Valhall DCD encodings. Adapted from the decision in pan_earlyzs.c. */
+/* Valhall DCD encodings. */
 enum mali_zs_mode { MALI_ZS_EARLY = 0, MALI_ZS_WEAK = 2, MALI_ZS_LATE = 3 };
 struct mali_earlyzs_input {
    bool writes_zs, discard, writes_coverage, alpha_to_coverage;
@@ -15,13 +15,22 @@ struct mali_earlyzs_result { unsigned kill, update; };
 static inline struct mali_earlyzs_result
 mali_earlyzs_decide(struct mali_earlyzs_input i)
 {
-   bool late_update = i.writes_zs || i.alpha_to_coverage ||
-      ((i.discard || i.writes_coverage || i.alpha_to_coverage) && i.zs_write_or_query);
-   bool late_kill = i.writes_zs || i.side_effects;
+   /* Explicit early tests take priority over every shader coverage change. */
    if (i.early_tests)
       return (struct mali_earlyzs_result){ MALI_ZS_EARLY, MALI_ZS_EARLY };
-   unsigned early = i.tests_always_pass ? MALI_ZS_WEAK : MALI_ZS_EARLY;
-   return (struct mali_earlyzs_result){ late_kill ? MALI_ZS_LATE : early,
-                                        late_update ? MALI_ZS_LATE : early };
+   struct mali_earlyzs_result result;
+   result.kill = result.update = i.tests_always_pass ? MALI_ZS_WEAK : MALI_ZS_EARLY;
+   /* A fragment-written test value must be available before either action. */
+   if (i.writes_zs)
+      result.kill = result.update = MALI_ZS_LATE;
+   /* Global stores must execute even on fragments that fail the tests. */
+   if (i.side_effects)
+      result.kill = MALI_ZS_LATE;
+   /* Coverage can change the set of samples written or counted. Alpha to
+    * coverage also requires a late update on Valhall without such writes. */
+   if (i.alpha_to_coverage ||
+       (i.zs_write_or_query && (i.discard || i.writes_coverage)))
+      result.update = MALI_ZS_LATE;
+   return result;
 }
 #endif
