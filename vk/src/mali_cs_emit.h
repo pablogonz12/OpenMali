@@ -262,6 +262,7 @@ struct mali_att {
 };
 
 struct mali_frame {
+   uint64_t frame_argument;              /* FBD fragment frame argument; zero for the current single-layer path */
    unsigned width, height;                /* framebuffer size (attachment extent) */
    int32_t area[4];                       /* render area x, y, w, h */
    bool has_colour, has_zs, has_st;       /* has_st: S8 plane attached (st.va/row_stride/clear/clear_stencil/store); independent of has_zs */

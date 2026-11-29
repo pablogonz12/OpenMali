@@ -64,12 +64,13 @@ int kb_fb_pack(uint8_t *out, const struct kb_fb_params *p)
 	uint32_t *r = (uint32_t *)(void *)(out + KB_FB_FBD_SIZE + (ext ? KB_FB_ZSEXT_SIZE : 0)); /* RGB Render Target */
 
 	put(f, 0, 0, 3, p->pre_frame_0);                         /* Pre Frame 0 mode (0 = never) */
+	put(f, 2, 0, 32, (uint32_t)p->frame_argument);
+	put(f, 3, 0, 32, (uint32_t)(p->frame_argument >> 32));
 	put(f, 6, 0, 32, (uint32_t)p->frame_shader_dcds_va);     /* Frame Shader DCDs (0 = none) */
 	put(f, 7, 0, 32, (uint32_t)(p->frame_shader_dcds_va >> 32));
 	put(f, 4, 0, 32, (uint32_t)p->sample_locations_va);  /* Sample Locations pointer */
 	put(f, 5, 0, 32, (uint32_t)(p->sample_locations_va >> 32));
-	/* word 0: Pre Frame 0/1 (0:0, 0:3), Post Frame (0:6): all 0 = never. Words 2..7: frame argument, sample locations,
-	 * frame shader DCDs: unused (0). */
+	/* word 0: Pre Frame 0/1 (0:0, 0:3), Post Frame (0:6); words 2..7 carry the frame argument and descriptor pointers. */
 	put(f, 8, 0, 16, p->width - 1);                          /* Width - 1 */
 	put(f, 8, 16, 16, p->height - 1);                        /* Height - 1 */
 	put(f, 9, 0, 16, 0);                                     /* Bound Min X */

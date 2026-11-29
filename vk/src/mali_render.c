@@ -350,6 +350,7 @@ mali_render_pack_fbd_pf_crc(const struct mali_env *env, const struct mali_frame 
    if (!f->width || !f->height)
       return -EINVAL;
    memset(&p, 0, sizeof p);
+   p.frame_argument = f->frame_argument;
    p.width = f->width;
    p.height = f->height;
    p.rt_gpu_va = f->colour.va;

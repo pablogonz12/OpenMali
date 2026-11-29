@@ -32,6 +32,7 @@ struct kb_fb_params {
 	uint32_t surface_stride;      /* bytes per layer (0 = stride*height) */
 	uint8_t clear_r, clear_g, clear_b, clear_a;
 	uint64_t sample_locations_va; /* sample-position table (pattern 0 at offset 0); PanVK always sets it */
+	uint64_t frame_argument;      /* fragment shader frame argument (FBD words 2..3) */
 	uint64_t tiler_va;            /* Tiler Context pointer; 0 = geometry-less frame */
 	/* experiment knobs (defaults 0 = the documented configuration) */
 	unsigned no_clean_tile_write; /* 0 (default): Clean Tile Write Enable set, empty tiles are written */

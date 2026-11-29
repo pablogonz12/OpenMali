@@ -74,6 +74,23 @@ int main(void)
    struct mali_frame f;
    unsetenv("MALI_BBOX32");
 
+   /* Frame argument encoding only: this does not implement layered jobs. */
+   for (unsigned ai = 0; ai < 3; ai++) {
+      struct mali_env env = {.arch = archs[ai], .tile_log2 = 10};
+      base(&f);
+      for (unsigned layer = 0; layer < 2; layer++) {
+         f.frame_argument = layer;
+         EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0),
+                "v%u frame argument pack layer %u", archs[ai], layer);
+         EXPECT(word(a, 2) == layer && word(a, 3) == 0,
+                "v%u frame argument layer %u", archs[ai], layer);
+      }
+      f.frame_argument = 0x123456789abcdef0ull;
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0) &&
+             word(a, 2) == 0x9abcdef0u && word(a, 3) == 0x12345678u,
+             "v%u full frame argument", archs[ai]);
+   }
+
    if (getenv("MALI_CRC") && !strcmp(getenv("MALI_CRC"), "1")) {
       struct mali_env env = {.arch = 11, .tile_log2 = 10};
       base(&f);
