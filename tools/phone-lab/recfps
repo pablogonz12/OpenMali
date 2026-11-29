@@ -1,0 +1,105 @@
+#!/usr/bin/python3 -I
+"""Measure recorded video packet timing, not GPU or panel refresh rate."""
+import argparse
+import json
+import math
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+
+def probe(path, *args):
+    return subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", *args, str(path)],
+        text=True, stderr=subprocess.PIPE, timeout=60)
+
+
+def percentile(values, p):
+    values = sorted(values)
+    pos = (len(values) - 1) * p
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    return values[lo] + (values[hi] - values[lo]) * (pos - lo)
+
+
+def measure(directory):
+    video = directory / "rec.mp4"
+    meta = json.loads((directory / "run.json").read_text())
+    env = meta.get("env") or []
+    if isinstance(env, dict):
+        env = [f"{k}={v}" for k, v in env.items()]
+    env = [e for e in env if e.startswith("MALI_")]
+    row = dict(run=str(directory), frames=None, duration_s=None,
+               displayed_fps=None, p50_ms=None, p95_ms=None, p99_ms=None,
+               intervals_over_2x_median=None, env=env, method=None)
+    text = probe(video, "-show_entries", "packet=pts_time", "-of", "csv=p=0")
+    pts = []
+    for line in text.splitlines():
+        try:
+            value = float(line.strip().split(",")[0])
+            if math.isfinite(value):
+                pts.append(value)
+        except ValueError:
+            pass
+    pts.sort()
+    if len(pts) >= 2 and len(pts) == len(text.splitlines()) and all(
+            b > a for a, b in zip(pts, pts[1:])):
+        intervals = [(b - a) * 1000 for a, b in zip(pts, pts[1:])]
+        duration = pts[-1] - pts[0]
+        median = statistics.median(intervals)
+        row.update(frames=len(pts), duration_s=duration,
+                   displayed_fps=(len(pts) - 1) / duration,
+                   p50_ms=median, p95_ms=percentile(intervals, .95),
+                   p99_ms=percentile(intervals, .99),
+                   intervals_over_2x_median=sum(x > 2 * median for x in intervals),
+                   method="packet_pts_span")
+    else:
+        data = json.loads(probe(video, "-count_frames", "-show_entries",
+                                "stream=nb_read_frames,duration:format=duration",
+                                "-of", "json"))
+        stream = data["streams"][0]
+        frames = int(stream["nb_read_frames"])
+        duration = float(stream.get("duration") or data["format"]["duration"])
+        if frames < 1 or duration <= 0:
+            raise ValueError("no frames or positive container duration")
+        row.update(frames=frames, duration_s=duration,
+                   displayed_fps=frames / duration, method="frame_count")
+    return row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--table", action="store_true")
+    parser.add_argument("runs", nargs="+", type=Path)
+    args = parser.parse_args()
+    rows = []
+    failed = False
+    for run in args.runs:
+        try:
+            rows.append(measure(run))
+        except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+            print(f"{run}: {exc}", file=sys.stderr)
+            failed = True
+    if args.table:
+        headers = ["run", "frames", "duration_s", "fps", "p50_ms", "p95_ms",
+                   "p99_ms", ">2x", "MALI env"]
+        data = []
+        for r in rows:
+            fmt = lambda x: "-" if x is None else f"{x:.3f}"
+            data.append([Path(r["run"]).name, str(r["frames"]), fmt(r["duration_s"]),
+                         fmt(r["displayed_fps"]), fmt(r["p50_ms"]), fmt(r["p95_ms"]),
+                         fmt(r["p99_ms"]), str(r["intervals_over_2x_median"])
+                         if r["intervals_over_2x_median"] is not None else "-",
+                         " ".join(r["env"]) or "-"])
+        widths = [max(len(str(row[i])) for row in [headers] + data) for i in range(len(headers))]
+        for row in [headers] + data:
+            print("  ".join(str(v).ljust(widths[i]) for i, v in enumerate(row)).rstrip())
+    else:
+        for row in rows:
+            print(json.dumps(row, allow_nan=False))
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
