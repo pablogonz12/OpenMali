@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "kbase_draw.h"
+#include "kbase_cs.h"
 #include "mali_image.h"
 #include "mali_crc.h"
 #include "mali_cs_emit.h"
@@ -17,6 +18,8 @@
 #include "mali_pipeline_layout.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
+#include "genxml/v10_pack.h"
+#include "lib/pan_encoder.h"
 
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
@@ -425,6 +428,76 @@ static int
 test_attr_instance(void)
 {
    uint32_t a[8];
+   /* Execute the actual generated CSF arithmetic for indirect firstInstance,
+    * including both signed halves of the input domain and wraparound. */
+   static const uint32_t bases[] = {0, 1, 3, 4, 20, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+   static const uint32_t strides[] = {0, 1, 4, 12, 20, 0xffffffffu};
+   for (unsigned i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+      for (unsigned j = 0; j < sizeof(strides) / sizeof(strides[0]); j++) {
+         uint64_t ins[160];
+         uint32_t regs[4] = {bases[i], 0, 0, 0};
+         unsigned n = kb_cs_mul_imm32(ins, 1, 2, 0, strides[j], 17);
+         CHECK(n <= 160, "indirect multiply overflow");
+         for (unsigned pc = 0; pc < n; pc++) {
+            uint64_t w = ins[pc];
+            unsigned op = w >> 56, dst = (w >> 48) & 255, src = (w >> 40) & 255;
+            if (op == KB_CS_OP_MOVE32) regs[dst] = (uint32_t)w;
+            else if (op == KB_CS_OP_ADD_IMM32) regs[dst] = regs[src] + (uint32_t)w;
+            else if (op == KB_CS_OP_BRANCH) {
+               unsigned cond = (w >> 28) & 15;
+               if (cond == 6 || (cond == 5 && (int32_t)regs[src] >= 0))
+                  pc += (int16_t)w;
+            } else CHECK(0, "unknown multiply opcode %u", op);
+         }
+         CHECK(regs[1] == 17u + bases[i] * strides[j] && regs[0] == bases[i],
+               "indirect base %u stride %u result %u", bases[i], strides[j], regs[1]);
+         static const uint32_t divs[] = {0, 1, 4, 20};
+         for (unsigned d = 0; d < sizeof(divs) / sizeof(divs[0]); d++)
+            for (uint32_t instance = 0; instance < 42; instance++) {
+               uint32_t advance = divs[d] ? instance / divs[d] : 0;
+               uint32_t actual = regs[1] + advance * strides[j];
+               uint32_t want = 17u + (bases[i] + advance) * strides[j];
+               CHECK(actual == want, "indirect divisor %u instance %u", divs[d], instance);
+            }
+      }
+   }
+   static const uint32_t base_divisors[] = {0, 1, 4, 20};
+   for (unsigned i = 0; i < sizeof(base_divisors) / sizeof(base_divisors[0]); i++) {
+      uint32_t divisor = base_divisors[i];
+      kb_draw_attr_1d(a, 0x123, 0, 18, 16, 12);
+      kb_draw_attr_instance_base(a, divisor, 12, 3);
+      CHECK(a[2] == 52 && a[4] == (divisor ? 12u : 0u),
+            "direct firstInstance 3 divisor %u offset %u stride %u", divisor, a[2], a[4]);
+      for (uint32_t instance = 0; instance < 45; instance++) {
+         uint32_t hw = a[2] + (divisor ? instance / divisor * a[4] : 0);
+         uint32_t expected = 16 + (3 + (divisor ? instance / divisor : 0)) * 12;
+         CHECK(hw == expected, "direct instance %u divisor %u", instance, divisor);
+      }
+   }
+   /* Compare the entire descriptor against Mesa's generated v10 packer and
+    * divisor helper, including the POT and NPOT cases used by CTS. */
+   static const uint32_t divisors[] = {1, 2, 4, 8, 3, 5, 7, 20, 1000, 65535, 0xfffffff};
+   for (unsigned i = 0; i < sizeof(divisors) / sizeof(divisors[0]); i++) {
+      uint32_t d = divisors[i];
+      struct MALI_ATTRIBUTE m = {
+         MALI_ATTRIBUTE_header,
+         .attribute_type = MALI_ATTRIBUTE_TYPE_1D,
+         .frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE,
+         .format = 0x123, .buffer_index = 18, .offset = 16, .stride = 8,
+      };
+      if (d > 1 && !(d & (d - 1))) {
+         m.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
+         m.divisor_r = __builtin_ctz(d);
+      } else if (d > 1) {
+         m.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
+         m.divisor_d = pan_compute_npot_divisor(d, &m.divisor_r, &m.divisor_e);
+      }
+      struct mali_attribute_packed expected;
+      MALI_ATTRIBUTE_pack(&expected, &m);
+      kb_draw_attr_1d(a, 0x123, 0, 18, 16, 8);
+      kb_draw_attr_instance(a, d);
+      CHECK(!memcmp(a, &expected, sizeof(a)), "Mesa descriptor divisor %u", d);
+   }
    kb_draw_attr_1d(a, 0x123, 0, 18, 16, 8);
    kb_draw_attr_instance(a, 1);
    CHECK(((a[0] >> 4) & 0xf) == 1 && !(a[0] & (1u << 8)) && ((a[1] >> 6) & 3) == 1 && a[5] == 0 && a[2] == 16 && a[3] == 18 && a[4] == 8,
