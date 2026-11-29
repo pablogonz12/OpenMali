@@ -40,7 +40,10 @@ struct mali_compile_opts {
    size_t spirv_words;
    const char *entry;             /* NULL = "main" */
    unsigned xfb_pc;               /* VS only: push-constant offset of the 4 XFB buffer addresses (app push size) */
-   unsigned xfb;                  /* VS only: the pipeline layout reserves 32 B at xfb_pc for them (0 = no XFB) */
+   unsigned xfb;                  /* VS only: 0 = no XFB; MALI_XFB_STORES = lower the declared XFB outputs to global stores at the
+                                   * 4 buffer addresses in the reserved push-constant area; MALI_XFB_PLAIN = the same XFB-declaring
+                                   * shader compiled so that it stores nothing (the variant a draw outside a capture range runs,
+                                   * mali_pipeline.c) */
    unsigned fau_reserved;         /* 32-bit FAU words owned by the driver; 0 = default (VS 24, FS 8, CS 8) */
    unsigned push_base;            /* byte offset of the API push constant block inside the FAU table; VS default 40 (words 0-5 viewport, 6 BaseVertex, 7 BaseInstance, 8 DrawIndex), else 0 */
    int push_base_set;             /* 0: use the default above */
@@ -53,8 +56,6 @@ struct mali_compile_opts {
    const char *fs_entry;
    const struct mali_compile_layout *layout;  /* NULL = descriptor-free (texture handle stub); else M7 descriptor lowering (UBO/SSBO/textures) */
    unsigned clip_distances;       /* FS: gl_ClipDistance count written by the VS (compiled.vs_clip_distances); the FS discards where an interpolated distance < 0 */
-   unsigned cull_distances;       /* FS: gl_CullDistance count written by the VS (compiled.vs_cull_distances); the VS stores d>=0 as 1, the FS discards where one interpolates to 0 (all three vertices negative) */
-   unsigned cull_varying;         /* FS: the varying the VS wrote the merged clip+cull array in (compiled.cull_varying). NOT num_inputs: the VS's gl_Position takes varying 0, so the array is at 1 even when the FS reads nothing */
    int sample_shading;            /* FS: pipeline sampleShadingEnable with minSampleShading * samples > 1 (PanVK: nir->info.fs.uses_sample_shading) */
    int strip_psiz;                /* VS: drop the PointSize output (non-point topologies; the HW would read it as an array) */
    unsigned nspec;                         /* VkSpecializationInfo: mapEntryCount (0 = none) */
@@ -82,20 +83,18 @@ struct mali_compiled {
    uint32_t uses_ld_var, wait_6, wait_7, writes_global;
    /* FS */
    uint32_t fs_can_discard, fs_writes_depth, fs_writes_stencil, fs_writes_colour, fs_early_fragment_tests, fs_can_early_z, fs_can_fpk, fs_sidefx, fs_reads_frag_coord;
+   uint32_t fs_requires_helper_threads;
    /* VS */
    uint32_t vs_writes_point_size, vs_secondary_enable, vs_secondary_offset, vs_secondary_work_reg_count;
    uint64_t vs_secondary_preload;
    uint32_t vs_clip_distances;    /* VS: gl_ClipDistance array size (0 = none) */
    uint32_t noperspective_mask;   /* VS: FS's noperspective bitfield inlined into the code; FS: the bitfield its inputs use */
-   uint32_t vs_cull_distances;    /* VS: gl_CullDistance array size (0 = none), lowered to 0/1 varyings */
-   uint32_t cull_varying;         /* VS: driver_location of the merged clip+cull varying (handed to the FS compile); FS: the one it read */
-   uint32_t cull_varying_first;   /* the varying carrying cull distance 0 / the last one: the pipeline refuses a VS/FS disagreement */
-   uint32_t cull_varying_last;
    uint32_t generic_size_B;       /* VS: size of the generic varying section per vertex */
    uint32_t nvarying;
    struct mali_varying_slot varying[64];   /* VS: layout it writes; FS: layout it reads */
    struct mali_varying_blob layout;        /* VS: pass to the FS compile (link_vs) */
    uint32_t local_size[3];        /* CS: workgroup size */
+   uint32_t cs_num_workgroups;    /* CS: FAU bytes 0..11 hold dispatch group counts; API push block starts at byte 16 */
    uint32_t allow_merge;          /* CS: COMPUTE_SIZE_WORKGROUP bit 31 (no shared memory, workgroup barrier or subgroup op: HW may merge workgroups) */
    uint32_t subgroup_size;        /* CS: the warp width the code was compiled for (mali_subgroup_size_for_arch) */
    uint32_t cache_hit;            /* 1 if this result came from the disk cache */
@@ -123,6 +122,11 @@ int mali_compile_blend(const struct mali_blend_opts *o, struct mali_compiled *ou
  * VK_ERROR_FEATURE_NOT_PRESENT rather than VK_ERROR_INVALID_SHADER_NV). */
 #define MALI_COMPILE_UNSUPPORTED (-2)
 
+/* mali_compile_opts.xfb modes. Two different binaries come out of ONE XFB-declaring vertex shader: STORES (capture range
+ * open: store the recorded outputs at the 4 buffer addresses) and PLAIN (no range open: store nothing). Both are legal
+ * inputs, so neither may be refused, and the cache key must separate them. */
+#define MALI_XFB_STORES 1u
+#define MALI_XFB_PLAIN  2u
 int mali_compile(const struct mali_compile_opts *o, struct mali_compiled *out, char *err, size_t errsz);
 
 /* 1 when the SPIR-V declares transform-feedback outputs (OpDecorate ... DecorationXfbBuffer), i.e. when the

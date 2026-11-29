@@ -30,8 +30,6 @@ VKAPI_ATTR VkResult VKAPI_CALL wsi_AcquireNextImageKHR(VkDevice device, VkSwapch
 VKAPI_ATTR VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo);
 VKAPI_ATTR void VKAPI_CALL wsi_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
                                                   const VkAllocationCallbacks *pAllocator);
-VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
-                                                    uint64_t timeout);
 #if defined(VK_USE_PLATFORM_XCB_KHR)
 VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice, uint32_t,
                                                                              xcb_connection_t *, xcb_visualid_t);
@@ -44,6 +42,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceWaylandPresentationSupportKH
 VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXlibPresentationSupportKHR(VkPhysicalDevice, uint32_t,
                                                                               Display *, VisualID);
 #endif
+VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
+                                                    uint64_t timeout);
 
 #include "vk_alloc.h"
 #include "vk_queue.h"      /* VK_FROM_HANDLE(vk_queue) */
@@ -67,7 +67,6 @@ VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXlibPresentationSupportKHR(V
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
-#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -251,12 +250,12 @@ mali_wsi_x11_forced_dmabuf(void)
  * decision, so they all describe the path the swapchain will really use.
  * Untouched when the server has DRI3 *and* Present (the dma-buf path, which the CMF and X8 use), and
  * MALI_WSI=dmabuf still forces dma-buf everywhere. */
+static bool mali_wsi_x11_sw_decided(const struct mali_physical_device *pdev, uintptr_t conn, int platform);
 static void mali_wsi_info_add(VkSwapchainKHR sc, VkIcdSurfaceBase *surface, const VkSwapchainCreateInfoKHR *ci,
                               struct wsi_swapchain *chain, bool sw);
 static void mali_wsi_info_remove(VkSwapchainKHR sc);   /* #329: the MALI_WSI_DUMP / MALI_WSI_DEBUG chain table */
 static void mali_wsi_present_trace(struct mali_device *dev, VkSwapchainKHR handle, struct wsi_swapchain *chain,
                                    uint32_t image_index);
-static bool mali_wsi_x11_sw_decided(const struct mali_physical_device *pdev, uintptr_t conn, int platform);
 static bool mali_wsi_x11_sw_record(struct mali_physical_device *pdev, uintptr_t conn, int platform);
 static uintptr_t mali_wsi_x11_conn(VkIcdSurfaceBase *surface);
 
@@ -348,8 +347,6 @@ mali_wsi_x11_log_surface(struct mali_physical_device *pdev, VkIcdSurfaceBase *su
    }
 }
 
-/* The MALI_WSI_DUMP / MALI_WSI_DEBUG per-chain record. */
-static void mali_wsi_info_remove(VkSwapchainKHR sc);
 /* One wsi call's present path, as the wsi_device it runs on. Two immutable instances live in the pdev (the dma-buf
  * one wsi_device_init built, and the software copy mali_wsi_init makes), so a call only has to point the physical
  * device's wsi_device at the right one - nothing is mutated, and a swapchain keeps the instance it was created with
@@ -380,139 +377,14 @@ static uint64_t mali_wsi_present_id_take(VkSwapchainKHR sc);
  * whole wait timeout on every frame presented on this path and never see a completed present. The frame is already on
  * the server when our present returns (copy + xcb_flush), so report it as presented: a false VK_TIMEOUT blocks the
  * client on every frame. Every other chain keeps Mesa's own wait. */
-/* Per-chain mode and present-id record, for vkWaitForPresentKHR. The device-wide wsi_device->sw cannot be used at
- * wait time: it is a per-call value, and on a hardware device a later software X11 chain would make an earlier
- * dma-buf chain report success for a present that has not happened (CodeRabbit on #335, vk/src/mali_wsi.c:243/244).
- * `done` is the highest present id this driver has finished for the chain; a software present is finished when
- * vkQueuePresentKHR returns (the image copy and the xcb_flush are done), so ids up to it need no wait at all. */
-struct mali_wsi_id_chain {
-   VkSwapchainKHR sc;
-   bool sw;
-   bool failed;    /* the last present of this chain was rejected: a waiter must not block forever (CR #335 :324) */
-   uint64_t done;
-};
-static struct mali_wsi_id_chain mali_wsi_id_chains[16];
-static pthread_mutex_t mali_wsi_id_lock = PTHREAD_MUTEX_INITIALIZER;
-
-/* False when every slot is taken: the caller must then fail the creation rather than run an unrecorded chain whose
- * waits would fall through to Mesa's (CodeRabbit #335, vk/src/mali_wsi.c:258). */
-static bool
-mali_wsi_id_add(VkSwapchainKHR sc, bool sw)
-{
-   bool added = false;
-   pthread_mutex_lock(&mali_wsi_id_lock);
-   struct mali_wsi_id_chain *slot = NULL;
-   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++) {
-      if (mali_wsi_id_chains[i].sc == sc) { slot = &mali_wsi_id_chains[i]; break; }
-      if (!mali_wsi_id_chains[i].sc && !slot) slot = &mali_wsi_id_chains[i];
-   }
-   if (slot) { *slot = (struct mali_wsi_id_chain){.sc = sc, .sw = sw, .done = 0}; added = true; }
-   pthread_mutex_unlock(&mali_wsi_id_lock);
-   return added;
-}
-
-static void
-mali_wsi_id_remove(VkSwapchainKHR sc)
-{
-   pthread_mutex_lock(&mali_wsi_id_lock);
-   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
-      if (mali_wsi_id_chains[i].sc == sc) mali_wsi_id_chains[i] = (struct mali_wsi_id_chain){0};
-   pthread_mutex_unlock(&mali_wsi_id_lock);
-}
-
-static bool
-mali_wsi_id_get(VkSwapchainKHR sc, bool *sw, uint64_t *done, bool *failed)
-{
-   bool found = false;
-   /* Completion and failure come out of the same locked snapshot: read separately, a present that completes id 1
-    * and then rejects id 2 between the two reads made a wait for id 1 return OUT_OF_DATE (CR #335, :366). */
-   pthread_mutex_lock(&mali_wsi_id_lock);
-   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
-      if (mali_wsi_id_chains[i].sc == sc) {
-         if (sw) *sw = mali_wsi_id_chains[i].sw;
-         if (done) *done = mali_wsi_id_chains[i].done;
-         if (failed) *failed = mali_wsi_id_chains[i].failed;
-         found = true;
-         break;
-      }
-   pthread_mutex_unlock(&mali_wsi_id_lock);
-   return found;
-}
-
-static void
-mali_wsi_id_fail(VkSwapchainKHR sc)
-{
-   pthread_mutex_lock(&mali_wsi_id_lock);
-   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
-      if (mali_wsi_id_chains[i].sc == sc)
-         mali_wsi_id_chains[i].failed = true;
-   pthread_mutex_unlock(&mali_wsi_id_lock);
-}
-
-static void
-mali_wsi_id_ok(VkSwapchainKHR sc)
-{
-   /* A later present that went through proves the chain is presentable again (a retry after OUT_OF_DEVICE_MEMORY
-    * previously poisoned it for good: CR #335, vk/src/mali_wsi.c:872). */
-   pthread_mutex_lock(&mali_wsi_id_lock);
-   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
-      if (mali_wsi_id_chains[i].sc == sc)
-         mali_wsi_id_chains[i].failed = false;
-   pthread_mutex_unlock(&mali_wsi_id_lock);
-}
-
-static void
-mali_wsi_id_done(VkSwapchainKHR sc, uint64_t id)
-{
-   pthread_mutex_lock(&mali_wsi_id_lock);
-   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
-      if (mali_wsi_id_chains[i].sc == sc && id > mali_wsi_id_chains[i].done)
-         mali_wsi_id_chains[i].done = id;
-   pthread_mutex_unlock(&mali_wsi_id_lock);
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_wsi_wait_for_present(VkDevice device, VkSwapchainKHR swapchain, uint64_t present_id, uint64_t timeout)
 {
-   /* chain->wsi is the instance the chain was created with (wsi_CreateSwapchainKHR stores it in chain->base.wsi), and
-    * only an X11 surface ever switches the device to the software path (mali_wsi_create_swapchain above), so a
-    * software chain here is an X11 software chain. #323's per-chain table (mali_wsi_x11_chain_mode) replaces this
-    * check when it lands. */
-   bool sw = false, failed = false;
-   uint64_t done = 0;
-   if (mali_wsi_id_get(swapchain, &sw, &done, &failed) && sw) {
-      if (present_id <= done)
-         return VK_SUCCESS;   /* already on the server: the copy and the xcb_flush finished in vkQueuePresentKHR */
-      /* A present of this chain was rejected as unpresentable: an unbounded waiter must not poll forever
-       * (vkWaitForPresentKHR returns VK_ERROR_OUT_OF_DATE_KHR in that case). After the completed-id check, so a
-       * later rejection cannot make an id that did complete fail (CR #335, :872). */
-      if (failed)
-         return VK_ERROR_OUT_OF_DATE_KHR;
-      /* Not presented yet: block like wsi_WaitForPresentKHR would, and honour the timeout (0 = poll once).
-       * Elapsed time is measured, not assumed: nanosleep returns early on EINTR (CodeRabbit #335, :315), and
-       * UINT64_MAX means "no timeout" and must keep polling (:318). */
-      struct timespec t0, now;
-      clock_gettime(CLOCK_MONOTONIC, &t0);
-      for (;;) {
-         struct timespec ts = {0, 1000 * 1000};
-         nanosleep(&ts, NULL);
-         /* Completion and failure are re-read every iteration: another thread may reject a present while this one
-          * waits (CR #335, vk/src/mali_wsi.c:337). */
-         if (!mali_wsi_id_get(swapchain, &sw, &done, &failed) || !sw)
-            return VK_ERROR_OUT_OF_DATE_KHR;   /* the chain was destroyed while waiting */
-         if (present_id <= done)
-            return VK_SUCCESS;
-         if (failed)
-            return VK_ERROR_OUT_OF_DATE_KHR;
-         if (timeout == UINT64_MAX)
-            continue;
-         clock_gettime(CLOCK_MONOTONIC, &now);
-         const uint64_t elapsed = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000000ull +
-                                  (uint64_t)(now.tv_nsec - t0.tv_nsec);
-         if (elapsed >= timeout)
-            return VK_TIMEOUT;
-      }
-   }
+   /* #323 records the instance each X11 chain was created on (mali_wsi_sw_enter_value), so this is the chain's own
+    * decision, not the device-wide one: a dma-buf chain on the same connection keeps Mesa's real present wait. */
+   bool sw = false;
+   if (mali_wsi_x11_chain_mode(swapchain, &sw) && sw)
+      return VK_SUCCESS;
    return wsi_WaitForPresentKHR(device, swapchain, present_id, timeout);
 }
 
@@ -541,7 +413,6 @@ mali_wsi_destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAl
     * the new chain's entry (CR #323 N3). */
    mali_wsi_info_remove(swapchain);   /* #329's dump table: drop it before Mesa frees the chain */
    mali_wsi_x11_chain_remove(swapchain);
-   mali_wsi_id_remove(swapchain);   /* #335's present-id table */
    mali_x11_shm_destroy(swapchain);
    wsi_DestroySwapchainKHR(device, swapchain, alloc);
    if (is_x11)
@@ -1444,8 +1315,8 @@ present_image(struct wsi_swapchain *chain, uint32_t image_index, struct wsi_imag
  * vkQueuePresentKHR can read the frame back before wsi_common is handed it. That is where mali_wsi_present_trace()
  * runs.
  *
- * Nothing here costs anything unless the environment is set: the prefix and both cadences are resolved once behind
- * pthread_once (thread-safe, and never a getenv on the present path).
+ * Nothing here costs anything unless the environment is set: one cached getenv for the prefix, one for the debug
+ * cadence.
  */
 #define MALI_WSI_INFO_SLOTS 32
 
@@ -1463,11 +1334,9 @@ struct mali_wsi_chain_info {
    VkImageUsageFlags usage;
    VkPresentModeKHR mode;
    int slot;
-   unsigned chain_id;           /* monotonically increasing, never reused (dropdown/dump names) */
    bool sw;
    uint64_t presents;           /* frames presented through this chain (atomic) */
 };
-static unsigned mali_wsi_chain_seq;
 
 static struct mali_wsi_chain_info mali_wsi_infos[MALI_WSI_INFO_SLOTS];
 static pthread_mutex_t mali_wsi_infos_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1515,32 +1384,16 @@ mali_wsi_surface_of(VkIcdSurfaceBase *surface)
 }
 
 static struct mali_wsi_chain_info *
-mali_wsi_info_find_locked(VkSwapchainKHR sc)   /* caller holds mali_wsi_infos_lock */
+mali_wsi_info_find(VkSwapchainKHR sc)
 {
    if (!sc)
       return NULL;
+   /* Read-only: an entry is added and removed around the chain's own lifetime, and a present of that chain cannot
+    * race its destroy (Vulkan's external synchronisation of vkDestroySwapchainKHR). */
    for (unsigned i = 0; i < MALI_WSI_INFO_SLOTS; i++)
       if (mali_wsi_infos[i].active && mali_wsi_infos[i].swapchain == sc)
          return &mali_wsi_infos[i];
    return NULL;
-}
-
-/* The present path's view of a chain: bump its frame counter and copy the record while the registry lock is held, so
- * a present of one chain cannot scan the table while another chain is added or removed (CR body finding,
- * vk/src/mali_wsi.c:597-599). The copy is what the dump and the summary line read afterwards, outside the lock. */
-static bool
-mali_wsi_info_present(VkSwapchainKHR sc, struct mali_wsi_chain_info *out)
-{
-   bool found = false;
-   pthread_mutex_lock(&mali_wsi_infos_lock);
-   struct mali_wsi_chain_info *e = mali_wsi_info_find_locked(sc);
-   if (e) {
-      *out = *e;
-      out->presents = __atomic_add_fetch(&e->presents, 1, __ATOMIC_RELAXED);
-      found = true;
-   }
-   pthread_mutex_unlock(&mali_wsi_infos_lock);
-   return found;
 }
 
 static void
@@ -1567,18 +1420,6 @@ mali_wsi_info_add(VkSwapchainKHR sc, VkIcdSurfaceBase *surface, const VkSwapchai
       e->mode = ci->presentMode;
       e->sw = sw;
       e->slot = (int)(e - mali_wsi_infos);
-      /* The slot index is a registry index and is reused once a chain is destroyed; the creation id is not, so a
-       * replacement chain's frame 30 cannot open (and truncate) its predecessor's dump (CR thread, :1178). */
-      e->chain_id = __atomic_add_fetch(&mali_wsi_chain_seq, 1, __ATOMIC_RELAXED);
-   } else {
-      /* Diagnostics only: the chain still works, it just has no record, so no dump and no summary line. Say it once
-       * instead of leaving a silent hole in the evidence (CR thread, vk/src/mali_wsi.c:1165). */
-      static bool warned;
-      if (!warned) {
-         warned = true;
-         fprintf(stderr, "mali_vk: wsi: all %d diagnostic records are in use; this swapchain gets no MALI_WSI_DUMP / "
-                         "summary lines (the chain itself is unaffected)\n", MALI_WSI_INFO_SLOTS);
-      }
    }
    pthread_mutex_unlock(&mali_wsi_infos_lock);
 }
@@ -1587,7 +1428,7 @@ static void
 mali_wsi_info_remove(VkSwapchainKHR sc)
 {
    pthread_mutex_lock(&mali_wsi_infos_lock);
-   struct mali_wsi_chain_info *e = mali_wsi_info_find_locked(sc);
+   struct mali_wsi_chain_info *e = mali_wsi_info_find(sc);
    if (e) {
       memset(e, 0, sizeof *e);   /* clears `active` and frees the slot */
       e->swapchain = VK_NULL_HANDLE;
@@ -1595,49 +1436,33 @@ mali_wsi_info_remove(VkSwapchainKHR sc)
    pthread_mutex_unlock(&mali_wsi_infos_lock);
 }
 
-/* The diagnostics configuration, resolved once behind pthread_once: the present path must not call getenv per frame
- * when the dump is off, and concurrent first presents on different queues must not publish `prefix`/`every`
- * half-written (C data race, not a publication mechanism; CR thread, vk/src/mali_wsi.c:1203). */
-static pthread_once_t mali_wsi_cfg_once = PTHREAD_ONCE_INIT;
-static const char *mali_wsi_cfg_prefix;
-static unsigned mali_wsi_cfg_dump_every = 30, mali_wsi_cfg_debug_every = 60;
+/* MALI_WSI_DUMP=<prefix>, cached: the present path must not call getenv per frame when the dump is off. */
+static const char *
+mali_wsi_dump_prefix(void)
+{
+   static int on = -1;
+   static const char *prefix;
+   if (on < 0) {
+      prefix = getenv("MALI_WSI_DUMP");
+      on = prefix && prefix[0] ? 1 : 0;
+   }
+   return on ? prefix : NULL;
+}
 
-/* Every MALI_*_EVERY value is narrowed to unsigned and used as a modulo: a value above UINT_MAX (MALI_WSI_DUMP_EVERY=
- * 4294967296 on a 64-bit long) used to narrow to 0 and divide by zero at the next present (CR thread,
- * vk/src/mali_wsi.c:1215). Anything unusable falls back to the default, which is never 0. */
 static unsigned
 mali_wsi_env_every(const char *name, unsigned dflt)
 {
    const char *e = getenv(name);
    if (!e || !e[0])
-      return dflt ? dflt : 1;
-   errno = 0;
+      return dflt;
    const unsigned long v = strtoul(e, NULL, 10);
-   if (errno || v > UINT_MAX)
-      return dflt ? dflt : 1;
    return v ? (unsigned)v : 1;
-}
-
-static void
-mali_wsi_cfg_init(void)
-{
-   const char *p = getenv("MALI_WSI_DUMP");
-   mali_wsi_cfg_prefix = p && p[0] ? p : NULL;
-   mali_wsi_cfg_dump_every = mali_wsi_env_every("MALI_WSI_DUMP_EVERY", 30);
-   mali_wsi_cfg_debug_every = mali_wsi_env_every("MALI_WSI_DEBUG_EVERY", 60);
-}
-
-static const char *
-mali_wsi_dump_prefix(void)
-{
-   pthread_once(&mali_wsi_cfg_once, mali_wsi_cfg_init);
-   return mali_wsi_cfg_prefix;
 }
 
 /* The CPU decode of one texel, as 0..255 rgb. false = no decode for this format (no picture is written, only the
  * .txt line: a PPM built from the raw bytes of a 10:10:10:2 or 16-bit image would be a wrong picture, and a wrong
  * picture is worse than none). */
-enum mali_wsi_px { MALI_WSI_PX_NONE, MALI_WSI_PX_RGBA8, MALI_WSI_PX_PACK32, MALI_WSI_PX_565, MALI_WSI_PX_5551 };
+enum mali_wsi_px { MALI_WSI_PX_NONE, MALI_WSI_PX_RGBA8, MALI_WSI_PX_PACK32, MALI_WSI_PX_565 };
 
 static enum mali_wsi_px
 mali_wsi_px_kind(VkFormat f, bool *bgr)
@@ -1648,22 +1473,14 @@ mali_wsi_px_kind(VkFormat f, bool *bgr)
       *bgr = true; return MALI_WSI_PX_RGBA8;
    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
       return MALI_WSI_PX_RGBA8;
-   /* VK_FORMAT_A2B10G10R10_UNORM_PACK32 stores R in bits 0-9 and B in 20-29, so it needs the *low* channel first:
-    * bgr stays false. A2R10G10B10 is its reciprocal (R high, B low). (CR thread, vk/src/mali_wsi.c:1235) */
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-      return MALI_WSI_PX_PACK32;
-   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
       *bgr = true; return MALI_WSI_PX_PACK32;
-   case VK_FORMAT_B5G6R5_UNORM_PACK16:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      return MALI_WSI_PX_PACK32;
+   case VK_FORMAT_B5G6R5_UNORM_PACK16: case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
       *bgr = true; return MALI_WSI_PX_565;
-   case VK_FORMAT_R5G6B5_UNORM_PACK16:
+   case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
       return MALI_WSI_PX_565;
-   /* The 5551 formats are NOT 565: green is 5 bits at 6-10, the low colour at 1-5, alpha in bit 0. Decoding them
-    * with the 565 masks read an opaque black 0x0001 as (0,0,8) (CR thread, vk/src/mali_wsi.c:1239). */
-   case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
-      *bgr = true; return MALI_WSI_PX_5551;
-   case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
-      return MALI_WSI_PX_5551;
    default:
       return MALI_WSI_PX_NONE;
    }
@@ -1683,17 +1500,10 @@ mali_wsi_px_rgb(enum mali_wsi_px kind, bool bgr, const uint8_t *p, uint8_t out[3
       r = (bgr ? c2 : c0) * 255u / 1023u; g = c1 * 255u / 1023u; b = (bgr ? c0 : c2) * 255u / 1023u;
       break;
    }
-   case MALI_WSI_PX_565: {
+   default: {
       const uint16_t v = (uint16_t)((uint32_t)p[0] | (uint32_t)p[1] << 8);
       const unsigned c0 = (v >> 11) & 0x1fu, c1 = (v >> 5) & 0x3fu, c2 = v & 0x1fu;
       r = (bgr ? c2 : c0) * 255u / 31u; g = c1 * 255u / 63u; b = (bgr ? c0 : c2) * 255u / 31u;
-      break;
-   }
-   default: {
-      /* 5551: A in bit 0, low colour in 1-5, green in 6-10, high colour in 11-15. */
-      const uint16_t v = (uint16_t)((uint32_t)p[0] | (uint32_t)p[1] << 8);
-      const unsigned c0 = (v >> 11) & 0x1fu, c1 = (v >> 6) & 0x1fu, c2 = (v >> 1) & 0x1fu;
-      r = (bgr ? c2 : c0) * 255u / 31u; g = c1 * 255u / 31u; b = (bgr ? c0 : c2) * 255u / 31u;
       break;
    }
    }
@@ -1705,8 +1515,7 @@ mali_wsi_px_rgb(enum mali_wsi_px kind, bool bgr, const uint8_t *p, uint8_t out[3
  * plus one line in <prefix>.txt: comm, pid, platform, surface, WxH, VkFormat number and name, layout, mean, file.
  * The pid and comm in the name are what stop Steam's UI and Megabonk (or two runs of one game) from overwriting each
  * other: the old <prefix>-NNNNN.ppm was a per-process counter with nothing identifying the process.
- * Cost: one CPU pass over the presented BO plus a cache invalidate every N frames, on the presenting thread, after the
- * frame's submit fence has been waited for (the pixels are not readable before the GPU's writes land). */
+ * Cost: one CPU pass over the presented BO plus a cache invalidate every N frames, on the presenting thread. */
 static void
 mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index,
                       struct mali_wsi_chain_info *info, uint64_t frame)
@@ -1714,7 +1523,7 @@ mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint
    const char *prefix = mali_wsi_dump_prefix();
    if (!prefix)
       return;
-   if (frame % mali_wsi_cfg_dump_every)
+   if (frame % mali_wsi_env_every("MALI_WSI_DUMP_EVERY", 30))
       return;
 
    struct wsi_image *wi = NULL;
@@ -1761,36 +1570,27 @@ mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint
       }
    }
 
-   char ppm[1200], txt[1200];
+   char path[1200];
    uint8_t *row = NULL;
    double sum[3] = {0, 0, 0};
    const char *file = "none";
    if (!why[0]) {
-      /* The dump reads pixels the GPU wrote, so it waits for the same submit fence the shm copy does before it
-       * invalidates the CPU's view of the BO: bo_host_touch/bo_cache only maintain caches, they do not wait for the
-       * work that produced the frame, so a dump taken earlier could be a stale or half-rendered picture
-       * (CR thread, vk/src/mali_wsi.c:1452). */
-      if (dev && !present_wait_submit_fence(dev, image_index))
-         snprintf(why, sizeof why, "the frame's submit never completed (device lost or a fault): no picture");
-   }
-   if (!why[0]) {
+      /* The GPU wrote this BO: invalidate the CPU's view before reading it, exactly as the shm copy does. */
       const struct mali_backend_ops *be = dev ? mali_device_pdev(dev)->backend : NULL;
       if (be && be->bo_host_touch)
          be->bo_host_touch(dev->kdev, &mi->mem->bo);
       if (be && be->bo_cache)
          be->bo_cache(dev->kdev, &mi->mem->bo, 0, mi->mem->bo.size, true);
 
-      snprintf(ppm, sizeof ppm, "%s-%s-%d-sc%dc%u-%llu.ppm", prefix, mali_wsi_comm(), (int)getpid(),
-               info ? info->slot : 0, info ? info->chain_id : 0u, (unsigned long long)frame);
+      snprintf(path, sizeof path, "%s-%s-%d-sc%d-%llu.ppm", prefix, mali_wsi_comm(), (int)getpid(),
+               info ? info->slot : 0, (unsigned long long)frame);
       row = malloc((size_t)w * 3);
-      FILE *f = row ? fopen(ppm, "wb") : NULL;
+      FILE *f = row ? fopen(path, "wb") : NULL;
       if (!f) {
-         snprintf(why, sizeof why, "cannot write %s: %s", ppm, strerror(errno));
+         snprintf(why, sizeof why, "cannot write %s: %s", path, strerror(errno));
       } else {
-         /* A full filesystem can fail the row writes or the buffered flush in fclose() after fopen() succeeded:
-          * the PPM is then truncated, and recording it as a dump would be a lie (CR thread, :1360). */
-         bool ok = fprintf(f, "P6\n%u %u\n255\n", w, h) > 0;
-         for (unsigned y = 0; y < h && ok; y++) {
+         fprintf(f, "P6\n%u %u\n255\n", w, h);
+         for (unsigned y = 0; y < h; y++) {
             const uint8_t *src = base + (size_t)y * stride;
             for (unsigned x = 0; x < w; x++) {
                uint8_t rgb[3];
@@ -1798,46 +1598,30 @@ mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint
                row[x * 3 + 0] = rgb[0]; row[x * 3 + 1] = rgb[1]; row[x * 3 + 2] = rgb[2];
                sum[0] += rgb[0]; sum[1] += rgb[1]; sum[2] += rgb[2];
             }
-            ok = fwrite(row, 1, (size_t)w * 3, f) == (size_t)w * 3;
+            fwrite(row, 1, (size_t)w * 3, f);
          }
-         if (fclose(f) != 0)
-            ok = false;
-         if (ok) {
-            file = ppm;
-         } else {
-            remove(ppm);   /* a truncated picture must not look like a dump */
-            snprintf(why, sizeof why, "cannot write %s: %s", ppm, strerror(errno));
-         }
+         fclose(f);
+         file = path;
       }
    }
    free(row);
 
-   /* The record is half of the contract ("a picture and a line naming it"): an unwritable, partially written or
-    * unclosable sidecar is reported as an incomplete dump on stderr, never as a clean one (CR thread, :1443). The
-    * picture is kept - it is still the pixels that were presented. */
-   snprintf(txt, sizeof txt, "%s.txt", prefix);
-   FILE *t = fopen(txt, "a");
-   bool rec_ok = t && fprintf(t, "dump frame=%llu sc=%d chain=%u comm=%s pid=%d platform=%s surface=0x%llx %ux%u "
-                                 "format=%d(%s) layout=%s samples=%u images=%u usage=0x%x",
-                              (unsigned long long)frame, info ? info->slot : 0, info ? info->chain_id : 0u,
-                              mali_wsi_comm(), (int)getpid(),
-                              info ? mali_wsi_platform_name(info->platform) : "unknown",
-                              (unsigned long long)(info ? info->surface : 0), w, h,
-                              (int)(mi ? mi->vk.format : VK_FORMAT_UNDEFINED),
-                              mi ? vk_Format_to_str(mi->vk.format) : "no image",
-                              layout, mi ? mi->lay.d.samples : 0u, info ? info->images : 0u,
-                              info ? (unsigned)info->usage : 0u) > 0;
-   if (rec_ok)
-      rec_ok = (strcmp(file, "none")
-                   ? fprintf(t, " mean=%.1f,%.1f,%.1f file=%s\n", sum[0] / ((double)w * h),
-                             sum[1] / ((double)w * h), sum[2] / ((double)w * h), file)
-                   : fprintf(t, " file=none reason=\"%s\"\n", why)) > 0;
-   if (t && fclose(t) != 0)
-      rec_ok = false;
-   if (!rec_ok)
-      fprintf(stderr, "mali_vk: wsi dump #%llu: sc%d image %u: the record in %s failed (%s) - this dump is "
-                      "incomplete\n", (unsigned long long)frame, info ? info->slot : 0, image_index, txt,
-              t ? "write or close" : strerror(errno));
+   snprintf(path, sizeof path, "%s.txt", prefix);
+   FILE *t = fopen(path, "a");
+   if (t) {
+      fprintf(t, "dump frame=%llu sc=%d comm=%s pid=%d platform=%s surface=0x%llx %ux%u format=%d(%s) "
+                 "layout=%s samples=%u images=%u usage=0x%x",
+              (unsigned long long)frame, info ? info->slot : 0, mali_wsi_comm(), (int)getpid(),
+              info ? mali_wsi_platform_name(info->platform) : "unknown", (unsigned long long)(info ? info->surface : 0),
+              w, h, (int)(mi ? mi->vk.format : VK_FORMAT_UNDEFINED), mi ? vk_Format_to_str(mi->vk.format) : "no image",
+              layout, mi ? mi->lay.d.samples : 0u, info ? info->images : 0u, info ? (unsigned)info->usage : 0u);
+      if (file[0] != 'n' || strcmp(file, "none"))
+         fprintf(t, " mean=%.1f,%.1f,%.1f file=%s\n", sum[0] / ((double)w * h), sum[1] / ((double)w * h),
+                 sum[2] / ((double)w * h), file);
+      else
+         fprintf(t, " file=none reason=\"%s\"\n", why);
+      fclose(t);
+   }
    if (!strcmp(file, "none"))
       fprintf(stderr, "mali_vk: wsi dump #%llu: sc%d image %u %ux%u %s (%s): no picture, %s\n",
               (unsigned long long)frame, info ? info->slot : 0, image_index, w, h,
@@ -1852,16 +1636,17 @@ mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint
 static void
 mali_wsi_present_trace(struct mali_device *dev, VkSwapchainKHR handle, struct wsi_swapchain *chain, uint32_t image_index)
 {
-   struct mali_wsi_chain_info info_copy;
-   if (!mali_wsi_info_present(handle, &info_copy))
+   struct mali_wsi_chain_info *info = mali_wsi_info_find(handle);
+   if (!info)
       return;
-   struct mali_wsi_chain_info *info = &info_copy;
    struct mali_image *mi = present_image(chain, image_index, NULL);
-   const uint64_t frame = info->presents;
+   const uint64_t frame = __atomic_add_fetch(&info->presents, 1, __ATOMIC_RELAXED);
    if (mali_wsi_dump_prefix())
       mali_wsi_dump_present(dev, chain, image_index, info, frame);
    if (mali_wsi_debug()) {
-      const int every = (int)mali_wsi_cfg_debug_every;
+      static int every = -1;
+      if (every < 0)
+         every = (int)mali_wsi_env_every("MALI_WSI_DEBUG_EVERY", 60);
       if (every && !(frame % (uint64_t)every))
          fprintf(stderr, "mali_vk: wsi present: sc%d %s comm=%s pid=%d surface=0x%llx %ux%u %s images=%u usage=0x%x "
                          "mode=%u sw=%d frames=%llu image=%u\n",
@@ -1904,7 +1689,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
               (int)qpdev->wsi.sw);
    }
    /* MALI_WSI_DUMP and the per-chain MALI_WSI_DEBUG summary, for every kind of swapchain (Wayland dma-buf and X11
-    * DRI3 included): after the present semaphores are waited on, before wsi_common is handed the frame (#329, #343). */
+    * DRI3 included): after the present semaphores are waited on, before wsi_common is handed the frame (#329). */
    for (uint32_t i = 0; i < info->swapchainCount; i++) {
       VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
       if (sc)
@@ -1968,13 +1753,6 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          if (info->pResults)
             for (uint32_t i = 0; i < info->swapchainCount; i++)
                info->pResults[i] = VK_SUCCESS;   /* the caller asked for per-swapchain results */
-         /* This path returns below, before the completion update further down: the ids are complete here (copy +
-          * xcb_flush done), so record them (CodeRabbit #335, vk/src/mali_wsi.c:825). */
-         const VkPresentIdKHR *pids = vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
-         if (pids && pids->pPresentIds)
-            for (uint32_t i = 0; i < info->swapchainCount && i < pids->swapchainCount; i++)
-               if (pids->pPresentIds[i])
-                  mali_wsi_id_done(info->pSwapchains[i], pids->pPresentIds[i]);
          /* VK_EXT_swapchain_maintenance1 present fences: wsi_common signals them at the end of the per-image GPU
           * work (wsi_common.c:2679), which this shortcut never reaches - the frame is copied and the XShmPutImage
           * is queued here, so signal them here too (#325). Without it a client that waits a present fence (the
@@ -2059,29 +1837,14 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
       }
    }
    VkResult r = wsi_common_queue_present(wsi_sel, vq, info);
-   /* Record the present id and return: see struct mali_wsi_present_id. The feedback is pumped by the next present
-    * (Mesa's own dispatch_present_id_queue) and drained once in destroy, so nothing here waits on the compositor.
-    * wsi_common_wayland only pumps its per-swapchain present-id queue inside dispatch_present_id_queue(), i.e. at
+   /* wsi_common_wayland only pumps its per-swapchain present-id queue inside dispatch_present_id_queue(), i.e. at
     * the next present or inside vkWaitForPresentKHR. An app that presents its last frame and destroys the
     * swapchain never gets that pump, so the frame callback/presentation feedback of that commit is still
     * outstanding and wsi_wl_swapchain_chain_free() asserts (!chain->present_ids.dispatch_in_progress)
-    * (wsi_common_wayland.c:3782, and the same in the retire path at :2779). That drain is the bounded
-    * wait_for_present2 in vkDestroySwapchainKHR, not a wait here: a per-present 20 ms cap cost up to 20 ms per frame
-    * whenever the compositor was late (the 50 fps ceiling #335 removed). Only when the swapchain asked for present-id
+    * (wsi_common_wayland.c:3782, and the same in the retire path at :2779). Drain it here, bounded: a slow
+    * compositor costs at most the cap and never blocks the frame. Only when the swapchain asked for present-id
     * waiting: without that, wsi does not queue an id at all and there is nothing to drain. */
    const VkPresentIdKHR *ids = vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
-   /* Only OUT_OF_DATE is terminal for the chain (the image can never be presented); OOM and friends can be retried,
-    * so they must not poison a later wait, and a present that went through clears any earlier flag (CR #335, :872). */
-   for (uint32_t i = 0; i < info->swapchainCount; i++) {
-      if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR)
-         mali_wsi_id_fail(info->pSwapchains[i]);   /* terminal: a waiter gets OUT_OF_DATE, not a hang (CR #335, :890) */
-      else if (r == VK_SUCCESS)
-         mali_wsi_id_ok(info->pSwapchains[i]);
-   }
-   if (r == VK_SUCCESS && ids && ids->pPresentIds)
-      for (uint32_t i = 0; i < info->swapchainCount && i < ids->swapchainCount; i++)
-         if (ids->pPresentIds[i])
-            mali_wsi_id_done(info->pSwapchains[i], ids->pPresentIds[i]);   /* finished on the software path here */
    if (r == VK_SUCCESS && ids) {
       for (uint32_t i = 0; i < info->swapchainCount && i < ids->swapchainCount; i++) {
          VK_FROM_HANDLE(wsi_swapchain, chain, info->pSwapchains[i]);
@@ -2208,16 +1971,14 @@ mali_wsi_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *ci,
    }
    if (r == VK_SUCCESS && pdev->vk.wsi_device->sw) {
       VK_FROM_HANDLE(wsi_swapchain, chain, *out);
-      /* Only a software chain needs a slot: its wait is the one that cannot go to Mesa (CR #335 :917). A dma-buf
-       * chain is not registered at all, so it can never be refused for want of a slot. */
-      if (!mali_wsi_id_add(*out, true)) {
-         fprintf(stderr, "mali_vk: wsi: no free present-id slot; swapchain creation refused\n");
-         wsi_DestroySwapchainKHR(device, *out, alloc);
-         *out = VK_NULL_HANDLE;
-         r = VK_ERROR_TOO_MANY_OBJECTS;
-      } else {
-         mali_x11_shm_create(*out, surface, chain, ci);
-      }
+      mali_x11_shm_create(*out, surface, chain, ci);
+   }
+   struct wsi_swapchain *created = NULL;
+   if (r == VK_SUCCESS) {
+      /* #329: struct wsi_swapchain carries neither the surface nor the requested format back to vkQueuePresentKHR. */
+      VK_FROM_HANDLE(wsi_swapchain, chain, *out);
+      created = chain;
+      mali_wsi_info_add(*out, surface, ci, chain, pdev->vk.wsi_device->sw);
    }
    if (r == VK_SUCCESS && !wsi_dev->sw && !wsi_dev->GetMemoryFdKHR) {
       /* Refuse cleanly instead of crashing later: this device's wsi callbacks were fetched for the software path
@@ -2231,18 +1992,6 @@ mali_wsi_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *ci,
       wsi_DestroySwapchainKHR(device, *out, alloc);
       *out = VK_NULL_HANDLE;
       r = VK_ERROR_INITIALIZATION_FAILED;
-   }
-
-   struct wsi_swapchain *created = NULL;
-   if (r == VK_SUCCESS) {
-      /* Record what a present of this chain must be able to name: struct wsi_swapchain carries neither the surface
-       * nor the requested format back to vkQueuePresentKHR. */
-      VK_FROM_HANDLE(wsi_swapchain, chain, *out);
-      created = chain;
-      /* The *selected* instance's sw (pdev->vk.wsi_device), not wsi_dev's: a no-DRI3 X11 surface is created on the
-       * software instance, and recording &pdev->wsi's base mode made every summary of it say sw=0
-       * (CR thread, vk/src/mali_wsi.c:1740). */
-      mali_wsi_info_add(*out, surface, ci, chain, pdev->vk.wsi_device->sw);
    }
 
    if (mali_wsi_debug() || r != VK_SUCCESS) {

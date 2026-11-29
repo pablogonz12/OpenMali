@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: MIT */
-#include "mali_apilog.h"
 #include "mali_private.h"
 #include "mali_tf.h"
 #include "mali_queue.h"
@@ -11,7 +10,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,11 +53,15 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
       /* pipelineCacheUUID: zero until the shader cache exists (M6, from the build-id). */
 
-      .maxImageDimension1D = 4096,
-      .maxImageDimension2D = 4096,
-      .maxImageDimension3D = 256,
-      .maxImageDimensionCube = 4096,
-      .maxImageArrayLayers = 256,
+      /* Image limits: MALI_MAX_DIM_* in mali_format.h (the image layout and imageFormatProperties path), raise both together.
+       * 16384 is what GL 4.1 needs and what the device test t_vk_feat imgmax creates, clears and samples on the X8 (Mali-G925);
+       * PanVK claims 2^16 (panvk_vX_physical_device.c:864-868) but a 65536^2 R8 image is 4 GiB, over our 1 GiB
+       * maxMemoryAllocationSize, so we advertise what is proven. 3D 2048 (GL 4.1 minimum) instead of 256; array layers 2048. */
+      .maxImageDimension1D = MALI_MAX_DIM_1D,
+      .maxImageDimension2D = MALI_MAX_DIM_2D,
+      .maxImageDimension3D = MALI_MAX_DIM_3D,
+      .maxImageDimensionCube = MALI_MAX_DIM_2D,
+      .maxImageArrayLayers = MALI_MAX_LAYERS,
       .maxTexelBufferElements = 65536,
       .maxUniformBufferRange = 16384,
       .maxStorageBufferRange = 1u << 27,
@@ -127,6 +129,7 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .mipmapPrecisionBits = 4,
       .maxDrawIndexedIndexValue = 0xffffffffu,
       .maxDrawIndirectCount = 0xffff,   /* multiDrawIndirect: record_indirect/expand_indirect expand any drawCount x stride (t_vk_feat mdilimit); spec minimum with the feature is 2^16-1 */
+      .maxMultiDrawCount = 2048,
       .maxSamplerLodBias = 2.0f,
       .maxSamplerAnisotropy = 16.0f,
       /* robustness2 requires both alignment limits: 1 or 4 for storage, a 1..256 power of two for uniform. The bound is
@@ -134,8 +137,11 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .robustStorageBufferAccessSizeAlignment = 4,
       .robustUniformBufferAccessSizeAlignment = 4,
       .maxViewports = 16,   /* multiViewport: state only, see .multiViewport */
-      .maxViewportDimensions = {4096, 4096},
-      .viewportBoundsRange = {-8192.0f, 8191.0f},
+      /* Tied to maxImageDimension2D: VUID-VkPhysicalDeviceLimits-maxViewportDimensions-07700/07701 want the viewport to
+       * cover the largest image, and viewportBoundsRange at least [-2*maxImageDimension2D, 2*maxImageDimension2D-1]. 4096
+       * was below the GL 4.x spec minimum of 16384 and left that relation broken once the image limits went up. */
+      .maxViewportDimensions = {MALI_MAX_DIM_2D, MALI_MAX_DIM_2D},
+      .viewportBoundsRange = {-2.0f * (float)MALI_MAX_DIM_2D, 2.0f * (float)MALI_MAX_DIM_2D - 1.0f},
       .minMemoryMapAlignment = 64,
       .minTexelBufferOffsetAlignment = 256,
       .minUniformBufferOffsetAlignment = 256,
@@ -144,8 +150,8 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .maxTexelOffset = 7,
       .minTexelGatherOffset = -8,   /* shaderImageGatherExtended: i4 narrow / i8 register texel offset; t_vk_feat gatherlim */
       .maxTexelGatherOffset = 7,
-      .maxFramebufferWidth = 4096,
-      .maxFramebufferHeight = 4096,
+      .maxFramebufferWidth = MALI_MAX_DIM_2D,
+      .maxFramebufferHeight = MALI_MAX_DIM_2D,
       .maxFramebufferLayers = 256,
       .framebufferColorSampleCounts = samples_1_4,
       .framebufferDepthSampleCounts = samples_1_4,
@@ -159,15 +165,11 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
       .maxClipDistances = 8,                 /* shaderClipDistance: VARYING_SLOT_CLIP_DIST0/1 (t_vk_feat clip8) */
-      .maxCullDistances = 8,                 /* shaderCullDistance: the VS writes d>=0 as 1 into the merged clip array, the FS discards where one interpolates to 0 (t_vk_feat cull) */
+      .maxCullDistances = 0,                 /* shaderCullDistance stays off: no cull lowering */
       .maxCombinedClipAndCullDistances = 8,
       .timestampPeriod = gpu->ts_hz ? (float)(1e9 / (double)gpu->ts_hz) : 1.0f,
       .discreteQueuePriorities = 2,
-      /* largePoints: the VS writes the per-vertex size (gl_PointSize) into the varying FIFO and the tiler reads it, so the
-       * bounds are the hardware's, as PanVK reports them (panvk_vX_physical_device.c:846-851: {1.0, 1024.0} on v13,
-       * {0.125, 4095.9375} below; granularity 1/16 at :1027). t_vk_feat pointgrid covers it. */
-      .pointSizeRange = {gpu->arch_major >= 13 ? 1.0f : 0.125f, gpu->arch_major >= 13 ? 1024.0f : 4095.9375f},
-      .pointSizeGranularity = 1.0f / 16.0f,
+      .pointSizeRange = {1.0f, 1.0f},
       .lineWidthRange = {1.0f, 8.0f},
       .lineWidthGranularity = 0.125f,
       .standardSampleLocations = true,
@@ -220,13 +222,6 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
    p->driverID = VK_DRIVER_ID_MESA_PANVK;
    snprintf(p->driverName, sizeof(p->driverName), "mali-own");
    snprintf(p->driverInfo, sizeof(p->driverInfo), "mali-open %s (mali-own), not conformant", MALI_GIT_SHA);
-   /* MALI_API_LOG header: which driver this process really loaded (build id) and from where - so a result can never be
-    * attributed to the wrong .so (a stale glibc/bionic build, an old file in the deqp dir). */
-   {
-      Dl_info di;
-      const char *path = dladdr((void *)mali_apilog, &di) && di.dli_fname ? di.dli_fname : "?";
-      mali_apilog("Driver build=%s path=%s pid=%d", MALI_GIT_SHA, path, (int)getpid());
-   }
    /* conformanceVersion stays 0.0.0.0: we do not claim conformance. */
    p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
    p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
@@ -434,6 +429,7 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .EXT_custom_border_color = true,       /* t_vk_feat cbc: runtime border_color_value -> sampler descriptor words 4..7 (same path as the fixed colours) */
       .KHR_maintenance5 = true,              /* t_vk_feat maint5: BindIndexBuffer2, module-less stages (zink requires it, STEAM-GAPS.md) */
       .EXT_vertex_attribute_divisor = true, .KHR_vertex_attribute_divisor = true,   /* t_vk_feat divisor */
+      .EXT_multi_draw = true,
       .KHR_shader_integer_dot_product = true, /* t_vk_feat intdot */
       .KHR_maintenance6 = true,              /* t_cmd: BindDescriptorSets2/PushConstants2 == 1.0 forms */
       .EXT_extended_dynamic_state = true,   /* core 1.3 setters (runtime-tracked, read in mali_cmd.c snapshot); t_vk_draw dyn cull/depth/stencil/topology, t_angle_seq procaddr */
@@ -515,16 +511,16 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .shaderSampledImageArrayNonUniformIndexing = true, .descriptorBindingPartiallyBound = true,
       .descriptorBindingSampledImageUpdateAfterBind = true, .descriptorBindingUpdateUnusedWhilePending = true,
       .multiDrawIndirect = true,
+      .multiDraw = true,
       .sampleRateShading = true,   /* 1-sample: sample shading is a no-op (t_vk_feat samplerate); 4-sample per-sample shading needs MALI_EXPERIMENTAL_MSAA=1 (t_vk_draw msaa_sample_shading) */
       .depthClamp = true,          /* t_vk_draw fx_depth_clamp */
-      .drawIndirectFirstInstance = true, .fullDrawIndexUint32 = true, .samplerAnisotropy = true, .wideLines = true, .largePoints = true, .shaderStorageImageExtendedFormats = true, .shaderStorageImageWriteWithoutFormat = true /* t_vk_feat storfmt_nf (hardware pixels; smoke) */, .samplerMirrorClampToEdge = true,
+      .drawIndirectFirstInstance = true, .fullDrawIndexUint32 = true, .samplerAnisotropy = true, .wideLines = true, .shaderStorageImageExtendedFormats = true, .shaderStorageImageWriteWithoutFormat = true /* t_vk_feat storfmt_nf (hardware pixels; smoke) */, .samplerMirrorClampToEdge = true,
       .imageCubeArray = true,      /* t_vk_feat (all five) */
       .scalarBlockLayout = true, .uniformBufferStandardLayout = true,   /* t_vk_feat scalar / ubostd */
       .shaderZeroInitializeWorkgroupMemory = true,                      /* t_vk_feat zinit */
       .shaderDrawParameters = true,                                     /* t_vk_feat dparams */
       .samplerYcbcrConversion = true,                                   /* t_vk_feat ycbcr (NV12 only; pixels on hardware, smoke) */
       .shaderClipDistance = true,                                       /* t_vk_feat clip */
-      .shaderCullDistance = true,                                       /* t_vk_feat cull: per-primitive test emulated with a 0/1 varying + FS discard */
       .shaderImageGatherExtended = true,                                /* t_vk_feat gather */
       .fragmentStoresAndAtomics = true,                                 /* t_vk_feat fsstore */
       .vulkanMemoryModel = true, .vulkanMemoryModelDeviceScope = true,  /* t_vk_feat memmodel */

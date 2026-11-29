@@ -31,10 +31,14 @@
 #define KB_CS_OP_RUN_FRAGMENT 7
 #define KB_CS_OP_FINISH_FRAGMENT 11
 #define KB_CS_OP_ADD_IMM64  17
+#define KB_CS_OP_ADD_IMM32  16
+#define KB_CS_OP_BRANCH 22
 #define KB_CS_OP_STORE_MULTIPLE 21
 #define KB_CS_OP_SYNC_SET32 38
 #define KB_CS_OP_SYNC_ADD64 51
 #define KB_CS_OP_SYNC_SET64 52
+#define KB_CS_OP_SYNC_WAIT64 53
+#define KB_CS_COND_GREATER  1
 
 #define KB_CS_SCOPE_SYSTEM 0
 #define KB_CS_SCOPE_CSG    2
@@ -45,6 +49,33 @@ static inline uint64_t kb_cs_raw(unsigned op, uint64_t body) { return ((uint64_t
 static inline uint64_t kb_cs_nop(void) { return 0; }
 static inline uint64_t kb_cs_move48(unsigned dst, uint64_t imm) { return kb_cs_raw(KB_CS_OP_MOVE48, ((uint64_t)dst << 48) | (imm & 0xffffffffffffull)); }
 static inline uint64_t kb_cs_move32(unsigned dst, uint32_t imm) { return kb_cs_raw(KB_CS_OP_MOVE32, ((uint64_t)dst << 48) | imm); }
+static inline uint64_t kb_cs_add_imm32(unsigned dst, unsigned src, uint32_t imm)
+{ return kb_cs_raw(KB_CS_OP_ADD_IMM32, ((uint64_t)dst << 48) | ((uint64_t)src << 40) | imm); }
+static inline uint64_t kb_cs_branch(unsigned reg, unsigned cond, int16_t off)
+{ return kb_cs_raw(KB_CS_OP_BRANCH, ((uint64_t)reg << 40) | ((uint64_t)cond << 28) | (uint16_t)off); }
+
+/* dst = addend + src * multiplier modulo 2^32. dst and tmp are scratch,
+ * src is preserved. CSF v10 has only immediate arithmetic and signed branch. */
+static inline unsigned kb_cs_mul_imm32(uint64_t *out, unsigned dst, unsigned tmp, unsigned src,
+                                       uint32_t multiplier, uint32_t addend)
+{
+	unsigned n = 0;
+	out[n++] = kb_cs_move32(dst, addend);
+	out[n++] = kb_cs_add_imm32(tmp, src, 0);
+	/* Consume the sign bit before signed comparisons of lower bits. */
+	out[n++] = kb_cs_branch(tmp, 5, 2); /* GEQUAL: bit 31 clear */
+	out[n++] = kb_cs_add_imm32(dst, dst, multiplier << 31);
+	out[n++] = kb_cs_add_imm32(tmp, tmp, 0x80000000u);
+	for (int bit = 30; bit >= 0; bit--) {
+		uint32_t mask = 1u << bit;
+		out[n++] = kb_cs_add_imm32(tmp, tmp, 0u - mask);
+		out[n++] = kb_cs_branch(tmp, 5, 2); /* GEQUAL: bit was set */
+		out[n++] = kb_cs_add_imm32(tmp, tmp, mask);
+		out[n++] = kb_cs_branch(0, 6, 1); /* ALWAYS: skip add */
+		out[n++] = kb_cs_add_imm32(dst, dst, multiplier << bit);
+	}
+	return n;
+}
 static inline uint64_t kb_cs_wait(unsigned slot_mask) { return kb_cs_raw(KB_CS_OP_WAIT, (uint64_t)(slot_mask & 0xffff) << 16); }
 static inline uint64_t kb_cs_add_imm64(unsigned dst, unsigned src, int32_t imm)
 { return kb_cs_raw(KB_CS_OP_ADD_IMM64, ((uint64_t)dst << 48) | ((uint64_t)src << 40) | (uint32_t)imm); }
@@ -60,15 +91,12 @@ static inline uint64_t kb_cs_sync_set32(unsigned addr_reg, unsigned data_reg, un
 { return kb_cs_sync(KB_CS_OP_SYNC_SET32, addr_reg, data_reg, scope, 0, 0); }
 static inline uint64_t kb_cs_sync_add64(unsigned addr_reg, unsigned data_reg, unsigned scope)
 { return kb_cs_sync(KB_CS_OP_SYNC_ADD64, addr_reg, data_reg, scope, 0, 0); }
-/* The retire word is what makes "this frame's GPU work is done" true: a SYNC_ADD64 with wait mask 0 runs immediately, so
- * the fence the CPU waits on would signal before the fragment writeback (and before the frame's other asynchronous jobs).
- * The drain is therefore a WAIT on every scoreboard slot followed by the ordinary kb_cs_sync_add64 - exactly the PanVK
- * finish_cs order (panfrost/vulkan/panvk_vX_cmd_buffer.c:109 cs_wait_slots(b, all_mask) right before SYNC_ADD64). It must
- * NOT be done with a wait mask on the add itself: a deferred instruction increments its own signal slot before waiting, so
- * a mask that contains that slot waits on itself forever (Mesa rejects exactly that, cs_builder.h). */
-#define KB_CS_RETIRE_DRAIN kb_cs_wait(0xffff)
 static inline uint64_t kb_cs_sync_set64(unsigned addr_reg, unsigned data_reg, unsigned scope)
 { return kb_cs_sync(KB_CS_OP_SYNC_SET64, addr_reg, data_reg, scope, 0, 0); }
+/* SYNC_WAIT64 (Mesa genxml "CS SYNC_WAIT64", same layout v10..v13): block this queue until *(u64 *)[addr_reg] <cond> data_reg
+ * (a 64-bit register pair). Bit 0 "error reject" stays 0: an error state on the object does not fault the queue. */
+static inline uint64_t kb_cs_sync_wait64(unsigned addr_reg, unsigned data_reg, unsigned cond)
+{ return kb_cs_raw(KB_CS_OP_SYNC_WAIT64, ((uint64_t)addr_reg << 40) | ((uint64_t)data_reg << 32) | ((uint64_t)(cond & 0xf) << 28)); }
 
 /* Fragment (v10/v11; Mesa genxml "CS RUN_FRAGMENT", "CS FINISH_FRAGMENT", "CS SET_STATE_IMM32"):
  *   RUN_FRAGMENT op 7: bit 0 enable TEM, 7:4 tile order (0 = Z order), bit 32 progress increment.
@@ -166,14 +194,6 @@ static inline uint64_t kb_cs_load_multiple(unsigned first_reg, unsigned addr_reg
 { return kb_cs_raw(KB_CS_OP_LOAD_MULTIPLE, ((uint64_t)first_reg << 48) | ((uint64_t)addr_reg << 40) | ((uint64_t)(reg_mask & 0xffff) << 16) | (uint16_t)byte_off); }
 static inline uint64_t kb_cs_finish_fragment_heap(bool incr, unsigned first_chunk_reg, unsigned last_chunk_reg)
 { return kb_cs_raw(KB_CS_OP_FINISH_FRAGMENT, (incr ? 1u : 0u) | ((uint64_t)last_chunk_reg << 32) | ((uint64_t)first_chunk_reg << 40)); }
-/* The same, but signalling scoreboard `signal_slot` (bits 51:48) so the next instruction can wait on the fragment job
- * explicitly instead of assuming KB_CS_SLOT_LS (0) covers it, and waiting `wait_mask` first. */
-static inline uint64_t kb_cs_finish_fragment_heap_signal(bool incr, unsigned first_chunk_reg, unsigned last_chunk_reg,
-                                                        unsigned signal_slot, unsigned wait_mask)
-{
-	return kb_cs_raw(KB_CS_OP_FINISH_FRAGMENT, (incr ? 1u : 0u) | ((uint64_t)(signal_slot & 0xf) << 48) |
-	                 ((uint64_t)(wait_mask & 0xffff) << 16) | ((uint64_t)last_chunk_reg << 32) | ((uint64_t)first_chunk_reg << 40));
-}
 
 /* A deliberately undefined opcode (opcodes above 53 are unassigned in v10/v11); the CSF firmware reports CS_INVALID_INSTRUCTION. */
 static inline uint64_t kb_cs_invalid(void) { return kb_cs_raw(0xfe, 0x1234); }

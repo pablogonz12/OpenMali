@@ -103,6 +103,17 @@ struct mali_gfx_state {
 /* one stencil face: VkCompareOp / VkStencilOp values, masks, reference */
 struct mali_st_face { uint8_t cmp, fail, dfail, pass, wmask, vmask, ref; };
 
+/* Colour blend state of one colour attachment. Attachment 0 uses the matching fields in struct mali_fixed; RT1..RT3 carry
+ * their own because independentBlend is advertised (mali_physical_device.c). Only the CPU rasteriser renders attachments
+ * 1..3 today (mali_cmd.c refuses a frame with more than one colour attachment on the hardware path). */
+struct mali_fx_att {
+   bool en;
+   uint8_t wmask;                         /* VK_COLOR_COMPONENT_* for this attachment */
+   uint8_t src_c, dst_c, src_a, dst_a;    /* VkBlendFactor */
+   uint8_t op_c, op_a;                    /* VkBlendOp */
+   float bconst[4];
+};
+
 struct mali_fixed {
    bool set;
    uint8_t cull;                          /* 1 = cull front faces, 2 = cull back faces */
@@ -116,6 +127,7 @@ struct mali_fixed {
    uint8_t src_c, dst_c, src_a, dst_a;    /* VkBlendFactor */
    uint8_t op_c, op_a;                    /* VkBlendOp (ADD 0, SUBTRACT 1, REVERSE_SUBTRACT 2) */
    float bconst[4];
+   struct mali_fx_att xatt[3];            /* RT1..RT3 colour blend state (independentBlend; attachment 0 is the fields above) */
    /* stencil (Vulkan values; applied only when the frame has a stencil attachment) */
    bool st_test;
    struct mali_st_face st_f, st_b;
@@ -147,13 +159,13 @@ struct mali_draw {
    float vp[6];                           /* x, y, w, h, minDepth, maxDepth */
    int32_t sc[4];                         /* scissor x, y, w, h */
    bool sc_set;                           /* a scissor was set: an empty one clips everything, unset means render area */
-   bool preload;                          /* the loadOp LOAD preload draw: it covers the whole tile-aligned render area */
    unsigned nsets;                        /* bound descriptor sets, appear as SRT entries 1.. (entry 0 = driver set) */
    uint64_t set_va[MALI_CMD_SETS];
    uint32_t set_bytes[MALI_CMD_SETS];
    unsigned ndyn;                         /* dynamic buffer descriptors (offset applied), written to driver-set entries MALI_DYN_BUF_START + i of VS and FS */
    uint32_t dyn_desc[MALI_MAX_DYN][8];
    bool indexed;                          /* vkCmdDrawIndexed: index_va/index_size/first_index/vertex_offset used (count = indexCount) */
+   bool index_null;                       /* explicitly bound null index buffer: every index is zero */
    uint64_t index_va;                     /* bound index buffer VA with offset applied */
    const uint8_t *index_cpu;              /* CPU view of index_va (NULL without a mapping); read at frame build for polygonMode LINE */
    uint32_t index_bytes;                  /* bytes from index_va to the buffer end */
@@ -164,6 +176,9 @@ struct mali_draw {
    const uint8_t *ind;                    /* indirect draw: CPU view of the VkDraw*IndirectCommand array (expanded at submit, mali_cmd.c) */
    const uint32_t *ind_count;             /* ...Count variants: CPU view of the count buffer value (NULL = ind_n) */
    uint32_t ind_n, ind_stride;
+   uint64_t ind_va;                       /* indirect draw read on the GPU: VA of one VkDraw*IndirectCommand; count/instance_count/first_*
+                                           * are then written by the CS LOAD_MULTIPLE, not by the CPU (ind stays NULL) */
+   bool ind_nodrain;                      /* control (MALI_IND_CPU=1): arguments read from the mapping at submit with no drain */
    unsigned occ_mode;                     /* M13: 0 disabled, 1 predicate (boolean), 3 counter (genxml "Occlusion Mode") */
 };
 
@@ -182,6 +197,7 @@ struct mali_rec {
    const struct mali_bpush *push;
    const struct mali_bdyn *dyn;
    bool indexed;
+   bool index_null;
    uint64_t index_va;
    const uint8_t *index_cpu;
    uint32_t index_bytes;
@@ -192,6 +208,9 @@ struct mali_rec {
    const uint8_t *ind;
    const uint32_t *ind_count;
    uint32_t ind_n, ind_stride;
+   uint64_t ind_va;                       /* != 0: this draw's arguments live at this VA, loaded by the CS at execution time */
+   bool ind_nodrain;                      /* control (MALI_IND_CPU=1): the arguments are read from the mapping at submit with
+                                           * no drain first, i.e. a compute job's write in this submission is invisible */
    unsigned occ_mode;
 };
 
@@ -225,6 +244,9 @@ void mali_rtfmt_clear_words(const struct mali_rtfmt *rt, const float c[4], uint3
 struct mali_att {
    const struct mali_rtfmt *rt;           /* colour only */
    uint64_t va;                           /* 64-byte aligned */
+   uint64_t crc_va;
+   uint32_t crc_row_stride;
+   struct mali_crc_state *crc_state;
    uint32_t row_stride;                   /* bytes, multiple of 16 */
    int zs_format;                         /* depth only: 1 D32F, 2 D24X8, 3 D16 (enum kb_zs_format); colour is RGBA8 */
    bool clear;                            /* loadOp CLEAR (false = DONT_CARE, handled as clear to 0; LOAD is rejected by the caller) */
@@ -246,14 +268,16 @@ struct mali_frame {
    bool provoking_last;                   /* VK_EXT_provoking_vertex LAST_VERTEX for this render pass: clears 'First provoking vertex' in the FBD (word 11 bit 14) and tiler ctx (word 2 bit 18) */
    unsigned samples;                      /* 0/1 = single sampled, 4 = 4x MSAA (MALI_EXPERIMENTAL_MSAA) */
    uint64_t resolve_src, resolve_dst;     /* MSAA storeOp STORE + resolve: images for the separate resolve pass (0 = none) */
+   bool resolve_1x;
+   uint32_t resolve_src_format, resolve_dst_format;
    unsigned resolve_level, resolve_layer;         /* source: the attachment view's mip level / base array layer */
    unsigned resolve_dst_level, resolve_dst_layer; /* destination: the RESOLVE view's own mip level / base array layer */
    struct mali_att colour, zs, st;
    unsigned ncolour;                      /* software rasteriser only: colour attachments (0 = has_colour ? 1 : 0); RT0 is `colour`, RT1.. are colour_x[0..] */
    struct mali_att colour_x[3];           /* RT1..RT3: own va/row_stride/rt format and load/store flags. The hardware path rejects ncolour > 1 */
-   bool preload_all;                      /* loadOp LOAD: the LOAD preload restores the whole tile-aligned render area, so the
-                                           * frame bbox is that box and every draw is clipped to the render area */
    bool compute;                          /* a single compute dispatch instead of a render pass: disp is used */
+   bool profile_meta;                     /* a compute frame materialized by the meta path */
+   bool profile_colour_dontcare;          /* original DONT_CARE/NONE; does not affect rendering */
    struct mali_dispatch disp;
    struct mali_op *ops;                   /* M13: an ops frame (events/timestamps/availability, mali_event.h): malloc'd, owned by the frame */
    unsigned nops;
@@ -261,13 +285,19 @@ struct mali_frame {
    unsigned ndraws, cap;
    struct mali_pool *pool;                /* state blocks of the recorded draws (freed with the frame) */
    /* Submit-time facts accumulated as the records come in (mali_frame_note_rec), so mali_cmd_submit does not have to walk
-    * every record of the frame again: any_ind = some record is an indirect draw; poly_cpu = some record's effective
-    * pipeline is polygonMode LINE/POINT and it is indexed (the CPU then reads the index buffer at build). */
-   bool any_ind, poly_cpu;
-   /* host_write: the CPU wrote device memory before this submission (vkFlushMappedMemoryRanges), so the head flush has to
-    * invalidate L2/LSC as well - a clean GPU L2 line for a host-written address is stale (see mali_cs_emit.c) */
-   bool host_write;
+    * every record of the frame again: any_ind = some record is an indirect draw; any_ind_cpu = some record's arguments are
+    * read through the CPU mapping at submit (the software rasteriser, DrawIndirectCount, polygonMode LINE/POINT, transform
+    * feedback: those need a drain, a GPU-read draw does not); poly_cpu = some record's effective pipeline is polygonMode
+    * LINE/POINT and it is indexed (the CPU then reads the index buffer at build). */
+   bool any_ind, any_ind_cpu, poly_cpu;
+   unsigned colour_slot;   /* which of the render pass's colour attachment slots this frame renders (a null-slot pass may start
+                            * at 1); CmdClearAttachments only clears that one */
    const struct mali_bpipe *cur_pipe;     /* the effective pipe of the last record (records are deltas) */
+   /* colour loadOp LOAD (mali_CmdBeginRendering): pf_cand = draws[0] is the colour preload draw, pf_zs_load = a depth/stencil
+    * preload draw follows it, pf_src_va = the image the colour preload reads. mali_preload_mode() decides at build time whether
+    * draws[0] runs as a pre-frame shader (MALI_PRELOAD_INTERSECT=1) instead of a draw. */
+   bool pf_cand, pf_zs_load;
+   uint64_t pf_src_va;
 };
 
 struct mali_rec *mali_frame_draw_slot(struct mali_frame *f);   /* next draw slot (uninitialised), NULL on ENOMEM; commit with f->ndraws++ */
@@ -290,10 +320,40 @@ int mali_frame_submit(const struct mali_hw *hw, const struct mali_frame *f);
 
 /* polygonMode LINE (mode 1: 6 indices per triangle) / POINT (mode 2: 3) from the assembled triangles of a list (8) / strip (10) / fan (12); see mali_cs_emit.c. out: 6 * n entries. */
 size_t mali_poly_assemble(unsigned mode, unsigned prim, const uint32_t *restart, const uint32_t *v, uint32_t n, uint32_t *out);
+int mali_poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw *o);
 
+/* mali_render.c: the tile the FBD declares (log2 of its area) and the FBD Bound Min/Max box (the render area rounded
+ * outward to whole tiles, MALI_BBOX32 = 1: 32 px, 2: the whole attachment). */
+unsigned mali_fbd_tile_log2(const struct mali_env *env, const struct mali_frame *f);
+void mali_fbd_bounds(const struct mali_env *env, const struct mali_frame *f, uint32_t *out /* 4: minx,miny,maxx,maxy */);
 /* mali_render.c: framebuffer descriptor (v11 and v13) and per-frame blocks. out: 256 B (KB_FB_DESC_SIZE_ZS), 64-aligned. */
+bool mali_frame_crc_write(const struct mali_frame *f, bool intersect_active);
+void mali_crc_prof_print(void);
 int mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
                          uint64_t sample_locations_va);
+/* mali_render.c: how the colour loadOp LOAD of a frame is done. INTERSECT = pre-frame shader 0 in mode INTERSECT with Clean
+ * Tile Write off on every target: a tile no primitive touches is neither loaded nor written back (PanVK
+ * cmd_preload_color_attachments). Every other value is the reason the frame keeps today's full-area preload draw, i.e. the
+ * hardware's ALWAYS behaviour: ZS_LOAD (PanVK preloads Z/S EARLY_ZS_ALWAYS / PREPASS_ALWAYS, and a Z/S preload draw touches
+ * every tile anyway), CLEAN_TILE (a depth/stencil CLEAR needs Clean Tile Write, and TSIX-2033 makes INTERSECT unsafe with it),
+ * ZS_ATTACHMENT (any other bound depth or stencil attachment, conservatively), MSAA, RESOLVE (an in-tile resolve is a store-always target), SRC (the preload reads another image than the one stored:
+ * an untouched tile would keep stale memory) and EMPTY (no geometry besides the preload: no tiler context). NONE = no
+ * candidate (no colour LOAD). The result ignores the switch: callers apply mali_preload_intersect_on(). */
+enum mali_pf_mode { MALI_PF_NONE, MALI_PF_INTERSECT, MALI_PF_ALWAYS_ZS_LOAD, MALI_PF_ALWAYS_CLEAN_TILE, MALI_PF_ALWAYS_ZS_ATTACHMENT, MALI_PF_ALWAYS_MSAA,
+                    MALI_PF_ALWAYS_RESOLVE, MALI_PF_ALWAYS_SRC, MALI_PF_ALWAYS_EMPTY, MALI_PF_NMODES };
+enum mali_pf_mode mali_preload_mode(const struct mali_frame *f);
+bool mali_preload_intersect_on(void);   /* MALI_PRELOAD_INTERSECT=1 (default off) */
+/* MALI_PRELOAD_STATS=1: per built frame with a colour LOAD, counts the mode mali_preload_mode() picked (also with the switch
+ * off: what it would pick) and prints the totals at exit. out[MALI_PF_NMODES]: the counts so far (test hook). */
+void mali_preload_mode_note(enum mali_pf_mode m);
+void mali_preload_mode_stats(unsigned *out);
+/* mali_render_pack_fbd with pre-frame shader 0 at pf_dcds_va (3 x 128 B Draw descriptors) in mode INTERSECT and Clean Tile
+ * Write off; pf_dcds_va = 0 is mali_render_pack_fbd byte for byte. */
+int mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
+                            uint64_t sample_locations_va, uint64_t pf_dcds_va);
+/* Frame builders supply their locked, once-per-build CRC decision. */
+int mali_render_pack_fbd_pf_crc(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
+                                uint64_t sample_locations_va, uint64_t pf_dcds_va, bool crc_active);
 /* Converts a 0..1 float to an 8-bit UNORM clear channel (round to nearest, clamped). */
 uint8_t mali_unorm8(float c);
 

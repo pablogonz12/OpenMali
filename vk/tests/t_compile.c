@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 static int g_fail, g_verbose;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -130,6 +131,24 @@ test_pairing(void)
    free(vs.w); free(fs.w);
 }
 
+static void
+test_helper_threads(void)
+{
+   struct spv plain = load("var.frag.spv"), deriv = load("demote.frag.spv");
+   if (!plain.w || !deriv.w) { free(plain.w); free(deriv.w); return; }
+   for (unsigned arch = 10; arch <= 13; arch++) {
+      if (arch == 12) continue;
+      struct mali_compiled c;
+      if (compile(arch, MALI_STAGE_FRAGMENT, &plain, NULL, "", &c)) { g_fail++; continue; }
+      CHECK(!c.fs_requires_helper_threads, "v%u plain shader requires helpers", arch);
+      mali_compiled_free(&c);
+      if (compile(arch, MALI_STAGE_FRAGMENT, &deriv, NULL, "", &c)) { g_fail++; continue; }
+      CHECK(c.fs_requires_helper_threads, "v%u derivative shader lost helper requirement", arch);
+      mali_compiled_free(&c);
+   }
+   free(plain.w); free(deriv.w);
+}
+
 /* A Private global with a constant initializer (DXVK/dxc `static` variables) used to hit an assert in nir_lower_vars_to_ssa. */
 static void
 test_private_init(void)
@@ -162,6 +181,41 @@ test_bda_frag(void)
       mali_compiled_free(&c);
    }
    free(fs.w);
+}
+
+static void
+test_num_workgroups(void)
+{
+   printf("compute gl_NumWorkGroups\n");
+   struct spv cs = load("num_workgroups.comp.spv");
+   if (!cs.w) return;
+   struct mali_lbinding sb = {MALI_DT_STORAGE_BUFFER, 1, 0, 1, 0, MALI_NO_IMM_SAMPLER};
+   struct mali_compile_layout lay = {0};
+   lay.nsets = 1;
+   lay.set[0] = (struct mali_lset){1, 1, 0, &sb};
+   for (unsigned a = 0; a < 3; a++) {
+      unsigned arch = a == 0 ? 10 : a == 1 ? 11 : 13;
+      pid_t pid = fork();
+      if (pid == 0) {
+         struct mali_compile_opts o = {.arch = arch, .stage = MALI_STAGE_COMPUTE,
+            .spirv = cs.w, .spirv_words = cs.n, .layout = &lay, .cache_dir = ""};
+          struct mali_compiled c;
+          char err[256] = "";
+          int ret = mali_compile(&o, &c, err, sizeof err);
+          if (!ret) {
+             /* The emitter relies on this flag and on three accessible words. */
+             if (!c.cs_num_workgroups || c.fau_count < 3 || c.fau_reserved < 4)
+                ret = 1;
+             mali_compiled_free(&c);
+          }
+         _exit(ret ? 1 : 0);
+      }
+      int status = 0;
+      CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+            WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "v%u gl_NumWorkGroups compile failed or aborted (status %d)", arch, status);
+   }
+   free(cs.w);
 }
 
 static void
@@ -610,6 +664,68 @@ test_logicop(void)
    }
 }
 
+/* Transform feedback: mali_pipeline.c:249-264 compiles the SAME XFB-declaring vertex shader twice per XFB pipeline — once
+ * with the store lowering (`p->vs`, MALI_XFB_STORES + xfb_pc = the application's push size) and once without it
+ * (`p->vs_plain`, MALI_XFB_PLAIN), because every draw outside a Begin/End range runs the plain one and must store
+ * nothing while no capture buffer is bound. Both are legal compiles and they are different binaries; the cache key
+ * (mkey) must separate them. On the audit's main, xfb/xfb_pc were absent from the key and the plain variant was asked
+ * for as "o.xfb = 0": a compile of an XFB module without the reserved area is refused (#296 guard, mali_compile.c), so
+ * the second compile only ever came back as a cache HIT serving the STORES binary — a draw outside a capture range
+ * stored to whatever the XFB bases held. With the cache off, the same pipeline failed to create. */
+static void
+t_xfb_key(void)
+{
+   struct spv vs = load("xfb.vert.spv");
+   if (!vs.w)
+      return;
+   char dir[] = "/tmp/mali-t_compile-xfbXXXXXX";
+   if (!mkdtemp(dir)) {
+      printf("  FAIL mkdtemp\n");
+      g_fail++;
+      free(vs.w);
+      return;
+   }
+   char err[256] = "";
+   struct mali_compile_opts o = { .arch = 11, .stage = MALI_STAGE_VERTEX, .spirv = vs.w, .spirv_words = vs.n, .cache_dir = "" };
+   struct mali_compiled st = {0}, pl = {0}, st2 = {0}, pl2 = {0};
+   /* no cache: both variants must compile and must differ */
+   o.xfb = MALI_XFB_STORES;
+   o.xfb_pc = 16;
+   CHECK(!mali_compile(&o, &st, err, sizeof err), "XFB STORES variant: %s", err);
+   o.xfb = MALI_XFB_PLAIN;
+   o.xfb_pc = 0;
+   CHECK(!mali_compile(&o, &pl, err, sizeof err), "XFB PLAIN variant (must be a legal compile, not only a cache hit): %s", err);
+   if (st.bin && pl.bin)
+      CHECK(st.bin_size != pl.bin_size || memcmp(st.bin, pl.bin, st.bin_size), "the STORES and PLAIN variants are the same %u-byte binary",
+            st.bin_size);
+   /* warm disk cache, mali_pipeline.c's order: STORES first, then PLAIN */
+   o.cache_dir = dir;
+   o.xfb = MALI_XFB_STORES;
+   o.xfb_pc = 16;
+   CHECK(!mali_compile(&o, &st2, err, sizeof err), "cached XFB STORES compile: %s", err);
+   o.xfb = MALI_XFB_PLAIN;
+   o.xfb_pc = 0;
+   CHECK(!mali_compile(&o, &pl2, err, sizeof err), "cached XFB PLAIN compile: %s", err);
+   if (st2.bin && st.bin)
+      CHECK(st2.bin_size == st.bin_size && !memcmp(st2.bin, st.bin, st2.bin_size), "the cached STORES binary differs from the uncached one");
+   if (pl2.bin && pl.bin) {
+      /* a shared key: the PLAIN compile is a hit and its bytes are the STORES binary (xfb/xfb_pc are not in mkey) */
+      CHECK(pl2.cache_hit == 0, "the PLAIN variant was served from the cache under the STORES key (xfb/xfb_pc not in the key)");
+      CHECK(pl2.bin_size == pl.bin_size && !memcmp(pl2.bin, pl.bin, pl2.bin_size), "the cached PLAIN binary differs from the uncached one");
+      if (st.bin)
+         CHECK(pl2.bin_size != st.bin_size || memcmp(pl2.bin, st.bin, st.bin_size), "the cached PLAIN binary is the STORES binary");
+   }
+   mali_compiled_free(&st);
+   mali_compiled_free(&pl);
+   mali_compiled_free(&st2);
+   mali_compiled_free(&pl2);
+   char cmd[600];
+   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+   if (system(cmd))
+      g_fail++;
+   free(vs.w);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -624,11 +740,14 @@ main(int argc, char **argv)
    if (getenv("T_COMPILE_GOLDEN")) test_golden();
    else printf("golden: skipped (stale, T_COMPILE_GOLDEN=1 to run)\n");
    test_pairing();
+   test_helper_threads();
    test_compute();
+   test_num_workgroups();
    test_push256();
    test_private_init();
    test_bda_frag();
    test_determinism_and_cache();
+   t_xfb_key();
    test_ycbcr();
    test_wpos_center();
    test_subgroup();

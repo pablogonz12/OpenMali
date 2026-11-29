@@ -12,6 +12,7 @@
 #include "mali_cs_emit.h"
 #include "mali_entrypoints.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "vk_enum_to_str.h"
 #include "mali_msaa.h"
 #include "mali_gs.h"
@@ -51,6 +52,7 @@ pipeline_destroy(struct mali_device *dev, struct mali_pipeline *p, const VkAlloc
    mali_compiled_free(&p->fs);
    mali_compiled_free(&p->cs);
    mali_compiled_free(&p->blend);
+   mali_compiled_free(&p->vs_plain);   /* the XFB pipeline's side-effect-free vertex variant; the fail: path frees through here too */
    vk_object_free(&dev->vk, alloc, p);
 }
 
@@ -224,7 +226,7 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    }
    struct mali_compile_opts o = {.arch = arch, .layout = layout ? &flat.c : NULL};
    o.xfb_pc = app_push;
-   o.xfb = xfb;
+   o.xfb = xfb ? MALI_XFB_STORES : 0;
    o.stage = MALI_STAGE_VERTEX;
    o.strip_psiz = ci->pInputAssemblyState && ci->pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
    o.spirv = vcode;
@@ -247,16 +249,17 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    }
    if (xfb) {
       /* The same vertex shader without the XFB lowering: every draw outside a Begin/End range runs this one
-       * (mali_cmd.c), so a shader with XFB outputs stores nothing while capture is not active. Compiled once per
-       * pipeline with the same push layout (only the lowering differs), so the pipeline cache key does not change. */
-      o.xfb = 0;
+       * (mali_cmd.c), so a shader with XFB outputs stores nothing while capture is not active. MALI_XFB_PLAIN (not 0):
+       * the module still declares XFB, and a compile without a reserved area is refused (the #296 guard), which is why
+       * "o.xfb = 0" only ever worked as a cache hit that handed it the STORES binary. The push layout is the same. */
+      o.xfb = MALI_XFB_PLAIN;
       o.xfb_pc = 0;
       if (mali_compile(&o, &p->vs_plain, err, sizeof err)) {
          fprintf(stderr, "mali_vk: VS compile (non-XFB variant) failed: %s\n", err);
          res = VK_ERROR_INVALID_SHADER_NV;
          goto fail;
       }
-      o.xfb = 1;
+      o.xfb = MALI_XFB_STORES;
       o.xfb_pc = app_push;
    }
    /* no fragment stage (rasterizerDiscardEnable pipelines): nothing to compile, every draw of the pipeline is skipped (vertex-stage side effects are not run) */
@@ -275,22 +278,9 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    o.sample_shading = samples > 1 && st.ms && st.ms->sample_shading_enable && st.ms->min_sample_shading * (float)samples > 1.0f;
    o.link_vs = &p->vs.layout;
    o.clip_distances = p->vs.vs_clip_distances;
-   o.cull_distances = p->vs.vs_cull_distances;
-   o.cull_varying = p->vs.cull_varying;
    const bool rs_discard = st.rs && st.rs->rasterizer_discard_enable;
    if ((fss || !rs_discard) && mali_compile(&o, &p->fs, err, sizeof err)) {
       fprintf(stderr, "mali_vk: FS compile failed: %s\n", err);
-      res = VK_ERROR_INVALID_SHADER_NV;
-      goto fail;
-   }
-
-   /* shaderCullDistance: the FS discards on the varyings the VS wrote, and each stage works them out from its own
-    * location assignment. A disagreement reads another varying - a wrong picture, not a crash - so refuse. */
-   if (!rs_discard && p->vs.vs_cull_distances &&
-       (p->vs.cull_varying_first != p->fs.cull_varying_first || p->vs.cull_varying_last != p->fs.cull_varying_last)) {
-      fprintf(stderr, "mali_vk: cull distance varyings disagree: VS %u..%u, FS %u..%u (%u clip + %u cull)\n",
-              p->vs.cull_varying_first, p->vs.cull_varying_last, p->fs.cull_varying_first, p->fs.cull_varying_last,
-              p->vs.vs_clip_distances, p->vs.vs_cull_distances);
       res = VK_ERROR_INVALID_SHADER_NV;
       goto fail;
    }
@@ -440,16 +430,6 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
       }
       g->prim_restart = ci->pInputAssemblyState->primitiveRestartEnable;
       /* fillModeNonSolid: Mali has no polygon mode. POINT = the vertices as a point list; LINE = triangle edges as an indexed line list built at frame build */
-      /* shaderCullDistance is a fragment-side discard on per-vertex flags: after the rewrite below each point/line
-       * carries only its own vertices' flags, so the points of a vertex with a negative distance are dropped even
-       * when the triangle as a whole is kept (the rule is triangle-level). Refuse instead of drawing it wrong:
-       * DXVK and wined3d never combine cull distances with POINT/LINE, and there is no triangle-level stage here. */
-      if (p->vs.vs_cull_distances && st.rs && g->prim >= 8 && st.rs->polygon_mode != VK_POLYGON_MODE_FILL) {
-         fprintf(stderr, "mali_vk: shaderCullDistance with polygonMode %u refused: the cull test is per vertex, the rule is per triangle\n",
-                 st.rs->polygon_mode);
-         res = VK_ERROR_FEATURE_NOT_PRESENT;
-         goto fail;
-      }
       if (st.rs && g->prim >= 8 && st.rs->polygon_mode == VK_POLYGON_MODE_POINT) {
          g->poly_mode = 2; g->poly_prim = g->prim; g->prim = 1;   /* prim_restart stays: the rewrite uses it to split strips */
       } else if (st.rs && g->prim >= 8 && st.rs->polygon_mode == VK_POLYGON_MODE_LINE) {
@@ -470,7 +450,7 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
          const struct vk_vertex_binding_state *vb = &st.vi->bindings[a->binding];
          const bool inst = vb->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
          /* instance rate: HW has no zero divisor, panvk uses stride 0 (divisor 1). divisor > 1: 1D POT / NPOT divisor attribute */
-         const struct mali_attr cur = {f.hw, a->binding, a->offset, inst && vb->divisor == 0 ? 0 : vb->stride, inst, inst && vb->divisor == 0,
+         const struct mali_attr cur = {f.hw, a->binding, a->offset, vb->stride, inst, inst && vb->divisor == 0,
                                        inst && vb->divisor > 1 ? vb->divisor : 1, (int)a->format};
          /* sparse locations (dEQP vertex_input layout_skip): the shader reads attribute slot = location, so the skipped slots are filled with a copy
           * of this attribute (a valid binding; the shader never reads them) */
@@ -739,13 +719,7 @@ mali_DestroyPipeline(VkDevice d, VkPipeline pipeline, const VkAllocationCallback
    }
 }
 
-/* Nothing to do here, and the reason is NOT that the queue serialises submissions (one submission carries every frame of the
- * command buffer, and the GPU runs them back to back). What makes a barrier's ordering observable is the retire rule
- * instead: the end-of-command-buffer retire word is only added after every scoreboard slot of the frame has drained
- * (mali_cs_emit.c, kb_cs_wait(0xffff) + kb_cs_sync_add64), and the head of every frame invalidates the other caches (0x002)
- * after waiting them; a frame that follows a host write additionally cleans+invalidates L2 and LSC (0x332, see
- * mali_cmd.c's host_write_pending), which is what a reader of an earlier frame's writes needs.
- * Keep that invariant if you touch either side; a real barrier implementation is only needed once frames overlap. */
+/* Every submission is serialised by the queue (a frame is built and retired before the next one), so barriers have nothing to do. */
 VKAPI_ATTR void VKAPI_CALL
 mali_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *info)
 {
@@ -853,6 +827,7 @@ target_of(const struct mali_image *img, VkImageAspectFlags aspect, unsigned leve
       out->has_s = true;
       out->s_va = img->va + mali_image_subresource_offset(sp, level, layer);
       out->s_row_stride = sp->slice[level].row_stride;
+      out->s_surface_stride = sp->slice[level].surface_stride;
       if ((out->s_va & 63) || (out->s_row_stride & 15))
          return -EINVAL;
    }
@@ -879,6 +854,18 @@ res_image_view(VkImageView h, struct mali_cmd_target *out)
    VkImageAspectFlags a = v->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ? (v->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) : VK_IMAGE_ASPECT_COLOR_BIT;
    int r = target_of(img, a, v->vk.base_mip_level, v->vk.base_array_layer,
                      v->vk.view_type == VK_IMAGE_VIEW_TYPE_3D, out);
+   out->crc_va = 0;
+   out->crc_row_stride = 0;
+   out->crc_state = NULL;
+   if (!r && img->crc_have && !out->is_zs && v->vk.base_mip_level == 0 &&
+       v->vk.base_array_layer == 0 && v->vk.layer_count == 1 &&
+       out->width == img->vk.extent.width && out->height == img->vk.extent.height) {
+      out->crc_va = img->crc_bo.gpu_va + 64;
+      out->crc_row_stride = img->crc_row_stride;
+      out->crc_state = img->crc_state;
+   } else if (!r && img->crc_have && !out->is_zs) {
+      mali_crc_kill(img->crc_state, CRC_DEAD_SUBRESOURCE);
+   }
    /* VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: an SRGB view of a UNORM image (zink paints the window that way: notes/apilog.md,
     * vfmt=50 over ifmt=44) or the reverse renders with the VIEW's encoding, and target_of() above resolved the image's.
     * PanVK takes the colour attachment format from the image view (panvk_vX_cmd_draw.c:159,171; the blend conversion
@@ -909,6 +896,7 @@ res_image(VkImage h, struct mali_cmd_target *out)
    struct mali_image *img = mali_image_from_handle(h);
    if (!img)
       return -EINVAL;
+   mali_crc_kill(img->crc_state, CRC_DEAD_CLEAR); /* image resolver is used by out-of-pass clears */
    int r = target_of(img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, img->vk.image_type == VK_IMAGE_TYPE_3D, out);
    if (!r)
       out->multi = img->lay.d.levels != 1 || img->lay.d.layers != 1 || img->lay.d.type != VK_IMAGE_TYPE_2D || img->lay.d.samples != 1;

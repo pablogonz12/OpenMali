@@ -25,12 +25,6 @@ unsigned kb_zs_bytes_per_pixel(enum kb_zs_format f);
 struct kb_fb_params {
 	unsigned provoking_last;      /* 1: clear FBD word 11 bit 14 (last vertex provokes); 0 (default): first vertex, the Vulkan default */
 	unsigned width, height;       /* pixels, 1..65536 */
-	/* Bound Min/Max (FBD words 9..10, inclusive pixels): the tile range the FRAGMENT job processes. PanVK packs it from the
-	 * frame bounding box (panfrost/lib/pan_desc.c:1501-1502) and the draw's bounding box from the render area rounded to
-	 * tiles (panvk_vX_cmd_draw.c:4418-4427). Default 0 = the whole attachment. If it is the whole attachment, the fragment
-	 * job writes back tiles the frame never drew in - from an unloaded tile buffer - which erases them. */
-	unsigned bound_x0, bound_y0, bound_x1, bound_y1;   /* 0,0,width-1,height-1 when all zero */
-	unsigned bound_set;           /* 1: use the bound_* fields above */
 	unsigned rt_none;             /* no colour attachment: the render target is declared but Write Enable is off, no buffer */
 	unsigned rt_no_store;         /* 1: colour buffer exists but is not written back (storeOp DONT_CARE/NONE): RT Write Enable off, no tile write traffic */
 	uint64_t rt_gpu_va;           /* colour buffer, 64-byte aligned */
@@ -41,14 +35,11 @@ struct kb_fb_params {
 	uint64_t tiler_va;            /* Tiler Context pointer; 0 = geometry-less frame */
 	/* experiment knobs (defaults 0 = the documented configuration) */
 	unsigned no_clean_tile_write; /* 0 (default): Clean Tile Write Enable set, empty tiles are written */
-	/* Clean Tile Write Enable is the "write the clear value (or nothing) for tiles this frame does not touch" bit. It is only
-	 * correct when the attachment's loadOp is CLEAR: then untouched tiles must receive the clear value. With LOAD the untouched
-	 * tiles must keep their old contents, and with DONT_CARE they are undefined - in both cases writing them back from an
-	 * unloaded tile buffer erases what earlier frames/passes put there. PanVK sets it per attachment from the load op:
-	 * panfrost/lib/pan_fb.c:412-437 pan_fb_get_clean_tile (load target "always" = clear), consumed at pan_desc.c:1094-1119
-	 * (colour) and :523-526 (ZS). */
-	unsigned zs_no_clean_tile_write; /* as no_clean_tile_write for the ZS target (word 0 bit 31, shared with S) */
-	unsigned s_no_clean_tile_write;  /* as no_clean_tile_write for the S8 target (same bit) */
+	unsigned zs_no_clean_tile_write; /* the same for the ZS/CRC extension's depth and stencil targets (0 = on, as before) */
+	/* Pre-frame shader 0 (genxml v10/v11/v13 Framebuffer Parameters 0:0, mode 0 never / 1 always / 2 intersect) and the
+	 * Frame Shader DCDs pointer (words 6..7: 3 x 128 B Draw descriptors, slot 0 = pre-frame 0). 0 = none, as before. */
+	unsigned pre_frame_0;
+	uint64_t frame_shader_dcds_va;
 	unsigned block_format;        /* 0 = linear (2) , 1 = tiled u-interleaved (1) */
 	/* depth attachment (genxml v11 "ZS Target" + FBD Z fields). Zero-initialised = none: output stays 192 B, identical to before. */
 	enum kb_zs_format zs_format;
@@ -61,6 +52,8 @@ struct kb_fb_params {
 	unsigned has_stencil;
 	uint64_t s_gpu_va;            /* 64-byte aligned, S8 plane (1 byte per pixel) */
 	uint32_t s_row_stride;        /* bytes, multiple of 16; 0 = width rounded up to 16 */
+	uint32_t s_layered_stride;    /* S sample-plane stride */
+	uint32_t zs_layered_stride;   /* Z sample-plane stride */
 	uint8_t clear_stencil;        /* FBD "S Clear" */
 	unsigned s_no_store;          /* 1: S Write Enable off */
 	/* non-RGBA8 colour target (0 = RGBA8 as before): Internal Format, writeback colour format, 12-bit RT swizzle (0 = identity),
@@ -71,6 +64,12 @@ struct kb_fb_params {
 	 * rt_msaa / zs_msaa: RT writeback / ZS "MSAA" mode (0 single, 1 average = resolve into rt_gpu_va, 3 layered = store all samples
 	 * as consecutive surface_stride planes). tile_log2: Effective Tile Size override (0 = 10, 32x32; 4x needs 8 = 16x16). */
 	unsigned samples_log2, sample_pattern, rt_msaa, zs_msaa, tile_log2;
+	/* Host-only CRC descriptor groundwork. No runtime caller enables this yet.
+	 * The extension must be reflected in the fragment framebuffer pointer. */
+	unsigned crc_write, crc_read;
+	uint64_t crc_gpu_va;          /* address of checksum data, after 64-byte header */
+	uint64_t crc_clear_color;
+	uint32_t crc_row_stride;      /* byte stride, 64-byte aligned */
 	unsigned arch;                /* GPU arch major (kb_props()->arch); 0 = assume 11. Layouts below are v11 only: other values
 	                               * (e.g. 13 on Mali-G925) still pack the v11 layout but warn once on stderr. */
 };

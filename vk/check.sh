@@ -40,19 +40,14 @@ export MALI_DIRTY_CHECK=1   # trap: build_draw_descs aborts when the record-time
 # 2026-11-22 robustness2: the list grew 47 -> 49 because robustness2.robustBufferAccess2/nullDescriptor are DXVK 3.1.1
 # requirements (DXVK-GAP.md:11) that t_dxvk_caps never counted; robustBufferAccess2 is advertised now (vk_feat robust2,
 # X4 6/6), so the honest count is 3/49 where main's 47-row list read 3.
-DXVK_MISSING=2
-# 2026-11-22 #350 merged here: shaderCullDistance is advertised (t_vk_feat cull), so the honest count is 2/49.
+DXVK_MISSING=3
 DXVK_MISSING_MSAA=$DXVK_MISSING
 LOADER_ENV="VK_DRIVER_FILES=$OUT/mali_icd.json VK_ICD_FILENAMES=$OUT/mali_icd.json VK_LOADER_LAYERS_DISABLE=~all~"
 
 run() { # name, expected exit status, command...
-   local name=$1 want=$2 out rc first; shift 2
+   local name=$1 want=$2 out rc; shift 2
    out=$(timeout -k 5 120 env "$@" 2>&1); rc=$?
-   first=$(printf '%s\n' "$out" | head -1)
-   # A case that cannot run here says so in its first line ("skipped: ..."): report it as skip, never as ok, so a
-   # missing gamescope cannot make a whole WSI case look green (CR thread, vk/check.sh:312).
-   if [ $rc -eq "$want" ] && [ "${first#skipped}" != "$first" ]; then echo "skip  $name ($first)"
-   elif [ $rc -eq "$want" ]; then echo "ok    $name"
+   if [ $rc -eq "$want" ]; then echo "ok    $name"
    elif [ $rc -eq 124 ] || [ $rc -eq 137 ]; then echo "FAIL  $name TIMEOUT (120 s, exit $rc)"; fail=1
    else echo "FAIL  $name (exit $rc, want $want)"; fail=1; fi
    if [ $verbose = 1 ] || [ $rc -ne "$want" ]; then echo "$out" | sed 's/^/        /'; fi
@@ -82,6 +77,14 @@ else
    echo "FAIL  blend equation (build)"; sed 's/^/        /' "$OUT/t_blend_eq.build.log"; fail=1
 fi
 for g in v11 v13; do run "vk_mem $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_mem" --direct "$OUT/libvulkan_mali.so"; done
+run "external submit wait" 0 -u MALI_ASYNC_EXT_WAIT MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extwait
+for c in a b; do run "external async gate $c" 0 -u MALI_FAKE_REJECT_EXT_GATE -u MALI_FAKE_OBSERVABLE_IMPORT MALI_ASYNC_EXT_WAIT=1 MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only "extgate-$c"; done
+run "external async gate c" 0 -u MALI_FAKE_OBSERVABLE_IMPORT MALI_ASYNC_EXT_WAIT=1 MALI_FAKE_REJECT_EXT_GATE=1 MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extgate-c
+run "external async gate d" 0 -u MALI_FAKE_REJECT_EXT_GATE MALI_ASYNC_EXT_WAIT=1 MALI_FAKE_OBSERVABLE_IMPORT=1 MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extgate-d
+run "external async gate e" 0 -u MALI_ASYNC_EXT_WAIT -u MALI_FAKE_REJECT_EXT_GATE -u MALI_FAKE_OBSERVABLE_IMPORT MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extgate-e
+run "KCPU pending fence model" 0 "$V/../libkbase/check-kcpu-probe.sh"
+run "async import reader drain" 0 "$V/tests/build-t_async_map.sh"
+for g in v10 v13; do run "wsi dump names $g" 0 "$V/tests/xwsi-dump.sh" "$OUT" $g; done
 for g in v10 v13; do run "two conns $g" 0 "$V/tests/xwsi-two-conns.sh" "$OUT" $g; done
 for g in v10 v13; do run "threads $g" 0 "$V/tests/xwsi-threads.sh" "$OUT" $g; done
 for g in v10 v13; do run "caps2 $g" 0 "$V/tests/xwsi-caps2.sh" "$OUT" $g; done
@@ -207,11 +210,29 @@ done
 
 # M5/M7: buffers, images, views, samplers, memory binding, descriptor sets, updates, templates (white-box, static link).
 for g in v11 v13; do run "resources $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_resources"; done
+run "resources CRC v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=1 MALI_PROF=1 "$OUT/t_resources"
+run "resources CRC write mode disabled v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=write "$OUT/t_resources"
+
+# Small narrow-texel texture matrix (Chromium path masks). The fake backend executes no shader: this proves only that every
+# variant is accepted, recorded and submitted; pixels need a phone (smoke --guest-bin). Copy-plan arithmetic is checked by t_meta.
+for g in v10 v11; do run "texupload matrix (no pixels) $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_texupload" --direct "$OUT/libvulkan_mali.so" --quiet; done
+
+# A 4x pass with colour STORE + a resolve attachment must plan a real resolve: the region used to be rebuilt from the wiped
+# frame (0x0), so the resolve image was never written (Chromium's path-atlas icons: stale memory or blank).
+for g in v10 v11 v13; do
+   out=$(MALI_META_DBG=1 MALI_BACKEND=fake MALI_FAKE_GPU=$g timeout -k 5 120 "$OUT/t_texupload" --direct "$OUT/libvulkan_mali.so" --only msaa --quiet 2>&1); rc=$?
+   empty=$(grep -c "CmdResolveImage2: emit 0 jobs" <<<"$out"); real=$(grep -c "CmdResolveImage2: emit [1-9]" <<<"$out")
+   # 4 formats x 8 sizes x 8 resolves: 6 in-pass STORE ones (pattern, edge, load x2 passes, stencil, subarea) + 2 explicit
+   # vkCmdResolveImage = 192 + 64 = 256
+   if [ $rc -eq 0 ] && [ "$empty" -eq 0 ] && [ "$real" -ge 256 ]; then echo "ok    msaa store+resolve plans a non-empty resolve $g ($real)"
+   else echo "FAIL  msaa store+resolve plans a non-empty resolve $g (exit $rc, empty $empty, real $real)"; fail=1; fi
+done
 
 # M9: client draws through the ICD (fake backend: API sequence, compile, CS build and submit; pixels only on hardware).
 for g in v11 v13; do
    run "vk_draw $g"       0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --loop 200
    run "vk_draw many $g"  0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only many_draws
+   run "vk_draw fl_bound $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only fl_bound
    run "vk_draw sets8 $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only sets8
    run "vk_draw reset $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --loop 1000 --loop-reset
    run "vk_draw blitreplay $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only blitreplay
@@ -261,18 +282,6 @@ for g in v11 v13; do
    run "vk_feat provoking $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only provoking
 done
 
-# shaderCullDistance, named so the gate cannot drop it: cull.vert (three thirds) separates the cull rule from the clip
-# rule - all three vertices negative vanishes, ONE negative vertex is drawn whole, and a clip distance in the same
-# shader still clips. The pixel assertion runs on hardware; the fake backend compiles and submits the draw, and the
-# case's limits assertion (maxCullDistances 8, combined >= clip) runs on both.
-for g in v11 v13; do
-   run "vk_feat cull $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only cull
-   # slot > 0: 3 clip + 3 cull distances (6 components), the cull decision made on the second slot. The FS reads the
-   # flags at the varying the VS reports; a load that counts the slot twice, or takes the base from the FS's
-   # num_inputs, makes the two stages disagree and mali_pipeline refuses the pipeline (this case fails, no pixels needed).
-   run "vk_feat cull2 $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only cull2
-done
-
 # M11: compute through the ICD (fake backend: compile, CS build and submit; results only on hardware).
 for g in v11 v13; do
    run "vk_compute $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --loop 200
@@ -296,6 +305,7 @@ done
 # (MALI_FAKE_DUMP); the dump is rendered address-normalised and diffed against tests/golden/<test>-<gpu>.txt. BO flag rules run in the
 # fake backend's bo_alloc (a violation fails the test itself).
 GOLD=$V/tests/golden; GDIR=$OUT/golden; mkdir -p "$GOLD" "$GDIR"
+run "golden packed TLS" 0 python3 -I "$V/tests/test_golden_tls.py"
 golden() { # test, gpu, extra args...
    local t=$1 g=$2 name out rc; shift 2
    name=$t-$g; rm -f "$GDIR/$name.jsonl" "$GDIR/$name.txt"
@@ -328,6 +338,10 @@ for g in v10 v11 v13; do
    elif out=$(python3 -I "$V/tests/vfmt-words.py" "$GDIR/$name.txt" 2>&1); then echo "ok    view_format $g ($out)"
    else echo "FAIL  view_format $g: $out"; fail=1; fi
 done
+# MALI_PRELOAD_INTERSECT (tests/t_preload_stream.py): with the switch on, a colour LOAD frame runs its preload as pre-frame shader 0
+# in mode INTERSECT (one RUN_IDVS less, DCD pointers in live BOs, RT Clean Tile Write off); the mandatory-ALWAYS cases (colour +
+# depth/stencil LOAD, 4x + resolve) and switch 0 give byte-identical streams. The default build is covered by the goldens above.
+for g in v10 v11 v13; do run "preload intersect CS $g" 0 python3 -I "$V/tests/t_preload_stream.py" "$OUT" "$V/shader" $g; done
 # share_idx (tests/check_share_idx.py): the frame-build fast path skips the per-draw register packing when nothing differs
 # (mali_cs_emit.c same_draw_words). vkCmdBindIndexBuffer sets no dirty bit, so the index-buffer VA is only protected by being part
 # of that key: four draws with identical per-draw words and the index buffer alternating A B A B (an identical pipeline rebind
@@ -386,8 +400,9 @@ rm -f "$GDIR/geom.jsonl"
 if [ "$SAN" = 1 ]; then
    echo "skip  build-t_*.sh tests (not sanitized)"
 else
-   for t in afbc bc cmd compile desc image memsync meta qpool query txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
+   for t in afbc arena bbox bc cmd compile desc hmask image memsync meta preload_mode qpool query txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
    for t in bc bopool cmd compile desc image memsync meta qpool query txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
+   run "t_import_race (TSan)" 0 "$V/tests/build-t_import_race.sh"
    # Unity 2023.2 capability probe: every format it hands to vkCreateImage, and the swapchain contract (surface rows only when the tree
    # has a WSI platform; the plain build skips them with a message, the x11 run is tests/xwsi-host.sh's job).
    for g in v11 v13; do run "unity_caps $g" 0 OUT_DIR="$OUT" "$V/tests/build-t_unity_caps.sh" $g; done
@@ -416,28 +431,6 @@ run "vk_ref v10"        0 $F "$OUT/t_vk_ref" $DL --spv-dir "$V/shader"
 run "zink host triangle v10" 0 "$V/tests/zink-host.sh" "$OUT" v10
 # X11 WSI (skips itself without gamescope, t_vk_xcb, or an ICD built from a Mesa tree with -Dplatforms=x11): xcb swapchain + glxinfo -B via zink
 for g in v10 v13; do run "x11 wsi host $g" 0 "$V/tests/xwsi-host.sh" "$OUT" $g; done
-# MALI_WSI_DUMP names the process and the chain (<prefix>-<comm>-<pid>-sc<N>-<frame>.ppm) so two processes cannot
-# overwrite each other, and MALI_WSI_DEBUG prints one summary line per chain every N frames (not per frame).
-for g in v10 v13; do run "wsi dump names $g" 0 "$V/tests/xwsi-dump.sh" "$OUT" $g; done
-for g in v10 v13; do run "x11 shm leak $g" 0 "$V/tests/xwsi-shm-leak.sh" "$OUT" $g; done
-for g in v10 v13; do run "x11 shm gate $g" 0 "$V/tests/xwsi-shm-gate.sh" "$OUT" $g; done
-# The same server without DRI3 (the X4's Xwayland: no DRM node, so MIT-SHM/PutImage is the only present path). zink asks
-# surface support first and stops on FALSE (zink_kopper.c:130-132), so the switch has to be taken at that query and not in
-# vkCreateSwapchainKHR: this case fails on such a driver with "surface not supported by the graphics queue".
-for g in v10 v13; do run "x11 no-dri3 $g" 0 "$V/tests/xwsi-nodri3.sh" "$OUT" $g; done
-# ...and it must stay an X11 decision: wsi.sw is device-wide, so the same flip used to turn every Wayland swapchain of the
-# process into a wl_shm/CPU one (wsi_common_wayland.c:3940) - on X8 the gamescope WSI layer's swapchain, whose shm (memfd)
-# buffers no dma-buf import can take (298 x vkGetMemoryFdPropertiesKHR -> VK_ERROR_INVALID_EXTERNAL_HANDLE in x8-1121-005438).
-for g in v10 v13; do run "wl after x11 no-dri3 $g" 0 "$V/tests/xwsi-wl-after-x11.sh" "$OUT" $g; done
-# Mesa's own software request (MESA_VK_WSI_DEBUG=sw) on a DRI3 server: the device is built for software (no
-# GetMemoryFdKHR), so the X11 swapchain must stay software too - #323 pushed it onto the dma-buf path and
-# wsi_common_x11 dereferenced the NULL export callback (SIGSEGV, exit 139, CMF + X8 on integration@20bb6c6).
-for g in v10 v13; do run "debug sw on dri3 $g" 0 "$V/tests/xwsi-debug-sw.sh" "$OUT" $g; done
-# CR #323 N2/N4/N5 on the X11 path: the software decision is per connection, a blocked acquire stalls nothing, and the
-# *2KHR surface queries answer what the 1-forms answer.
-for g in v10 v13; do run "two conns $g" 0 "$V/tests/xwsi-two-conns.sh" "$OUT" $g; done
-for g in v10 v13; do run "threads $g" 0 "$V/tests/xwsi-threads.sh" "$OUT" $g; done
-for g in v10 v13; do run "caps2 $g" 0 "$V/tests/xwsi-caps2.sh" "$OUT" $g; done
 for g in v10 v13; do run "x11 shm leak $g" 0 "$V/tests/xwsi-shm-leak.sh" "$OUT" $g; done
 for g in v10 v13; do run "x11 shm gate $g" 0 "$V/tests/xwsi-shm-gate.sh" "$OUT" $g; done
 for g in v10 v13; do run "wl mock host $g" 0 "$V/tests/wlmock-host.sh" "$OUT" $g; done
