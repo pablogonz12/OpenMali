@@ -4,6 +4,7 @@
  * called from the runtime's submit thread, one submission at a time. */
 #include "mali_queue.h"
 #include "mali_fprof.h"
+#include "mali_pixel_hist.h"
 #include <pthread.h>
 #include <time.h>
 static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -18,6 +19,7 @@ static struct {
    uint64_t submits, passes, area, fb, loads, clears, dontcare, msaa;
    unsigned big_w, big_h, fb_w, fb_h;
    double start_ms;
+   struct mali_pixel_hist hist;
 } pixels;
 
 #include <errno.h>
@@ -879,6 +881,11 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       pixels.clears += build_prof.pixel_clear;
       pixels.dontcare += build_prof.pixel_dontcare;
       pixels.msaa += build_prof.pixel_msaa;
+      for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
+         if (build_prof.pixel_hist.b[i].count)
+            mali_pixel_hist_add(&pixels.hist, &build_prof.pixel_hist.b[i]);
+      pixels.hist.other_count += build_prof.pixel_hist.other_count;
+      pixels.hist.other_px += build_prof.pixel_hist.other_px;
       if ((uint64_t)build_prof.pixel_big_w * build_prof.pixel_big_h > (uint64_t)pixels.big_w * pixels.big_h) {
          pixels.big_w = build_prof.pixel_big_w; pixels.big_h = build_prof.pixel_big_h;
       }
@@ -894,6 +901,28 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
                  (unsigned long long)pixels.loads, (unsigned long long)pixels.clears,
                  (unsigned long long)pixels.dontcare, (unsigned long long)pixels.msaa,
                  pixels.big_w, pixels.big_h, pixels.fb_w, pixels.fb_h, sec, sec > 0 ? pixels.area/sec : 0.0);
+      }
+      if (pixels.submits == 200 || pixels.submits % 1000 == 0) {
+         bool used[MALI_PIXEL_BUCKETS] = {0};
+         static const char *names[] = {"none", "load", "clear", "dontcare"};
+         fprintf(stderr, "PROF/pixels_top submits=%llu", (unsigned long long)pixels.submits);
+         for (unsigned rank = 0; rank < 8; rank++) {
+            int best = -1;
+            for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
+               if (!used[i] && pixels.hist.b[i].count &&
+                   (best < 0 || pixels.hist.b[i].count > pixels.hist.b[best].count))
+                  best = (int)i;
+            if (best < 0) break;
+            used[best] = true;
+            const struct mali_pixel_bucket *b = &pixels.hist.b[best];
+            fprintf(stderr, " [%ux%u,%ux%u,%s,%u count=%llu per_submit=%.3f px_share=%.2f%%]",
+                    b->fw, b->fh, b->rw, b->rh, names[b->load], b->samples,
+                    (unsigned long long)b->count, (double)b->count/pixels.submits,
+                    pixels.area ? 100.0 * b->px/pixels.area : 0.0);
+         }
+         fprintf(stderr, " other_count=%llu other_px_share=%.2f%% bbox=raw\n",
+                 (unsigned long long)pixels.hist.other_count,
+                 pixels.area ? 100.0 * pixels.hist.other_px/pixels.area : 0.0);
       }
       pthread_mutex_unlock(&pixels_lock);
       prof_acc[0] += p1 - p0; prof_acc[1] += p2 - p1; prof_acc[2] += p3 - p2;

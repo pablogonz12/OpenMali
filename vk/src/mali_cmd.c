@@ -1943,6 +1943,11 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          unsigned w = fr.area[2] > 1 ? fr.area[2] : 1;
          unsigned h = fr.area[3] > 1 ? fr.area[3] : 1;
          uint64_t area = (uint64_t)w * h, fb = (uint64_t)fr.width * fr.height;
+         unsigned load = !fr.has_colour ? MALI_PIXEL_NONE : fr.colour.clear ? MALI_PIXEL_CLEAR :
+                         fr.colour.dont_care ? MALI_PIXEL_DONTCARE : MALI_PIXEL_LOAD;
+         struct mali_pixel_bucket bucket = {.fw = fr.width, .fh = fr.height, .rw = w, .rh = h,
+            .samples = fr.samples > 1 ? fr.samples : 1, .load = load, .count = 1, .px = area};
+         mali_pixel_hist_add(&p->pixel_hist, &bucket);
          p->pixel_passes++;
          p->pixel_area += area;
          p->pixel_fb += fb;

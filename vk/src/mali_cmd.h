@@ -19,6 +19,7 @@
 #include "mali_cs_emit.h"
 #include "mali_event.h"
 #include "mali_private.h"
+#include "mali_pixel_hist.h"
 
 #define MALI_CMD_WROTE_MAX 64
 
@@ -28,6 +29,7 @@ struct mali_cmd_profile {
    unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
    uint64_t pixel_passes, pixel_area, pixel_fb, pixel_load, pixel_clear, pixel_dontcare, pixel_msaa;
    unsigned pixel_big_w, pixel_big_h, pixel_fb_w, pixel_fb_h;
+   struct mali_pixel_hist pixel_hist;
 };
 extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */

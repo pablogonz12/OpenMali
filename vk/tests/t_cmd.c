@@ -1130,6 +1130,13 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
 
 int main(int argc, char **argv)
 {
+   struct mali_pixel_hist hist = {0};
+   for (unsigned i = 1; i <= 65; i++) {
+      struct mali_pixel_bucket b = {.fw = i, .fh = 1, .rw = i, .rh = 1,
+                                    .samples = 1, .load = MALI_PIXEL_CLEAR, .count = 1, .px = i};
+      mali_pixel_hist_add(&hist, &b);
+   }
+   CHECK(hist.other_count == 1 && hist.other_px == 65, "pixel histogram overflow");
    struct mali_frame cpu_read_frames[2] = {0};
    struct mali_cmd_buffer cpu_read_cmd = {.frames = cpu_read_frames, .nframes = 2};
    CHECK(!mali_cmd_has_cpu_reads(&cpu_read_cmd), "GPU-only indexed records need no CPU drain");
@@ -1277,6 +1284,16 @@ int main(int argc, char **argv)
             (unsigned long long)pixel_prof.pixel_passes, (unsigned long long)pixel_prof.pixel_area,
             (unsigned long long)pixel_prof.pixel_fb, (unsigned long long)pixel_prof.pixel_clear,
             (unsigned long long)pixel_prof.pixel_load);
+      unsigned buckets = 0;
+      for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
+         if (pixel_prof.pixel_hist.b[i].count) {
+            const struct mali_pixel_bucket *b = &pixel_prof.pixel_hist.b[i];
+            CHECK(b->fw == W && b->fh == H && b->rw == W && b->rh == H &&
+                  b->load == MALI_PIXEL_CLEAR && b->samples == 1 && b->count == 1 && b->px == W * H,
+                  "pixel histogram recorded frame");
+            buckets++;
+         }
+      CHECK(buckets == 1, "one pixel histogram bucket");
       CHECK(F.nsubmit == 1, "frames submitted %u", F.nsubmit);
       printf("{\"test\":\"t_cmd%d\",\"scene\":%d,\"frames\":%u,\"pass\":%s}\n", ARCH, scene, F.nsubmit, g_fail ? "false" : "true");
    }
