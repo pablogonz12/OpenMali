@@ -667,23 +667,13 @@ mali_present_fence_ok(struct mali_device *dev)
 
 static VkResult mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint32_t *imported);
 
-/* A submission that loses the queue still signals what it was to signal, except the signals that already took the
- * GPU fence (index < imported): those complete with the work. Waiters (a present's acquire, a fence wait) would
- * otherwise block on a sync that nothing completes; with the queue lost they then observe DEVICE_LOST instead of
- * hanging. A failure that does not lose the queue signals nothing (the work may still be pending). */
+/* Failed work must never synthesize successful dependent signals. Loss-aware
+ * waits observe device loss rather than treating unsent work as complete. */
 static VkResult
 mali_queue_submit(struct vk_queue *vq, struct vk_queue_submit *submit)
 {
    uint32_t imported = 0;
-   VkResult res = mali_queue_submit_impl(vq, submit, &imported);
-   if (res != VK_SUCCESS && vk_queue_is_lost(vq)) {
-      struct vk_device *vkdev = vq->base.device;
-      for (uint32_t i = imported; i < submit->signal_count; i++) {
-         VkResult sr = vk_sync_signal(vkdev, submit->signals[i].sync, submit->signals[i].signal_value);
-         (void)sr; /* best effort: the queue is lost already */
-      }
-   }
-   return res;
+   return mali_queue_submit_impl(vq, submit, &imported);
 }
 
 static VkResult
@@ -749,10 +739,12 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          if (be->has_observable_imports && !be->has_observable_imports(dev->kdev))
             gr = be->submit_ext_gate(dev->kdev, gate_fd);
          close(gate_fd);
-         if (gr == 0) {
-            deps_async++;
-            continue;
-         }
+          if (gr == 0) {
+             deps_async++;
+             continue;
+          }
+          if (gr == -EIO || be->device_lost(dev->kdev))
+             return vk_queue_set_lost(vq, "async gate publication failed");
          deps_fallback++;
          static bool warned;
          if (!warned) {

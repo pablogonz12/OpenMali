@@ -134,6 +134,14 @@ void kb_draw_attr_instance(uint32_t *d, uint32_t divisor)
 	d[5] = (uint32_t)(fi - ((uint64_t)1 << 31));
 }
 
+void kb_draw_attr_instance_base(uint32_t *d, uint32_t divisor, uint32_t stride, uint32_t first_instance)
+{
+	d[2] += stride * first_instance;
+	if (!divisor)
+		d[4] = 0;
+	kb_draw_attr_instance(d, divisor);
+}
+
 void kb_draw_attr_unused(uint32_t *d)
 {
 	memset(d, 0, KB_ATTR_SIZE);

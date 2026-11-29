@@ -222,6 +222,15 @@ struct ddesc {   /* per-draw GPU blocks */
    bool dyn_same;            /* ... and so do its dynamic offsets (s2) */
 };
 
+static bool
+has_nonunit_divisor(const struct mali_gfx_state *g)
+{
+   for (unsigned i = 0; i < g->nattr; i++)
+      if (g->attr[i].instance && (g->attr[i].zero_div || g->attr[i].divisor > 1))
+         return true;
+   return false;
+}
+
 static void *
 A(const struct mali_hw *hw, size_t n, size_t al, uint64_t *va)
 {
@@ -418,12 +427,12 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
          uint32_t *e = (uint32_t *)(vsset + i * KB_DESC_SET_STRIDE);
          if (i < g->nattr)
          {
-            kb_draw_attr_1d(e, g->attr[i].pixfmt, 0, KB_VS_ATTRS + 1 + g->attr[i].binding, g->attr[i].offset,
-                            g->dyn_stride && !g->attr[i].zero_div ? d->vb_stride[g->attr[i].binding] : g->attr[i].stride);
+            uint32_t stride = g->dyn_stride ? d->vb_stride[g->attr[i].binding] : g->attr[i].stride;
+            kb_draw_attr_1d(e, g->attr[i].pixfmt, 0, KB_VS_ATTRS + 1 + g->attr[i].binding, g->attr[i].offset, stride);
             if (g->attr[i].instance) {
-               /* Attribute Frequency = Instance, offset enable off, POT/NPOT divisor (libkbase kb_draw_attr_instance, divisor 1 = plain instance rate) */
-               kb_draw_attr_instance((uint32_t *)e, g->attr[i].divisor);
-               /* no first_instance shift: the hardware adds the draw's INSTANCE_OFFSET itself (hardware: with the shift, firstInstance k drew instance 2k on v10 and v13) */
+               bool rebase = !d->ind_va && has_nonunit_divisor(g);
+               kb_draw_attr_instance_base(e, g->attr[i].zero_div ? 0 : g->attr[i].divisor, stride,
+                                          rebase ? d->first_instance : 0);
             }
          }
          else
@@ -521,6 +530,7 @@ fau:;
       vfau[6] = d->first_vertex;
       vfau[7] = d->first_instance;
       vfau[8] = d->draw_id;
+      vfau[9] = has_nonunit_divisor(g) && (d->ind_va || d->first_instance);
    }
    kb_draw_fau_imm(ffau, (const uint32_t(*)[2])fs->imm, fs->nimm);
    for (int st = 0; st < 2; st++) {
@@ -580,14 +590,15 @@ mali_poly_assemble(unsigned mode, unsigned prim, const uint32_t *restart, const 
  * provoking vertex, NOT the source triangle's (the spec wants the triangle's value for all of them). Index generation cannot express that:
  * a point has one vertex, and an edge a-b cannot take the value of a third vertex c; a fix needs a VS variant that re-fetches the triangle's
  * provoking vertex outputs. Visible only when Flat/integer varyings differ across a triangle in LINE/POINT mode. Returns 0, -ENOMEM, or -EINVAL (indexed without CPU view). */
-static int
-poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw *o)
+int
+mali_poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw *o)
 {
    const unsigned prim = d->gfx.poly_prim;
    const unsigned mode = d->gfx.poly_mode;
    const uint32_t n = d->count;
    uint32_t restart = d->index_size == 4 ? 0xffffffffu : d->index_size == 2 ? 0xffffu : 0xffu;
-   if (d->indexed && (!d->index_cpu || (uint64_t)(d->first_index + n) * d->index_size > d->index_bytes))
+   if (d->indexed && !d->index_null &&
+       (!d->index_cpu || ((uint64_t)d->first_index + n) * d->index_size > d->index_bytes))
       return -EINVAL;
    /* vertex numbers of the draw */
    uint32_t *v = malloc((size_t)(n ? n : 1) * sizeof *v);
@@ -595,7 +606,7 @@ poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw
       return -ENOMEM;
    for (uint32_t i = 0; i < n; i++) {
       uint32_t k = d->first_index + i;
-      v[i] = !d->indexed ? i : d->index_size == 4 ? ((const uint32_t *)(const void *)d->index_cpu)[k] :
+      v[i] = !d->indexed ? i : d->index_null ? 0 : d->index_size == 4 ? ((const uint32_t *)(const void *)d->index_cpu)[k] :
              d->index_size == 2 ? ((const uint16_t *)(const void *)d->index_cpu)[k] : d->index_cpu[k];
    }
    /* worst case 6 indices per triangle */
@@ -715,7 +726,7 @@ same_draw_words(const struct dwp *a, const struct mali_draw *b)
  * slot: the WAIT is what makes the values visible to RUN_IDVS, and the shadow forgets the five registers rather than
  * comparing a later M32 against a value the load replaced. */
 static void
-emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t vfau_va)
+emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t vfau_va, uint64_t vsset_va)
 {
    const unsigned first = v13 ? KB13_IDVS_INDEX_COUNT : KB_IDVS_INDEX_COUNT;
    M48(c, KB_CS_SCRATCH, d->ind_va);
@@ -733,6 +744,26 @@ emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t v
       M48(c, KB_CS_SCRATCH2, vfau_va);
       E(c, kb_cs_store_multiple(v13 ? KB13_IDVS_VERTEX_OFFSET : KB_IDVS_VERTEX_OFFSET, KB_CS_SCRATCH2, 0x3, 24));
       E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+   }
+   if (has_nonunit_divisor(&d->gfx)) {
+      const unsigned base_reg = v13 ? KB13_IDVS_INSTANCE_OFFSET : KB_IDVS_INSTANCE_OFFSET;
+      M48(c, KB_CS_SCRATCH2, vsset_va);
+      for (unsigned i = 0; i < d->gfx.nattr; i++) {
+         const struct mali_attr *attr = &d->gfx.attr[i];
+         if (!attr->instance)
+            continue;
+         uint32_t stride = d->gfx.dyn_stride ? d->vb_stride[attr->binding] : attr->stride;
+         if (!stride)
+            continue;
+         uint64_t ins[160];
+         unsigned n = kb_cs_mul_imm32(ins, 78, 79, base_reg, stride, attr->offset);
+         for (unsigned k = 0; k < n; k++)
+            E(c, ins[k]);
+         E(c, kb_cs_store_multiple(78, KB_CS_SCRATCH2, 1, i * KB_DESC_SET_STRIDE + 8));
+      }
+      E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      c->sv[78 >> 3] &= (uint8_t)~((1u << (78 & 7)) | (1u << (79 & 7)));
+      M32(c, base_reg, 0);
    }
 }
 
@@ -805,13 +836,13 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M48(c, KB_IDVS_FRAGMENT_SRT, kb_draw_srt_ptr(o->fst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
       }
       if (d->ind_va) {
-         emit_indirect_args(c, false, d, o->vfau_va);
+         emit_indirect_args(c, false, d, o->vfau_va, o->vsset_va);
       } else {
          M32(c, KB_IDVS_INDEX_COUNT, d->count);
          M32(c, KB_IDVS_INSTANCE_COUNT, d->instance_count);
          M32(c, KB_IDVS_INDEX_OFFSET, d->first_index);
          M32(c, KB_IDVS_VERTEX_OFFSET, d->first_vertex);   /* UNVERIFIED for firstVertex != 0 (no hardware evidence) */
-         M32(c, KB_IDVS_INSTANCE_OFFSET, d->first_instance);
+         M32(c, KB_IDVS_INSTANCE_OFFSET, has_nonunit_divisor(g) ? 0 : d->first_instance);
       }
       M32(c, KB_IDVS_INDEX_BUFFER_SIZE, d->indexed ? d->index_bytes : 0);
       M48(c, KB_IDVS_INDEX_BUFFER, d->indexed ? d->index_va : 0);
@@ -844,13 +875,13 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M48(c, KB13_IDVS_FRAGMENT_SRT, kb_draw_srt_ptr(o->fst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
       }
       if (d->ind_va) {
-         emit_indirect_args(c, true, d, o->vfau_va);
+         emit_indirect_args(c, true, d, o->vfau_va, o->vsset_va);
       } else {
          M32(c, KB13_IDVS_INDEX_COUNT, d->count);
          M32(c, KB13_IDVS_INSTANCE_COUNT, d->instance_count);
          M32(c, KB13_IDVS_INDEX_OFFSET, d->first_index);
          M32(c, KB13_IDVS_VERTEX_OFFSET, d->first_vertex);   /* UNVERIFIED for firstVertex != 0 */
-         M32(c, KB13_IDVS_INSTANCE_OFFSET, d->first_instance);
+         M32(c, KB13_IDVS_INSTANCE_OFFSET, has_nonunit_divisor(g) ? 0 : d->first_instance);
       }
       M32(c, KB13_IDVS_SCISSOR, (uint32_t)scis);
       M32(c, KB13_IDVS_SCISSOR + 1, (uint32_t)(scis >> 32));
@@ -1032,12 +1063,16 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       kb_draw_resource(srt + MALI_DYN_TABLE * (KB_RES_SIZE / 4), va_dyn, d->ndyn * KB_DESC_SET_STRIDE, 1);
    }
    kb_draw_fau_imm(fau, (const uint32_t(*)[2])cs->imm, cs->nimm);
+   if (cs->cs_num_workgroups && !d->indirect_va)
+      memcpy(fau, d->groups, sizeof d->groups);
    {
       size_t room = FAU_BYTES(cs->fau_count);
       unsigned n = cs->push_const_bytes > MALI_PUSH_MAX ? MALI_PUSH_MAX : cs->push_const_bytes;
+      unsigned base = cs->cs_num_workgroups ? 16 : 0;
+      room = room > base ? room - base : 0;
       if (n > room)
          n = (unsigned)room;
-      memcpy((uint8_t *)fau, d->push, n);
+      memcpy((uint8_t *)fau + base, d->push, n);
    }
 
    memset(&c, 0, sizeof c);
@@ -1065,6 +1100,11 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       M48(&c, CR_TMP, d->indirect_va);
       E(&c, kb_cs_load_multiple(CR_JOB_SIZE, CR_TMP, 0x7, 0));
       E(&c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      if (cs->cs_num_workgroups) {
+         M48(&c, CR_TMP, va_fau);
+         E(&c, kb_cs_store_multiple(CR_JOB_SIZE, CR_TMP, 0x7, 0));
+         E(&c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      }
    } else {
       M32(&c, CR_JOB_SIZE, d->groups[0]);
       M32(&c, CR_JOB_SIZE + 1, d->groups[1]);
@@ -1336,7 +1376,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
             }
          }
          if (dr->gfx.poly_mode) {
-            if ((rc = poly_lines(hw, dr, &mod)))
+            if ((rc = mali_poly_lines(hw, dr, &mod)))
                goto out;
             dr = &mod;
          }
@@ -1575,7 +1615,7 @@ mali_frame_add_draw(struct mali_frame *f, const struct mali_draw *d)
    memcpy(bd->d, d->dyn_desc, d->ndyn * sizeof bd->d[0]);
    struct mali_rec r = {
       .dirty = MALI_D_ALL, .pipe = bp, .bind = bb, .push = bu, .dyn = bd,
-      .indexed = d->indexed, .index_va = d->index_va, .index_cpu = d->index_cpu, .index_bytes = d->index_bytes, .index_size = d->index_size,
+      .indexed = d->indexed, .index_null = d->index_null, .index_va = d->index_va, .index_cpu = d->index_cpu, .index_bytes = d->index_bytes, .index_size = d->index_size,
       .first_index = d->first_index, .count = d->count, .instance_count = d->instance_count, .first_vertex = d->first_vertex,
       .first_instance = d->first_instance, .draw_id = d->draw_id, .occ_va = d->occ_va, .ind = d->ind, .ind_count = d->ind_count,
       .ind_n = d->ind_n, .ind_stride = d->ind_stride, .occ_mode = d->occ_mode,
@@ -1610,7 +1650,7 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
    if (m & MALI_D_PUSH)
       memcpy(x->push, r->push->push, sizeof x->push);
    x->dirty = m;
-   x->indexed = r->indexed; x->index_va = r->index_va; x->index_cpu = r->index_cpu; x->index_bytes = r->index_bytes;
+   x->indexed = r->indexed; x->index_null = r->index_null; x->index_va = r->index_va; x->index_cpu = r->index_cpu; x->index_bytes = r->index_bytes;
    x->index_size = r->index_size; x->first_index = r->first_index;
    x->count = r->count; x->instance_count = r->instance_count; x->first_vertex = r->first_vertex; x->first_instance = r->first_instance;
    x->draw_id = r->draw_id; x->occ_va = r->occ_va; x->ind = r->ind; x->ind_count = r->ind_count; x->ind_n = r->ind_n;

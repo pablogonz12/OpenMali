@@ -3,12 +3,14 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 #include "kbase.h"
+#include "kbase_wait_worker.h"
 
 static int signal_fd(int fd)
 {
@@ -101,9 +103,109 @@ done:
 	return 0;
 }
 
+/* A blocked completion queue must not hold up a release on another queue. */
+static int run_independent_release(void)
+{
+	struct kb_ctx *ctx = NULL;
+	struct kb_bo bo = {0};
+	struct kb_kcpu_release_queue release = {0};
+	int fd = -1, completion = -1, rc = 1;
+	if (kb_open(&ctx, NULL) ||
+	    kb_bo_alloc(ctx, KB_CQS_STRIDE, KB_BO_CSF_EVENT | KB_BO_GPU_RD | KB_BO_GPU_WR, &bo))
+		goto done;
+	fd = eventfd(0, EFD_CLOEXEC);
+	if (fd < 0 || kb_kcpu_fence_wait(ctx, fd) ||
+	    kb_kcpu_fence_signal(ctx, &completion) ||
+	    kb_kcpu_release_create(ctx, &release) ||
+	    kb_kcpu_release_set64(&release, bo.gpu_va, 1, false))
+		goto done;
+	struct pollfd p = { completion, POLLIN, 0 };
+	if (wait_value(bo.cpu, 1) || poll(&p, 1, 0) != 0 ||
+	    signal_fd(fd) || poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN))
+		goto done;
+	rc = 0;
+done:
+	/* Wake a blocked default queue before deleting it or freeing its BO. */
+	if (fd >= 0) signal_fd(fd);
+	kb_kcpu_release_destroy(&release);
+	if (completion >= 0) close(completion);
+	if (fd >= 0) close(fd);
+	if (ctx) {
+		if (rc) {
+			kb_close(ctx);
+			return rc;
+		}
+		if (bo.cpu) kb_bo_free(&bo);
+		kb_close(ctx);
+	}
+	return rc;
+}
+
+struct gate_test {
+	struct kb_kcpu_release_queue queue;
+	uint64_t va;
+	atomic_int lost;
+};
+static int gate_release(void *data, uint64_t target)
+{
+	struct gate_test *g = data;
+	return kb_kcpu_release_set64(&g->queue, g->va, target, false);
+}
+static void gate_loss(void *data)
+{
+	struct gate_test *g = data;
+	atomic_store(&g->lost, 1);
+}
+static int gate_fake_status(void *data, int fd, int *status)
+{
+	(void)data;
+	uint64_t value;
+	if (read(fd, &value, sizeof(value)) != sizeof(value)) return -1;
+	*status = value == 1 ? 1 : -1;
+	return 0;
+}
+/* This fake models asynchronous KCPU SET execution, not GPU CS execution.
+ * Publication and the observed gate value are intentionally distinct. */
+static int run_gate_worker(void)
+{
+	struct kb_ctx *ctx = NULL;
+	struct kb_bo bo = {0};
+	struct kb_wait_worker *w = NULL;
+	struct gate_test g = {0};
+	int fd = -1, p[2] = {-1, -1}, rc = 1;
+	if (kb_open(&ctx, NULL) ||
+	    kb_bo_alloc(ctx, KB_CQS_STRIDE, KB_BO_CSF_EVENT | KB_BO_GPU_RD | KB_BO_GPU_WR, &bo) ||
+	    kb_kcpu_release_create(ctx, &g.queue)) goto done;
+	g.va = bo.gpu_va;
+	if (kb_wait_worker_create_with_status(&w, gate_release, gate_loss, &g, gate_fake_status)) goto done;
+	fd = eventfd(0, EFD_CLOEXEC);
+	if (fd < 0 || pipe(p) || kb_wait_worker_submit(w, fd, 1) ||
+	    kb_wait_worker_submit(w, p[0], 2)) goto done;
+	close(p[1]); p[1] = -1;
+	if (kb_wait_worker_wait_published(w, 1, 10) != -ETIMEDOUT ||
+	    __atomic_load_n((uint64_t *)bo.cpu, __ATOMIC_ACQUIRE) != 0 ||
+	    signal_fd(fd) || wait_value(bo.cpu, 1)) goto done;
+	for (int i = 0; i < 1000 && !atomic_load(&g.lost); i++) {
+		struct timespec ts = {0, 1000000};
+		nanosleep(&ts, NULL);
+	}
+	if (!atomic_load(&g.lost) || kb_wait_worker_wait_published(w, 2, 0) != -EIO ||
+	    __atomic_load_n((uint64_t *)bo.cpu, __ATOMIC_ACQUIRE) != 1) goto done;
+	rc = 0;
+done:
+	kb_wait_worker_destroy(w);
+	kb_kcpu_release_destroy(&g.queue);
+	if (fd >= 0) close(fd);
+	if (p[0] >= 0) close(p[0]);
+	if (p[1] >= 0) close(p[1]);
+	if (bo.cpu) kb_bo_free(&bo);
+	if (ctx) kb_close(ctx);
+	return rc;
+}
+
 int main(void)
 {
-	if (run_order(0) || run_order(1) || run_error_model()) return 1;
+	if (run_order(0) || run_order(1) || run_error_model() || run_independent_release() || run_gate_worker()) return 1;
 	struct kb_ctx *ctx = NULL;
 	int fd = eventfd(0, EFD_CLOEXEC);
 	if (fd < 0 || kb_open(&ctx, NULL) || kb_kcpu_fence_wait(ctx, fd)) return 1;

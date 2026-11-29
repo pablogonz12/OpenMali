@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include "kbase.h"
+#include "kbase_wait_worker.h"
 #include "kbase_cs.h"
 #include "kbase_uapi.h"
 
@@ -41,7 +43,9 @@ struct mali_kdev {
    uint64_t gate_target;        /* foreign-fence gate (u64 at cqs + KB_CQS_STRIDE): value it reaches once every gate so far opened */
    unsigned long submits;
    unsigned long fault_at;      /* MALI_FAULT_INJECT=n: the n-th submit carries an invalid instruction */
-   bool lost;
+   atomic_bool lost;
+   struct kb_kcpu_release_queue gate_release;
+   struct kb_wait_worker *gate_worker;
    unsigned dbg;                /* MALI_SUBMIT_DBG bit mask (DBG_*) */
 
    /* M9: every BO handed out by bo_alloc (MEM_SYNC list for COHERENT_LOCAL on arch 13) */
@@ -126,6 +130,7 @@ kbase_device_create(const struct mali_gpu_info *gpu, struct mali_kdev **out)
    struct mali_kdev *k = calloc(1, sizeof(*k));
    if (!k)
       return -ENOMEM;
+   atomic_init(&k->lost, false);
 
    int r = kb_open(&k->ctx, NULL);
    if (r != 0) {
@@ -187,6 +192,8 @@ kbase_device_destroy(struct mali_kdev *k)
 {
    if (!k)
       return;
+   kb_wait_worker_destroy(k->gate_worker);
+   kb_kcpu_release_destroy(&k->gate_release);
    for (unsigned i = 0; i < k->npool; i++) {   /* no other thread uses the device any more */
       size_t sz = k->pool[i].bo->size;
       kb_bo_free(k->pool[i].bo);
@@ -440,6 +447,28 @@ kbase_bo_wrote(struct mali_kdev *k, struct mali_bo *b)
  * before the loop reads the flags or after it cleared them (and leaves the BO dirty for the next submit).
  * Buffer binding also passes the device: another thread can be sweeping the same imported memory. */
 static int kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms);
+#ifdef MALI_TEST_GATE_STATUS
+void mali_test_gate_lose_device(struct mali_kdev *k) { k->lost = true; }
+int mali_test_notification_fd(struct mali_kdev *k) { return kb_fd(k->ctx); }
+unsigned mali_test_queue_group(struct mali_kdev *k) { return k->queue.group_handle; }
+#endif
+
+/* Notification reads share a context fd with fence waits. Never block behind
+ * another reader and do not call while holding the submission or BO locks. */
+static void
+kbase_pump_events(struct mali_kdev *k)
+{
+   if (pthread_mutex_trylock(&k->wait_lock) == 0) {
+      struct kb_event ev;
+      while (kb_event_read(k->ctx, &ev, 0) > 0) {
+         if (ev.group >= 0)
+            mali_crc_fault();
+         if (ev.fatal || getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: %sevent: %s\n", ev.fatal ? "FATAL " : "", ev.text);
+      }
+      pthread_mutex_unlock(&k->wait_lock);
+   }
+}
 
 static int
 kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
@@ -449,6 +478,7 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
    struct kb_bo *bo = b->priv;
    int drain_fd = -1, r = 0;
    bool needs_invalidate = false;
+   uint64_t drain_gate = 0;
    /* Admission and the reader transition serialize in submit_lock -> bo_lock
     * order. Mark the reader before releasing submit_lock, so no later gate
     * can slip in after the drain fence. Never hold either lock while waiting. */
@@ -468,13 +498,32 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
    pthread_mutex_unlock(&k->bo_lock);
    if (bo->imported) {
       uint64_t gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
-      if (__atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE) > gate)
+      drain_gate = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
+      if (drain_gate > gate)
          r = kb_kcpu_fence_signal(k->ctx, &drain_fd);
       pthread_mutex_unlock(&k->submit_lock);
-      if (!r && drain_fd >= 0) {
-         r = kbase_fence_wait(k, drain_fd, -1);
-         close(drain_fd);
+      if (!r && drain_fd >= 0 && k->gate_worker) {
+         do {
+            kbase_pump_events(k);
+            if (k->lost || kb_queue_faulted(&k->queue)) {
+               r = -EIO;
+               break;
+            }
+            r = kb_wait_worker_wait_published(k->gate_worker, drain_gate, 100);
+         } while (r == -ETIMEDOUT);
+         while (!r && __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE),
+                                      __ATOMIC_ACQUIRE) < drain_gate) {
+            kbase_pump_events(k);
+            if (k->lost || kb_queue_faulted(&k->queue))
+               r = -EIO;
+            else
+               usleep(1000);
+         }
       }
+      if (!r && drain_fd >= 0)
+         r = kbase_fence_wait(k, drain_fd, -1);
+      if (drain_fd >= 0)
+         close(drain_fd);
       if (r) return r;
    }
    if (needs_invalidate) {
@@ -651,16 +700,9 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
 {
    struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
    for (;;) {
-      if (pthread_mutex_trylock(&k->wait_lock) == 0) {
-         struct kb_event ev;
-         while (kb_event_read(k->ctx, &ev, 0) > 0) {
-            if (ev.group >= 0)
-               mali_crc_fault();
-            if (ev.fatal || getenv("MALI_PIPE_DBG"))
-               fprintf(stderr, "mali_vk: %sevent: %s\n", ev.fatal ? "FATAL " : "", ev.text);
-         }
-         pthread_mutex_unlock(&k->wait_lock);
-      }
+      if (k->lost)
+         return -EIO;
+      kbase_pump_events(k);
       bool faulted = kb_queue_faulted(&k->queue);
       bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
       uint64_t target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
@@ -735,17 +777,24 @@ out:
    return r;
 }
 
-/* MALI_ASYNC_EXT_WAIT (mali_queue.c): gate the queue on a foreign fence instead of blocking the submitting thread.
- * One monotonic u64 gate counter per device, next to the completion counter. Per gate:
- *   KCPU queue (in order):  FENCE_WAIT(foreign fence);  gate += 1
- *   command stream:         SYNC_WAIT64 until gate > gate_target (the value before this gate)
- * The KCPU queue is FIFO, so the counter passes n only after the n-th foreign fence (and all earlier ones) signalled;
- * the ring is one in-order stream, so every later submission runs behind the wait. No object is reused, so there is
- * nothing to recycle at retire. UNVERIFIED: whether an errored foreign fence causes kbase to execute the following
- * CQS operation and propagate its error. Until confirmed, this path has no proven no-hang/error behavior. A fence
- * that never signals blocks the queue exactly as the CPU wait (UINT64_MAX) blocked the caller.
- * Failure before the gate is armed leaves at most a stray FENCE_WAIT in the KCPU queue (it only delays later KCPU
- * commands until that fence signals, which the caller's fallback CPU wait waits for anyway). */
+static int
+gate_release(void *data, uint64_t target)
+{
+   struct mali_kdev *k = data;
+   if (k->lost)
+      return -EIO;
+   return kb_kcpu_release_set64(&k->gate_release, k->cqs.gpu_va + KB_CQS_STRIDE, target, false);
+}
+
+static void
+gate_lost(void *data)
+{
+   struct mali_kdev *k = data;
+   k->lost = true;
+}
+
+/* submit_lock serializes CS publication and worker registration. Once a CS
+ * gate may be visible, any failure loses the device instead of falling back. */
 static int
 kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
 {
@@ -761,6 +810,22 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
       r = -EBUSY;
       goto out;
    }
+   if (!k->gate_worker) {
+      r = kb_kcpu_release_create(k->ctx, &k->gate_release);
+      if (r)
+         goto out;
+#ifdef MALI_TEST_GATE_STATUS
+      extern int mali_test_gate_status(void *data, int fd, int *status);
+      r = kb_wait_worker_create_with_status(&k->gate_worker, gate_release, gate_lost, k,
+                                            mali_test_gate_status);
+#else
+      r = kb_wait_worker_create(&k->gate_worker, gate_release, gate_lost, k);
+#endif
+      if (r) {
+         kb_kcpu_release_destroy(&k->gate_release);
+         goto out;
+      }
+   }
    const uint64_t gate_va = k->cqs.gpu_va + KB_CQS_STRIDE;
    struct kb_cs_buf b = {.n = 0};
    kb_cs_emit(&b, kb_cs_move48(68, gate_va));
@@ -768,17 +833,14 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
    kb_cs_emit(&b, kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER));
    if ((r = wait_ring_space(k, ((size_t)b.n * 8 + 63) & ~(size_t)63)))
       goto out;
-   if ((r = kb_kcpu_fence_wait(k->ctx, fence_fd)))
-      goto out;
-   if ((r = kb_kcpu_cqs_set64(k->ctx, gate_va, 1, true)))
-      goto out;
-   /* CS_INSERT is published before the kick ioctl, so even a failed kick
-    * can leave this wait in the ring. On a live queue, provided KCPU executes
-    * the accepted add, the target and counter each advance once and the
-    * caller's CPU fallback waits for the same fence. Device loss and
-    * errored-fence KCPU behavior are not established by this argument. */
-   __atomic_add_fetch(&k->gate_target, 1, __ATOMIC_RELEASE);
+   uint64_t target = __atomic_add_fetch(&k->gate_target, 1, __ATOMIC_RELEASE);
    r = kb_queue_submit(&k->queue, b.ins, b.n, KB_KICK_IOCTL);
+   if (!r)
+      r = kb_wait_worker_submit(k->gate_worker, fence_fd, target);
+   if (r) {
+      k->lost = true;
+      r = -EIO;
+   }
 out:
    pthread_mutex_unlock(&k->submit_lock);
    return r;
@@ -808,6 +870,8 @@ crc_observe_event(const struct kb_event *ev, void *user)
 static int
 kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
 {
+   if (k->lost)
+      return -EIO;
    pthread_once(&memprof_once, memprof_init);
    if (memprof_enabled)
       mali_wait_prof.fence_calls++;
@@ -841,6 +905,8 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
    struct timespec t0;
    clock_gettime(CLOCK_MONOTONIC, &t0);
    for (;;) {
+      if (k->lost)
+         return -EIO;
       struct timespec t1;
       clock_gettime(CLOCK_MONOTONIC, &t1);
       long long el = (t1.tv_sec - t0.tv_sec) * 1000ll + (t1.tv_nsec - t0.tv_nsec) / 1000000;
@@ -859,6 +925,8 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       }
       pthread_mutex_unlock(&k->wait_lock);
       if (r == 0) {
+         if (k->lost)
+            return -EIO;
          start = memprof_enabled ? memprof_now() : 0;
          mem_sync_bos(k, 2, SYNC_FENCE); /* blocking wait: sync observable imports and native BOs */
          if (memprof_enabled)
