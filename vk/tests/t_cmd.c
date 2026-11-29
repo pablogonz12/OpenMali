@@ -880,6 +880,7 @@ static void fill_compiled(void)
       g_vimm[i] = (struct mali_imm){vs_uni_imm[i][0], vs_uni_imm[i][1]};
    g_vs.imm = g_vimm;
    g_fs.bin = (uint8_t *)fs_uni_bin;
+   g_fs.fs_can_fpk = 1;   /* uni.frag only writes colour; it has no discard, coverage or Z/S output */
    g_fs.bin_size = FS_UNI_SIZE;
    g_fs.work_reg_count = FS_UNI_WORK_REG_COUNT;
    g_fs.preload = FS_UNI_PRELOAD;

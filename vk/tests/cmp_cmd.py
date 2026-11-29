@@ -17,6 +17,7 @@ import importlib.util, json, os, struct, subprocess, sys, time
 out, dec, t0 = sys.argv[1], sys.argv[2], float(sys.argv[3])
 verbose = '-v' in sys.argv
 BREAK = '--break' in sys.argv   # self-test: corrupt our stream in memory; the run must then FAIL (proves the diff has teeth)
+BREAK_R57 = '--break-r57' in sys.argv
 # Allowlist (arch, register): v11 only. mali_cs_emit.c:262-263 (M9 indexed draws) always writes INDEX_BUFFER_SIZE r39 and
 # INDEX_BUFFER r54/55 (= 0 for non-indexed draws, since registers persist between draws); the hand-built t_uniform reference
 # never touches them (so it reads None). Intended, accepted ONLY when ours == 0 and ref is absent. v13 writes its own regs
@@ -166,6 +167,11 @@ for arch in (11, 13):
             if qa:
                 qa[0][1]['word'] ^= 4
                 qa[0][1]['%s.r54' % qa[0][0]] = 1      # non-zero index buffer: must not be swallowed by the allowlist
+        if BREAK_R57:
+            for tag, regs in qa:
+                key = '%s.r57' % tag
+                if key in regs:
+                    regs[key] ^= 1
         if len(sa['rings']) != len(sb['rings']):
             fails.append('%s: kicks ours %d ref %d' % (name, len(sa['rings']), len(sb['rings'])))
         if len(oa) != len(ob):
@@ -194,10 +200,6 @@ for arch in (11, 13):
                 if da.get(k) != db.get(k):
                     x, y = da.get(k), db.get(k)
                     if x == 0 and y is None and (arch, k.rsplit('.', 1)[-1]) in ALLOW:
-                        continue
-                    # The fixture's shader metadata does not allow forward
-                    # kill, unlike the hand-built reference.
-                    if k.endswith('.r57') and x == 0x481000a and y == 0x481000b:
                         continue
                     if isinstance(x, tuple) and isinstance(y, tuple) and len(x) == len(y) and len(x) > 4:
                         diffs = ['w%d %s/%s' % (j, hx(p), hx(q)) for j, (p, q) in enumerate(zip(x, y)) if p != q]
