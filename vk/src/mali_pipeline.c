@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "mali_cmd.h"
+#include "mali_blend.h"
 #include "mali_soft.h"
 #include "mali_cs_emit.h"
 #include "mali_entrypoints.h"
@@ -308,7 +309,9 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
          struct mali_fixed fx = {.blend_en = true, .src_c = f[0], .dst_c = f[1], .src_a = f[2], .dst_a = f[3],
                                  .op_c = a->color_blend_op, .op_a = a->alpha_blend_op};
          uint32_t eq; unsigned cm;
-         if (mali_blend_equation(&fx, &eq, &cm))
+         if (mali_blend_equation(&fx, &eq, &cm) ||
+             (p->fs.fs_blend0_type && st.rp && st.rp->color_attachment_count > 0 &&
+              st.rp->color_attachment_formats[0] != VK_FORMAT_UNDEFINED && mali_blend_constants_need_shader(cm)))
             has_blend = true;
       }
       if (has_blend) {

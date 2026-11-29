@@ -17,4 +17,11 @@ struct mali_blend_eq_in {
  * 0 = packed, -1 = not expressible in fixed function (the caller then compiles a blend shader). */
 int mali_blend_eq(const struct mali_blend_eq_in *f, uint32_t *eq, unsigned *const_mask);
 
+/* Blend constants can change dynamically; one hardware scalar cannot
+ * represent independently valued components. */
+static inline bool mali_blend_constants_need_shader(unsigned mask)
+{
+   return mask && (mask & (mask - 1));
+}
+
 #endif

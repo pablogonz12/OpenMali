@@ -863,6 +863,8 @@ static void
 crc_observe_event(const struct kb_event *ev, void *user)
 {
    (void)user;
+   if (getenv("MALI_PIPE_DBG"))
+      fprintf(stderr, "mali_vk: fence event fatal=%d: %s\n", ev->fatal, ev->text);
    if (ev->group >= 0)
       mali_crc_fault();
 }
@@ -893,6 +895,8 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
          return -ETIMEDOUT;
       }
       if (pf.revents & POLLERR) {
+         if (getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: fence poll POLLERR\n");
          k->lost = true;
          return -EIO;
       }
@@ -917,8 +921,14 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       pthread_mutex_lock(&k->wait_lock);
       uint64_t start = memprof_enabled ? memprof_now() : 0;
       int r = kb_fence_wait_observe(k->ctx, fence_fd, slice, crc_observe_event, NULL);
-      if (r == -EIO)
+      if (r == -EIO) {
          mali_crc_fault();
+         if (getenv("MALI_PIPE_DBG")) {
+            struct kb_event ev;
+            while (kb_event_read(k->ctx, &ev, 0) > 0)
+               fprintf(stderr, "mali_vk: after fence EIO event fatal=%d: %s\n", ev.fatal, ev.text);
+         }
+      }
       if (memprof_enabled) {
          mali_wait_prof.kb_calls++;
          mali_wait_prof.kb_ns += memprof_now() - start;
@@ -934,6 +944,8 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
          return 0;
       }
       if (r == -EIO) {
+         if (getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: fence wait EIO, queue faulted=%d\n", kb_queue_faulted(&k->queue));
          k->lost = true;
          return -EIO;
       }
