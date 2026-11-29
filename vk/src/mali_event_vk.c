@@ -9,7 +9,6 @@
 #include <stdatomic.h>
 
 #include "mali_cmd.h"
-#include "mali_crc.h"
 #include "mali_event_vk.h"
 #include "mali_meta.h"
 #include "mali_query.h"

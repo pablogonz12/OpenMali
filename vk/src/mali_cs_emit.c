@@ -1274,8 +1274,8 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
     * of concurrent submissions to that queue. Secondary replay and reused
     * command buffers still rebuild their FBD on each submit. A concurrent
     * record-time killer serializes against packing on this image mutex; the
-    * captured pointer bit matches the packed descriptor. This does not solve
-    * writes through overlapping aliases, which remain an OPEN GAP. */
+    * captured pointer bit matches the packed descriptor. Binding-range
+    * tracking kills CRC when an overlapping image or buffer is bound. */
    struct mali_crc_state *s = f->colour.crc_state;
    if (s) pthread_mutex_lock(&s->lock);
    /* kbase r48p0 handle_oom_event (mali_kbase_csf.c:1894-1943) uses

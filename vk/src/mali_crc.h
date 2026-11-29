@@ -18,8 +18,7 @@ static inline bool mali_crc_on(void) { return mali_crc_enabled; }
 
 static inline bool mali_crc_read_enabled(void)
 {
-   const char *e = getenv("MALI_CRC");
-   return e && !strcmp(e, "1");
+   return mali_crc_enabled;
 }
 
 struct mali_crc_state {

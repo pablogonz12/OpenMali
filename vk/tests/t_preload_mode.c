@@ -14,6 +14,8 @@
 #include "kbase_fb.h"
 
 static int fails;
+/* This standalone test does not link the ICD's mali_image.c constructor. */
+bool mali_crc_enabled;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } \
                             else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -59,6 +61,13 @@ word(const uint8_t *d, unsigned i)
 
 int main(void)
 {
+   const char *crc_mode = getenv("MALI_CRC");
+   mali_crc_enabled = crc_mode && !strcmp(crc_mode, "1");
+   bool cached_crc = mali_crc_enabled;
+   setenv("MALI_CRC", cached_crc ? "0" : "1", 1);
+   EXPECT(mali_crc_read_enabled() == cached_crc, "CRC read mode is cached");
+   if (cached_crc) setenv("MALI_CRC", "1", 1);
+   else unsetenv("MALI_CRC");
    static const unsigned archs[] = { 10, 11, 13 };
    const uint64_t dcds = 0x5f00020040ull;
    uint8_t a[KB_FB_DESC_SIZE_ZS], b[KB_FB_DESC_SIZE_ZS];

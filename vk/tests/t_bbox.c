@@ -5,6 +5,8 @@
  *   MALI_BBOX32=1:        round to 32 px (the pre-audit behaviour, wrong on a 64x64 tile)
  *   MALI_BBOX32=2:        the whole attachment (main before this change) */
 #include <stdio.h>
+/* This standalone test does not link the ICD's cached CRC mode. */
+_Bool mali_crc_enabled;
 #include <stdlib.h>
 #include <string.h>
 
