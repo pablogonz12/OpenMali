@@ -51,8 +51,8 @@ int main(void)
 	if (a < 0 || pipe(p) || kb_wait_worker_submit(w, a, 7) ||
 	    kb_wait_worker_submit(w, p[0], 8)) return 1;
 	if (kb_wait_worker_wait_published(w, 7, 10) != -ETIMEDOUT) return 1;
-	close(p[1]); p[1] = -1;
 	if (kb_wait_worker_wait_started(w, 7, 1000)) return 1;
+	close(p[1]); p[1] = -1;
 	if (atomic_load(&s.releases) || atomic_load(&s.lost)) return 1;
 	if (write(a, &one, sizeof(one)) != sizeof(one) ||
 	    until(&s.lost, 1) || atomic_load(&s.releases) != 1 ||
