@@ -711,6 +711,14 @@ test_crc_build_kill(const char *route)
    CHECK(!mali_frame_add_draw(&f, &draw) && !mali_frame_add_draw(&f, &draw), "CRC route geometry");
    struct mali_hw hw = make_hw();
    for (unsigned phase = 0; phase < 3; phase++) {
+      /* The command paths need Vulkan image/command-buffer fixtures absent
+       * from this frame-builder harness. Exercise their common kill hook
+       * directly; this does not test command-to-hook wiring. */
+      if (phase == 1) {
+         if (!strcmp(route, "mrt")) mali_crc_kill(&state, CRC_DEAD_MRT);
+         if (!strcmp(route, "copy")) mali_crc_kill(&state, CRC_DEAD_COPY);
+         if (!strcmp(route, "blit")) mali_crc_kill(&state, CRC_DEAD_BLIT);
+      }
       f.area[2] = phase == 1 && !strcmp(route, "partial") ? W - 1 : W;
       f.pf_cand = phase == 1 && !strcmp(route, "intersect");
       f.pf_src_va = f.colour.va;
