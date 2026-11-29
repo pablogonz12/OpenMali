@@ -11,9 +11,12 @@
 #include <time.h>
 #include <unistd.h>
 #include "mali_backend.h"
+#include "kbase_uapi.h"
 
 extern const struct mali_backend_ops mali_backend_kbase;
 extern void mali_test_gate_lose_device(struct mali_kdev *k);
+extern int mali_test_notification_fd(struct mali_kdev *k);
+extern unsigned mali_test_queue_group(struct mali_kdev *k);
 /* Only the fake backend test uses eventfd as a simulated sync_file. */
 int mali_test_gate_status(void *data, int fd, int *status)
 {
@@ -139,6 +142,47 @@ static bool test_drain_device_loss(const struct mali_backend_ops *b, const struc
    printf("{\"test\":\"drain_device_loss\",\"pass\":%s}\n", pass ? "true" : "false");
    return pass;
 }
+static bool test_drain_queue_fault(const struct mali_backend_ops *b, const struct mali_gpu_info *gi)
+{
+   struct mali_kdev *k = NULL;
+   struct mali_bo source, imp;
+   if (b->device_create(gi, &k) || b->bo_alloc(k, 65536, MALI_BO_EXPORT, &source)) return false;
+   int dma = b->bo_export(k, &source), fence = eventfd(0, EFD_CLOEXEC), p[2];
+   if (dma < 0 || fence < 0 || b->bo_import(k, dma, 65536, 0, &imp) ||
+       b->submit_ext_gate(k, fence) || pipe(p)) return false;
+   /* Replace only the underlying fake device fd with a notification pipe.
+    * Its number stays unchanged, so fake ioctls continue to use that context. */
+   int device_fd = mali_test_notification_fd(k), saved_fd = dup(device_fd);
+   if (saved_fd < 0 || dup2(p[0], device_fd) < 0) return false;
+   close(p[0]);
+   struct test t = { .be = b, .dev = k, .bo = &imp,
+                     .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+   pthread_t thread;
+   if (pthread_create(&thread, NULL, reader, &t)) return false;
+   bool admitted = false, done = false;
+   for (int i = 0; i < 2000 && !(admitted = b->has_observable_imports(k)); i++) usleep(1000);
+   struct base_csf_notification n = { .type = BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR };
+   n.payload.csg_error.handle = mali_test_queue_group(k);
+   n.payload.csg_error.error.error_type = BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM;
+   bool injected = write(p[1], &n, sizeof(n)) == sizeof(n);
+   for (int i = 0; i < 2000; i++) {
+      pthread_mutex_lock(&t.lock);
+      done = t.done;
+      pthread_mutex_unlock(&t.lock);
+      if (done) break;
+      usleep(1000);
+   }
+   uint64_t one = 1;
+   if (!done) (void)write(fence, &one, sizeof(one));
+   pthread_join(thread, NULL);
+   bool pass = admitted && injected && done && t.rc == -EIO;
+   if (dup2(saved_fd, device_fd) < 0) pass = false;
+   close(saved_fd); close(p[1]); close(fence); close(dma);
+   pthread_cond_destroy(&t.cv); pthread_mutex_destroy(&t.lock);
+   b->bo_free(k, &imp); b->bo_free(k, &source); b->device_destroy(k);
+   printf("{\"test\":\"drain_queue_fault\",\"pass\":%s}\n", pass ? "true" : "false");
+   return pass;
+}
 int main(void)
 {
    const struct mali_backend_ops *b = &mali_backend_kbase;
@@ -177,5 +221,6 @@ int main(void)
    b->bo_free(k, &source);
    b->device_destroy(k);
    printf("{\"test\":\"async_map_drain\",\"pass\":%s}\n", pass ? "true" : "false");
-   return pass && test_error_and_destroy(b, &gi) && test_drain_device_loss(b, &gi) ? 0 : 1;
+   return pass && test_error_and_destroy(b, &gi) && test_drain_device_loss(b, &gi) &&
+          test_drain_queue_fault(b, &gi) ? 0 : 1;
 }

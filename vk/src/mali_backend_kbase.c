@@ -449,7 +449,26 @@ kbase_bo_wrote(struct mali_kdev *k, struct mali_bo *b)
 static int kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms);
 #ifdef MALI_TEST_GATE_STATUS
 void mali_test_gate_lose_device(struct mali_kdev *k) { k->lost = true; }
+int mali_test_notification_fd(struct mali_kdev *k) { return kb_fd(k->ctx); }
+unsigned mali_test_queue_group(struct mali_kdev *k) { return k->queue.group_handle; }
 #endif
+
+/* Notification reads share a context fd with fence waits. Never block behind
+ * another reader and do not call while holding the submission or BO locks. */
+static void
+kbase_pump_events(struct mali_kdev *k)
+{
+   if (pthread_mutex_trylock(&k->wait_lock) == 0) {
+      struct kb_event ev;
+      while (kb_event_read(k->ctx, &ev, 0) > 0) {
+         if (ev.group >= 0)
+            mali_crc_fault();
+         if (ev.fatal || getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: %sevent: %s\n", ev.fatal ? "FATAL " : "", ev.text);
+      }
+      pthread_mutex_unlock(&k->wait_lock);
+   }
+}
 
 static int
 kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
@@ -485,6 +504,7 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
       pthread_mutex_unlock(&k->submit_lock);
       if (!r && drain_fd >= 0 && k->gate_worker) {
          do {
+            kbase_pump_events(k);
             if (k->lost || kb_queue_faulted(&k->queue)) {
                r = -EIO;
                break;
@@ -493,6 +513,7 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
          } while (r == -ETIMEDOUT);
          while (!r && __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE),
                                       __ATOMIC_ACQUIRE) < drain_gate) {
+            kbase_pump_events(k);
             if (k->lost || kb_queue_faulted(&k->queue))
                r = -EIO;
             else
@@ -681,16 +702,7 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
    for (;;) {
       if (k->lost)
          return -EIO;
-      if (pthread_mutex_trylock(&k->wait_lock) == 0) {
-         struct kb_event ev;
-         while (kb_event_read(k->ctx, &ev, 0) > 0) {
-            if (ev.group >= 0)
-               mali_crc_fault();
-            if (ev.fatal || getenv("MALI_PIPE_DBG"))
-               fprintf(stderr, "mali_vk: %sevent: %s\n", ev.fatal ? "FATAL " : "", ev.text);
-         }
-         pthread_mutex_unlock(&k->wait_lock);
-      }
+      kbase_pump_events(k);
       bool faulted = kb_queue_faulted(&k->queue);
       bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
       uint64_t target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
