@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.13)
+project(kb_gpucnt LANGUAGES C CXX)
+add_subdirectory(../../third_party/libGPUCounters libGPUCounters)
+add_executable(kb-gpucnt main.cpp)
+target_compile_options(kb-gpucnt PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(kb-gpucnt PRIVATE hwcpipe device)
