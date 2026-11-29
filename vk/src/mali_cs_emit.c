@@ -419,6 +419,8 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
                              vs->vs_secondary_preload);
       kb_draw_spd(spd_f, 2, g->fs_va, fs->work_reg_count, fs->preload);
    }
+   if (!s1 && fs->fs_requires_helper_threads)
+      spd_f[0] |= 1u << 28; /* Shader Program: Requires helper threads, v10/v11/v13 */
 
    if (!s1) {
       /* driver set: attributes 0..15 (unused ones filled), dummy sampler at entry 16 (all zero), buffer descriptors from entry 17 (vertex binding b = 17 + b) */

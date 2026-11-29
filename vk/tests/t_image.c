@@ -249,6 +249,17 @@ test_sampler(unsigned arch)
    /* bits 21 (round to nearest even) and 26 (clamp integer array index) are genxml defaults libkbase omits */
    cmp_words("sampler", o.w, g, (1u << 21) | (1u << 26));
 
+   /* vkcube capture: nearest, normalised clamp-to-edge on all axes, LOD 0,
+    * compare disabled, opaque white float border. The runtime supplies the border value. */
+   ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+   ci.maxAnisotropy = 1.0f;
+   for (unsigned i = 0; i < 4; i++) s.border_color_value.float32[i] = 1.0f;
+   mali_sampler_pack(arch, &ci, &s, &o);
+   CHECK(o.w[0] == 0x1a899901 && o.w[1] == 0 && o.w[2] == 0 && o.w[3] == 0,
+         "vkcube sampler state %08x %08x %08x %08x", o.w[0], o.w[1], o.w[2], o.w[3]);
+   CHECK(o.w[4] == 0x3f800000 && o.w[5] == 0x3f800000 && o.w[6] == 0x3f800000 && o.w[7] == 0x3f800000,
+         "vkcube border %08x %08x %08x %08x", o.w[4], o.w[5], o.w[6], o.w[7]);
+
    ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
    ci.magFilter = VK_FILTER_LINEAR;
