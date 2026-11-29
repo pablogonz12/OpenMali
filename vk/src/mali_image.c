@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* M5: image layout, plane/texture packers, VkImage and VkImageView. See mali_image.h. */
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_msaa.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,6 +17,23 @@
 static inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 static inline uint32_t minify(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1; }
 static inline uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
+static bool crc_enabled;
+
+static void
+crc_init(void)
+{
+   const char *e = getenv("MALI_CRC");
+   crc_enabled = e && strcmp(e, "1") == 0;
+}
+
+bool
+mali_crc_on(void)
+{
+   pthread_once(&crc_once, crc_init);
+   return crc_enabled;
+}
 
 /* ---- layout ---- */
 
@@ -443,6 +462,8 @@ mali_DestroyImage(VkDevice _dev, VkImage h, const VkAllocationCallbacks *alloc)
    VK_FROM_HANDLE(mali_device, dev, _dev);
    VK_FROM_HANDLE(mali_image, img, h);
    if (!img) return;
+   if (img->crc_have)
+      mali_device_pdev(dev)->backend->bo_free(dev->kdev, &img->crc_bo);
    vk_image_destroy(&dev->vk, alloc, &img->vk);
 }
 
@@ -502,6 +523,24 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
       }
       if (st && st->pResult) *st->pResult = VK_SUCCESS;
       img->mem = mem;
+      const struct vk_image *v = &img->vk;
+      uint32_t stride;
+      uint64_t size;
+      bool fmt = v->format == VK_FORMAT_R8G8B8A8_UNORM || v->format == VK_FORMAT_R8G8B8A8_SRGB ||
+                 v->format == VK_FORMAT_B8G8R8A8_UNORM || v->format == VK_FORMAT_B8G8R8A8_SRGB;
+      if (mali_crc_on() && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
+          v->samples == 1 && v->array_layers == 1 && v->mip_levels == 1 &&
+          (v->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !v->external_handle_types &&
+          !mem->vk.import_handle_type && !mem->vk.export_handle_types && mem->bo.dmabuf_fd < 0 &&
+          v->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !img->bc &&
+          (img->arch == 10 || img->arch == 11) &&
+          mali_crc_layout(img->arch, v->extent.width, v->extent.height, &stride, &size) &&
+          size <= SIZE_MAX &&
+          mali_device_pdev(dev)->backend->bo_alloc(dev->kdev, size, MALI_BO_COH, &img->crc_bo) == 0) {
+         memset(img->crc_bo.cpu, 0, size);
+         img->crc_row_stride = stride;
+         img->crc_have = true;
+      }
       img->mem_off = b[i].memoryOffset;
       img->va = mem->bo.gpu_va + b[i].memoryOffset;
    }

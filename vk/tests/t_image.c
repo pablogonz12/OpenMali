@@ -387,6 +387,12 @@ test_crc_groundwork(void)
    CHECK(mali_crc_layout(11, 1, 1, &stride, &size) && stride == 64 && size == 192, "v11 1x1 CRC layout");
    CHECK(mali_crc_layout(13, 1, 1, &stride, &size) && stride == 64 && size == 320, "v13 1x1 CRC layout");
    CHECK(mali_crc_layout(10, 1920, 1080, &stride, &size) && stride == 960 && size == 65344, "v10 1080p CRC layout");
+   for (unsigned arch = 10; arch <= 11; arch++) {
+      CHECK(mali_crc_layout(arch, 1600, 720, &stride, &size) && stride == 832 && size == 38336,
+            "v%u 1600x720 CRC layout", arch);
+      CHECK(mali_crc_layout(arch, 1664, 704, &stride, &size) && stride == 832 && size == 36672,
+            "v%u 1664x704 CRC layout", arch);
+   }
    CHECK(!mali_crc_layout(11, 0, 1, &stride, &size), "zero width rejected");
    CHECK(!mali_crc_layout(9, 1, 1, &stride, &size), "unknown arch rejected");
    CHECK(!mali_crc_layout(11, UINT32_MAX, 1, &stride, &size), "stride overflow rejected");

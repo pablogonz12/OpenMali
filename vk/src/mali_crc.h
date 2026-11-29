@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+bool mali_crc_on(void);
+
 /* No runtime users: image ownership and external-memory provenance must be
  * established before this predicate can be used to enable CRC. */
 struct mali_crc_candidate {

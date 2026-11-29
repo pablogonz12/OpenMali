@@ -115,6 +115,9 @@ struct mali_image {
    struct mali_memory *mem;
    uint64_t mem_off;
    uint64_t va;                  /* bound GPU address, 0 when unbound */
+   struct mali_bo crc_bo;
+   uint32_t crc_row_stride;
+   bool crc_have;
    unsigned arch;
    /* R4-M7 BC emulation: `lay` describes the compressed region (planes taken from bc_lay.comp), views are built over sh_lay (decoded shadow) */
    bool bc;
