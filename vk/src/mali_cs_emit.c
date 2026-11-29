@@ -293,8 +293,10 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
    uint32_t *spd_p, *spd_v = NULL, *spd_f, *vst, *bl, *zsd, *vfau, *ffau;
    uint8_t *vsset;
 
-   if (!vs || !fs || !vs->bin_size || !fs->bin_size)
+   if (!vs || !fs || !vs->bin_size || !fs->bin_size) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: draw invalid shader vs=%p fs=%p\n", (void *)vs, (void *)fs);
       return -EINVAL;
+   }
    if (d->indexed && d->index_size != 1 && d->index_size != 2 && d->index_size != 4)
       return -EINVAL;
 
@@ -461,8 +463,13 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
       bl[1] = 0;
       bl[2] = 0;
       bl[3] = (uint32_t)g->blend_va;
-   } else if (apply_blend(bl, &d->fx))
+   } else if (apply_blend(bl, &d->fx)) {
+      if (getenv("MALI_PIPE_DBG"))
+         fprintf(stderr, "mali_vk: draw blend refused blend_va=%llx enabled=%u factors=%u,%u,%u,%u ops=%u,%u\n",
+                 (unsigned long long)g->blend_va, d->fx.blend_en, d->fx.src_c, d->fx.dst_c, d->fx.src_a, d->fx.dst_a,
+                 d->fx.op_c, d->fx.op_a);
       return -EINVAL;
+   }
    memcpy(bl_arena, blt, sizeof blt);
    o->bl23[0] = blt[2];
    o->bl23[1] = blt[3];
@@ -1297,8 +1304,10 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
 #endif
    rc = mali_render_pack_fbd_pf_crc(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd, crc_active);
    if (s) pthread_mutex_unlock(&s->lock);
-   if (rc)
+   if (rc) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: frame FBD pack failed: %d\n", rc);
       goto out;
+   }
 
    /* head: flush stale descriptor lines, WAIT for it (async), then registers */
    E(&c, kb_cs_nop());
@@ -1348,8 +1357,10 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
          /* zeroed like the array it replaces: build_draw_descs leaves the fields of a reused group to the previous draw, and
           * the blend words (bl23) are only written on the path that rebuilds them */
          memset(&dd, 0, sizeof dd);
-         if ((rc = build_draw_descs(hw, f, dr, &dd, i > d0 ? &pv : NULL, i > d0 ? &dd_prev : NULL)))
+         if ((rc = build_draw_descs(hw, f, dr, &dd, i > d0 ? &pv : NULL, i > d0 ? &dd_prev : NULL))) {
+            if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: draw %u descriptor build failed: %d\n", i, rc);
             goto out;
+         }
          /* an indirect draw's FAU words are patched from the loaded arguments, and each draw gets its own FAU block, so the
           * register group is never "the same words" for it - even two calls with the same buffer address */
          const bool same_words = !dr->ind_va && same_draw_words(have_dwp ? &dwp_prev : NULL, dr);
