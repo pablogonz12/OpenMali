@@ -795,7 +795,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
       if (d->fx.blend_en || d->fx.wmask != 0xf)
          dop.allow_fpk = 0;   /* the draw reads the destination: no forward pixel kill (panvk any_dest_read) */
       if (g->prim == 0 || g->prim == 8 || g->prim == 10 || g->prim == 12)
-         dcd_extra = (uint32_t)(d->fx.cull & 3u) << 17;
+         dcd_extra |= (uint32_t)(d->fx.cull & 3u) << 17;
       if (!d->fx.depth_clip)
          pf_clear = (1u << 16) | (1u << 17);
    }

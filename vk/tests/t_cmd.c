@@ -972,6 +972,46 @@ test_null_index_poly(void)
 }
 
 static void
+test_triangle_coverage_flags(void)
+{
+   struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                          .has_colour = true, .samples = 4};
+   f.colour.va = F.rt.gpu_va;
+   f.colour.row_stride = W * 4;
+   struct mali_compiled fs = g_fs;
+   struct mali_draw draw = {0};
+   draw.gfx.vs = &g_vs;
+   draw.gfx.fs = &fs;
+   draw.gfx.samples = 4;
+   draw.gfx.prim = 8;
+   draw.gfx.alpha_to_coverage = true;
+   draw.fx.set = true;
+   draw.fx.cull = 2;
+   draw.fx.depth_clip = true;
+   draw.fx.wmask = 15;
+   draw.count = 3;
+   CHECK(!mali_frame_add_draw(&f, &draw), "coverage triangle add");
+   struct mali_hw hw = make_hw();
+   hw_job_begin(&F);
+   uint64_t *cs = NULL;
+   unsigned n = 0;
+   int rc = mali_frame_build(&hw, &f, &cs, &n);
+   CHECK(!rc, "coverage triangle build rc=%d", rc);
+   bool found = false;
+   for (unsigned i = 0; !rc && i < n; i++) {
+      if ((cs[i] >> 56) == KB_CS_OP_MOVE32 && ((cs[i] >> 48) & 255) == 57) {
+         uint32_t flags = (uint32_t)cs[i];
+         uint32_t want = (1u << 20) | (1u << 22) | (2u << 17);
+         CHECK((flags & want) == want, "triangle coverage/cull flags: 0x%x", flags);
+         found = true;
+      }
+   }
+   CHECK(found, "triangle DCD0 emitted");
+   free(cs);
+   mali_frame_finish(&f);
+}
+
+static void
 test_crc_geometry_fault(bool during_pack)
 {
    struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
@@ -2145,6 +2185,7 @@ int main(int argc, char **argv)
          r = EndCommandBuffer(c2);
          CHECK(r == VK_SUCCESS, "depth-only retained logicOp end=%d", r);
       }
+      test_triangle_coverage_flags();
       printf("{\"test\":\"t_cmd%d\",\"extra\":true,\"pass\":%s}\n", ARCH, g_fail ? "false" : "true");
    }
    if (loadstore) {
