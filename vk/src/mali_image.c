@@ -20,8 +20,7 @@ static inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~
 static inline uint32_t minify(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1; }
 static inline uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
-static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
-static bool crc_enabled;
+bool mali_crc_enabled;
 static atomic_uint_fast64_t crc_dead_counts[CRC_DEAD_COUNT];
 
 /* Caller holds binding_lock; use subtraction rather than potentially
@@ -88,18 +87,12 @@ mali_crc_dead_print(void)
    fputc('\n', stderr);
 }
 
+__attribute__((constructor))
 static void
 crc_init(void)
 {
    const char *e = getenv("MALI_CRC");
-   crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "write") == 0);
-}
-
-bool
-mali_crc_on(void)
-{
-   pthread_once(&crc_once, crc_init);
-   return crc_enabled;
+   mali_crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "write") == 0);
 }
 
 /* ---- layout ---- */

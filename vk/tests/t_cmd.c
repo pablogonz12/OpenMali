@@ -633,6 +633,43 @@ static struct mali_hw make_hw(void)
    return hw;
 }
 
+static void
+test_crc_default_stream(VkCommandPool pool)
+{
+   if (mali_crc_on()) return;
+   VkCommandBuffer cb;
+   struct vk_command_buffer *vc = new_cmd(pool, &cb);
+   VkRenderingAttachmentInfo ca;
+   VkRenderingInfo ri = rendering_info(&ca, true);
+   ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   mali_CmdBeginRendering(cb, &ri);
+   mali_CmdEndRendering(cb);
+   struct mali_cmd_buffer *m = mali_cmd_buffer_from_vk(vc);
+   CHECK(m->nframes == 1, "CRC default test frame");
+   struct mali_frame f = m->frames[0];
+   struct mali_hw hw = make_hw();
+   uint8_t first[KB_FB_DESC_SIZE_ZS];
+   uint64_t ptr[2] = {0, 0};
+   struct kb_arena saved = F.ar;
+   for (unsigned k = 0; k < 2; k++) {
+      if (k) { f.colour.crc_va = 0; f.colour.crc_row_stride = 0; f.colour.crc_snapshot = NULL; }
+      F.ar.off = 0;
+      hw_job_begin(&F);
+      g_fbd = NULL;
+      uint64_t *cs = NULL;
+      unsigned n = 0;
+      CHECK(!mali_frame_build(&hw, &f, &cs, &n) && g_fbd, "CRC default build %u", k);
+      if (!k) memcpy(first, g_fbd, sizeof first);
+      else CHECK(!memcmp(first, g_fbd, sizeof first), "CRC default emitted FBD bytes differ");
+      for (unsigned i = 0; i < n; i++)
+         if ((cs[i] >> 56) == KB_CS_OP_MOVE48 && ((cs[i] >> 48) & 255) == 40)
+            ptr[k] = cs[i] & 0xffffffffffffull;
+      free(cs);
+   }
+   F.ar = saved;
+   CHECK(ptr[0] && ptr[0] == ptr[1], "CRC default FBD_POINTER differs");
+}
+
 /* Clear words of the RAW (non-blendable) render targets: the packed pixel replicated like pan_pack_raw (mali_render.c raw_special_words) */
 static void
 check_clear_words(int fmt, const float c[4], uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, const char *what)
@@ -1260,6 +1297,7 @@ int main(int argc, char **argv)
    VkCommandPool pool;
    CHECK(CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "CreateCommandPool");
    if (extra) {
+      test_crc_default_stream(pool);
       test_resolve_mismatched_view(pool);
       test_stencil_store_recording(pool);
    }
