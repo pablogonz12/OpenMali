@@ -46,7 +46,12 @@ int kb_fb_pack(uint8_t *out, const struct kb_fb_params *p)
 	/* TODO(v13): FBD / RGB RT bit positions below are Mesa genxml v11.xml; v13 not compared (no values invented here). */
 	const int zs = p->zs_format != KB_ZS_NONE;
 	const int st = p->has_stencil != 0;
-	const int ext = zs || st;
+	const int crc = p->crc_write || p->crc_read;
+	const int ext = zs || st || crc;
+	/* Keep unused CRC fields inert, and reject incomplete/misaligned state. */
+	if (crc && (!p->crc_write || !p->crc_gpu_va || (p->crc_gpu_va & 63) ||
+	            !p->crc_row_stride || (p->crc_row_stride & 63) ||
+	            p->crc_row_stride >= (1u << 27))) return -EINVAL;
 	uint32_t s_row = p->s_row_stride ? p->s_row_stride : (p->width + 15u) & ~15u;
 	if (st && ((p->s_gpu_va & 63) || (s_row & 15))) return -EINVAL;
 	if (st && p->s_layered_stride && s_row >= (1u << 27)) return -EINVAL;
@@ -84,6 +89,15 @@ int kb_fb_pack(uint8_t *out, const struct kb_fb_params *p)
 	/* Z Internal Format (v11.xml 12:16): D16 0, D24 1, D32 2; D24 when no ZS target attached, as pan_fb.c */
 	put(f, 12, 16, 2, !zs ? 1 : p->zs_format == KB_ZS_D32F ? 2 : p->zs_format == KB_ZS_D24X8 ? 1 : 0);
 	if (ext) put(f, 12, 21, 1, 1);                           /* Has ZS CRC Extension */
+	if (crc) {
+		put(f, 12, 30, 1, p->crc_read);
+		put(f, 12, 31, 1, p->crc_write);
+		/* v10/v11/v13 XML CRC overlay: target 0, row at word 1,
+		 * clear colour zero at words 2..3, checksum address at 4..5. */
+		put(x, 1, 0, 27, p->crc_row_stride);
+		put(x, 4, 0, 32, (uint32_t)p->crc_gpu_va);
+		put(x, 5, 0, 32, (uint32_t)(p->crc_gpu_va >> 32));
+	}
 	if (st) {
 		put(f, 12, 0, 8, p->clear_stencil);                  /* S Clear */
 		put(f, 12, 8, 1, !p->s_no_store);                    /* S Write Enable */

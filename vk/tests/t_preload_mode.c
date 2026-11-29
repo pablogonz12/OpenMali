@@ -64,6 +64,33 @@ int main(void)
    struct mali_frame f;
    unsetenv("MALI_BBOX32");
 
+   /* CRC packing groundwork only: no driver path enables these fields. The
+    * independent expected words below follow Mesa genxml v10/v11/v13 CRC and
+    * Framebuffer Parameters; no hardware behaviour is asserted. */
+   for (unsigned ai = 0; ai < 3; ai++) {
+      struct kb_fb_params p = {.width = 512, .height = 512, .row_stride = 2048,
+                               .rt_gpu_va = 0x100000, .arch = archs[ai]};
+      uint8_t baseline[KB_FB_DESC_SIZE_ZS], disabled[KB_FB_DESC_SIZE_ZS], crc[KB_FB_DESC_SIZE_ZS];
+      memset(baseline, 0xa5, sizeof baseline);
+      memset(disabled, 0xa5, sizeof disabled);
+      EXPECT(!kb_fb_pack(baseline, &p), "v%u CRC disabled baseline", archs[ai]);
+      p.crc_gpu_va = 0x1234567800ull;
+      p.crc_row_stride = 256;
+      EXPECT(!kb_fb_pack(disabled, &p) && !memcmp(baseline, disabled, sizeof baseline),
+             "v%u CRC disabled byte identical with inert CRC metadata", archs[ai]);
+      p.crc_write = 1;
+      EXPECT(!kb_fb_pack(crc, &p), "v%u CRC write-only pack", archs[ai]);
+      EXPECT(word(crc, 12) == (word(baseline, 12) | (1u << 21) | (1u << 31)) &&
+             word(crc, 33) == 256 && word(crc, 36) == 0x34567800u &&
+             word(crc, 37) == 0x12u && word(crc, 32) == 0 && word(crc, 34) == 0 && word(crc, 35) == 0,
+             "v%u CRC write-only XML words", archs[ai]);
+      p.crc_read = 1;
+      EXPECT(!kb_fb_pack(crc, &p) && (word(crc, 12) & (3u << 30)) == (3u << 30),
+             "v%u CRC read/write XML flags", archs[ai]);
+      p.crc_gpu_va++;
+      EXPECT(kb_fb_pack(crc, &p) != 0, "v%u reject unaligned CRC address", archs[ai]);
+   }
+
    for (unsigned ai = 0; ai < 3; ai++) {
       struct mali_env env = {.arch = archs[ai], .tile_log2 = archs[ai] == 13 ? 12 : 10};
       const unsigned arch = archs[ai];
