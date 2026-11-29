@@ -1935,6 +1935,30 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          free(cs);
          continue;
       }
+      /* One RUN_FRAGMENT is emitted for each successful graphics frame.
+       * These dimensions are the raw fragment bbox in emit_fragment, not the
+       * tile-aligned FBD bounds. Compute meta jobs are deliberately excluded. */
+      if (mali_cmd_profile && !fr.compute && !fr.nops) {
+         struct mali_cmd_profile *p = mali_cmd_profile;
+         unsigned w = fr.area[2] > 1 ? fr.area[2] : 1;
+         unsigned h = fr.area[3] > 1 ? fr.area[3] : 1;
+         uint64_t area = (uint64_t)w * h, fb = (uint64_t)fr.width * fr.height;
+         p->pixel_passes++;
+         p->pixel_area += area;
+         p->pixel_fb += fb;
+         p->pixel_msaa += fr.samples > 1;
+         if (fr.has_colour) {
+            p->pixel_clear += fr.colour.clear;
+            p->pixel_dontcare += !fr.colour.clear && fr.colour.dont_care;
+            p->pixel_load += !fr.colour.clear && !fr.colour.dont_care;
+         }
+         if (area > (uint64_t)p->pixel_big_w * p->pixel_big_h) {
+            p->pixel_big_w = w; p->pixel_big_h = h;
+         }
+         if (fb > (uint64_t)p->pixel_fb_w * p->pixel_fb_h) {
+            p->pixel_fb_w = fr.width; p->pixel_fb_h = fr.height;
+         }
+      }
       if (nall + n > capall) {
          capall = (nall + n) * 2;
          all = realloc(all, capall * sizeof *all);

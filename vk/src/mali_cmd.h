@@ -26,6 +26,8 @@ struct mali_cmd_buffer;
 struct mali_cmd_profile {
    double setup, marks, prepare, indirect, graphics, compute, ops, concat, submit;
    unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
+   uint64_t pixel_passes, pixel_area, pixel_fb, pixel_load, pixel_clear, pixel_dontcare, pixel_msaa;
+   unsigned pixel_big_w, pixel_big_h, pixel_fb_w, pixel_fb_h;
 };
 extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */

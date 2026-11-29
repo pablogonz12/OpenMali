@@ -11,6 +11,14 @@ static double prof_acc[6]; static unsigned prof_n;
 static pthread_once_t queue_prof_once = PTHREAD_ONCE_INIT;
 static bool queue_prof;
 static void queue_prof_init(void) { queue_prof = getenv("MALI_PROF") != NULL; }
+/* Process-wide, rather than thread-local: different submit threads belong to
+ * one process and must contribute to the same pixel budget. */
+static pthread_mutex_t pixels_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+   uint64_t submits, passes, area, fb, loads, clears, dontcare, msaa;
+   unsigned big_w, big_h, fb_w, fb_h;
+   double start_ms;
+} pixels;
 
 #include <errno.h>
 #include <fcntl.h>
@@ -861,6 +869,33 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       return vk_queue_set_lost(vq, "queue signal import failed: %d", res); /* GPU work is in flight, its fence is lost */
    if (queue_prof) {
       double p3 = prof_now();
+      pthread_mutex_lock(&pixels_lock);
+      if (!pixels.submits) pixels.start_ms = p0;
+      pixels.submits++;
+      pixels.passes += build_prof.pixel_passes;
+      pixels.area += build_prof.pixel_area;
+      pixels.fb += build_prof.pixel_fb;
+      pixels.loads += build_prof.pixel_load;
+      pixels.clears += build_prof.pixel_clear;
+      pixels.dontcare += build_prof.pixel_dontcare;
+      pixels.msaa += build_prof.pixel_msaa;
+      if ((uint64_t)build_prof.pixel_big_w * build_prof.pixel_big_h > (uint64_t)pixels.big_w * pixels.big_h) {
+         pixels.big_w = build_prof.pixel_big_w; pixels.big_h = build_prof.pixel_big_h;
+      }
+      if ((uint64_t)build_prof.pixel_fb_w * build_prof.pixel_fb_h > (uint64_t)pixels.fb_w * pixels.fb_h) {
+         pixels.fb_w = build_prof.pixel_fb_w; pixels.fb_h = build_prof.pixel_fb_h;
+      }
+      if (pixels.submits % 200 == 0) {
+         double count = (double)pixels.submits, sec = (p3 - pixels.start_ms) / 1000.0;
+         fprintf(stderr, "PROF/pixels_partial submits=%llu passes=%.2f px_render_area=%.2f px_fb=%.2f load_passes=%.2f clear_passes=%.2f dontcare_passes=%.2f msaa_passes=%.2f totals=%llu,%llu,%llu,%llu,%llu,%llu,%llu biggest=%ux%u largest_fb=%ux%u wall_s=%.3f px_per_s=%.2f bbox=raw\n",
+                 (unsigned long long)pixels.submits, pixels.passes/count, pixels.area/count, pixels.fb/count,
+                 pixels.loads/count, pixels.clears/count, pixels.dontcare/count, pixels.msaa/count,
+                 (unsigned long long)pixels.passes, (unsigned long long)pixels.area, (unsigned long long)pixels.fb,
+                 (unsigned long long)pixels.loads, (unsigned long long)pixels.clears,
+                 (unsigned long long)pixels.dontcare, (unsigned long long)pixels.msaa,
+                 pixels.big_w, pixels.big_h, pixels.fb_w, pixels.fb_h, sec, sec > 0 ? pixels.area/sec : 0.0);
+      }
+      pthread_mutex_unlock(&pixels_lock);
       prof_acc[0] += p1 - p0; prof_acc[1] += p2 - p1; prof_acc[2] += p3 - p2;
       prof_acc[3] += ph - p1; prof_acc[4] += p2 - ph;
       if (++prof_n % 200 == 0) {

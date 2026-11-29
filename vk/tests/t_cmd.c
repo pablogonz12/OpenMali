@@ -1266,8 +1266,17 @@ int main(int argc, char **argv)
       record_scene(cb, &k_scenes[scene - 1], vbh);
       r = EndCommandBuffer(cb);
       CHECK(r == VK_SUCCESS, "EndCommandBuffer %d", r);
+      struct mali_cmd_profile pixel_prof = {0};
+      mali_cmd_profile = &pixel_prof;
       r = mali_cmd_submit(vcmd);
+      mali_cmd_profile = NULL;
       CHECK(r == VK_SUCCESS, "mali_cmd_submit %d", r);
+      CHECK(pixel_prof.pixel_passes == 1 && pixel_prof.pixel_area == W * H && pixel_prof.pixel_fb == W * H &&
+            pixel_prof.pixel_clear == 1 && pixel_prof.pixel_load == 0 && pixel_prof.pixel_msaa == 0,
+            "pixel profile: passes %llu area %llu fb %llu clear %llu load %llu",
+            (unsigned long long)pixel_prof.pixel_passes, (unsigned long long)pixel_prof.pixel_area,
+            (unsigned long long)pixel_prof.pixel_fb, (unsigned long long)pixel_prof.pixel_clear,
+            (unsigned long long)pixel_prof.pixel_load);
       CHECK(F.nsubmit == 1, "frames submitted %u", F.nsubmit);
       printf("{\"test\":\"t_cmd%d\",\"scene\":%d,\"frames\":%u,\"pass\":%s}\n", ARCH, scene, F.nsubmit, g_fail ? "false" : "true");
    }
