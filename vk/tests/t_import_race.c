@@ -10,6 +10,13 @@
 extern const struct mali_backend_ops mali_backend_kbase;
 extern VkResult mali_BindBufferMemory2(VkDevice, uint32_t, const VkBindBufferMemoryInfo *);
 
+/* This isolated test does not link Mesa's runtime; no error is expected. */
+VkResult _vk_device_set_lost(struct vk_device *dev, const char *file, int line, const char *message, ...)
+{
+   (void)dev; (void)file; (void)line; (void)message;
+   return VK_ERROR_DEVICE_LOST;
+}
+
 struct test_ctx {
    struct mali_device dev;
    struct mali_physical_device pd;
@@ -41,9 +48,11 @@ static void *wait_thread(void *arg)
 {
    struct test_ctx *t = arg;
    pthread_barrier_wait(&t->start);
-   for (int i = 0; i < 2000; i++)
+   for (int i = 0; i < 2000; i++) {
+      (void)mali_backend_kbase.has_observable_imports(t->dev.kdev);
       if (mali_backend_kbase.fence_wait(t->dev.kdev, t->event, 10))
          return (void *)1;
+   }
    return NULL;
 }
 

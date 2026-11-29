@@ -35,6 +35,8 @@
 #define KB_CS_OP_SYNC_SET32 38
 #define KB_CS_OP_SYNC_ADD64 51
 #define KB_CS_OP_SYNC_SET64 52
+#define KB_CS_OP_SYNC_WAIT64 53
+#define KB_CS_COND_GREATER  1
 
 #define KB_CS_SCOPE_SYSTEM 0
 #define KB_CS_SCOPE_CSG    2
@@ -62,6 +64,10 @@ static inline uint64_t kb_cs_sync_add64(unsigned addr_reg, unsigned data_reg, un
 { return kb_cs_sync(KB_CS_OP_SYNC_ADD64, addr_reg, data_reg, scope, 0, 0); }
 static inline uint64_t kb_cs_sync_set64(unsigned addr_reg, unsigned data_reg, unsigned scope)
 { return kb_cs_sync(KB_CS_OP_SYNC_SET64, addr_reg, data_reg, scope, 0, 0); }
+/* SYNC_WAIT64 (Mesa genxml "CS SYNC_WAIT64", same layout v10..v13): block this queue until *(u64 *)[addr_reg] <cond> data_reg
+ * (a 64-bit register pair). Bit 0 "error reject" stays 0: an error state on the object does not fault the queue. */
+static inline uint64_t kb_cs_sync_wait64(unsigned addr_reg, unsigned data_reg, unsigned cond)
+{ return kb_cs_raw(KB_CS_OP_SYNC_WAIT64, ((uint64_t)addr_reg << 40) | ((uint64_t)data_reg << 32) | ((uint64_t)(cond & 0xf) << 28)); }
 
 /* Fragment (v10/v11; Mesa genxml "CS RUN_FRAGMENT", "CS FINISH_FRAGMENT", "CS SET_STATE_IMM32"):
  *   RUN_FRAGMENT op 7: bit 0 enable TEM, 7:4 tile order (0 = Z order), bit 32 progress increment.

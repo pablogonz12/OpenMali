@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "mali_cmd.h"
 #include "kbase.h"
@@ -31,6 +32,15 @@
 static struct mali_cmd_res_ops g_res;
 static struct mali_hw g_hw;
 static bool g_hw_set;
+_Thread_local struct mali_cmd_profile *mali_cmd_profile;
+static double cmd_prof_now(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+#define PROF_START() (mali_cmd_profile ? cmd_prof_now() : 0)
+#define PROF_END(field, start) do { if (mali_cmd_profile) mali_cmd_profile->field += cmd_prof_now() - (start); } while (0)
 
 void
 mali_cmd_set_res(const struct mali_cmd_res_ops *ops)
@@ -1267,6 +1277,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    f->colour.rt = t.rt;
    f->colour.row_stride = t.row_stride;
    f->colour.clear = ca->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   f->profile_colour_dontcare = !f->colour.clear && !is_load_op(ca->loadOp);
    f->colour.store = ca->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
    if (f->colour.clear)
       memcpy(f->colour.clear_color, ca->clearValue.color.float32, sizeof f->colour.clear_color);
@@ -1439,6 +1450,12 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       d.dirty = MALI_D_ALL;
       for (int i = 0; i < 4; i++) d.sc[i] = f->area[i];
       d.vp[0] = (float)f->area[0]; d.vp[1] = (float)f->area[1]; d.vp[2] = (float)f->area[2]; d.vp[3] = (float)f->area[3]; d.vp[5] = 1.0f;
+      if (pi == 0) {
+         /* the colour preload is draws[0]: mali_frame_build may run it as pre-frame shader 0 instead (mali_preload_mode) */
+         f->pf_cand = f->ndraws == 0;
+         f->pf_src_va = pre[pi].src->va[0];
+         f->pf_zs_load = pre[1].on;
+      }
       if (mali_frame_add_draw(f, &d))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
@@ -1827,6 +1844,7 @@ mali_CmdClearDepthStencilImage(VkCommandBuffer h, VkImage image, VkImageLayout l
 VkResult
 mali_cmd_submit(struct vk_command_buffer *vk)
 {
+   double pt = PROF_START();
    struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk);
    if (!g_hw_set)
       return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1835,6 +1853,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    VkResult res = VK_SUCCESS;
    if (g_hw.job_begin)
       g_hw.job_begin(g_hw.user);   /* once per command buffer: all its frames form one submission */
+   PROF_END(setup, pt);
+   pt = PROF_START();
    /* M15: hand the GPU-write marks to the backend before the submission that performs them, so the fence wait
     * for it CSYNCs exactly these BOs. An unplaced write (wrote_full) asks for one full sweep. */
    if (g_hw.bo_wrote) {
@@ -1843,8 +1863,21 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       if (cmd->wrote_full)
          g_hw.bo_wrote(g_hw.user, NULL);
    }
+   if (mali_cmd_profile) {
+      mali_cmd_profile->gpu_write_bos += cmd->nwrote;
+      mali_cmd_profile->write_overflow += cmd->wrote_full;
+   }
+   PROF_END(marks, pt);
    for (unsigned i = 0; i < cmd->nframes; i++) {
+      pt = PROF_START();
       struct mali_frame fr = cmd->frames[i];
+      if (mali_cmd_profile) {
+         mali_cmd_profile->draws += fr.ndraws;
+         mali_cmd_profile->meta_ops += fr.profile_meta;
+         mali_cmd_profile->dispatches += fr.compute && !fr.profile_meta;
+         mali_cmd_profile->passes += !fr.compute && !fr.nops;
+         mali_cmd_profile->sync_ops += fr.nops;
+      }
       /* any_ind / any_ind_cpu / poly_cpu are accumulated at record time (mali_frame_note_rec): no second pass over the frame's records */
       bool ind = fr.any_ind, ind_cpu = fr.any_ind_cpu, poly_cpu = fr.poly_cpu;
       if ((ind_cpu || poly_cpu) && g_hw.drain) {
@@ -1869,13 +1902,21 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          res = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
       }
+      PROF_END(prepare, pt);
+      pt = PROF_START();
       if (ind && expand_indirect(&fr)) {
          res = VK_ERROR_OUT_OF_HOST_MEMORY;
          break;
       }
+      PROF_END(indirect, pt);
       uint64_t *cs = NULL;
       unsigned n = 0;
+      pt = PROF_START();
       int rc = mali_frame_build(&g_hw, &fr, &cs, &n);
+      if (fr.nops) { PROF_END(ops, pt); }
+      else if (fr.compute) { PROF_END(compute, pt); }
+      else { PROF_END(graphics, pt); }
+      pt = PROF_START();
       if (ind)
          free(fr.draws);
       if (rc) {
@@ -1895,6 +1936,36 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          free(cs);
          continue;
       }
+      /* One RUN_FRAGMENT is emitted for each successful graphics frame.
+       * These dimensions are the raw fragment bbox in emit_fragment, not the
+       * tile-aligned FBD bounds. Compute meta jobs are deliberately excluded. */
+      if (mali_cmd_profile && !fr.compute && !fr.nops) {
+         struct mali_cmd_profile *p = mali_cmd_profile;
+         unsigned w = fr.area[2] > 1 ? fr.area[2] : 1;
+         unsigned h = fr.area[3] > 1 ? fr.area[3] : 1;
+         uint64_t area = (uint64_t)w * h, fb = (uint64_t)fr.width * fr.height;
+         mali_profile_preload(p, &fr, area);
+         unsigned load = !fr.has_colour ? MALI_PIXEL_NONE : fr.colour.clear ? MALI_PIXEL_CLEAR :
+                         (fr.colour.dont_care || fr.profile_colour_dontcare) ? MALI_PIXEL_DONTCARE : MALI_PIXEL_LOAD;
+         struct mali_pixel_bucket bucket = {.fw = fr.width, .fh = fr.height, .rw = w, .rh = h,
+            .samples = fr.samples > 1 ? fr.samples : 1, .load = load, .count = 1, .px = area};
+         mali_pixel_hist_add(&p->pixel_hist, &bucket);
+         p->pixel_passes++;
+         p->pixel_area += area;
+         p->pixel_fb += fb;
+         p->pixel_msaa += fr.samples > 1;
+         if (fr.has_colour) {
+            p->pixel_clear += fr.colour.clear;
+            p->pixel_dontcare += load == MALI_PIXEL_DONTCARE;
+            p->pixel_load += load == MALI_PIXEL_LOAD;
+         }
+         if (area > (uint64_t)p->pixel_big_w * p->pixel_big_h) {
+            p->pixel_big_w = w; p->pixel_big_h = h;
+         }
+         if (fb > (uint64_t)p->pixel_fb_w * p->pixel_fb_h) {
+            p->pixel_fb_w = fr.width; p->pixel_fb_h = fr.height;
+         }
+      }
       if (nall + n > capall) {
          capall = (nall + n) * 2;
          all = realloc(all, capall * sizeof *all);
@@ -1904,7 +1975,9 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       nall += n;
       counted++;
       free(cs);
+      PROF_END(concat, pt);
    }
+   pt = PROF_START();
    if (res == VK_SUCCESS && nall) {
       kb_wmb();
       int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
@@ -1914,5 +1987,6 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       /* frames of this command buffer were built (arena consumed) but never submitted: nothing to retire */
    }
    free(all);
+   PROF_END(submit, pt);
    return res;
 }

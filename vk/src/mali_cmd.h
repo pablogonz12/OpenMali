@@ -19,10 +19,32 @@
 #include "mali_cs_emit.h"
 #include "mali_event.h"
 #include "mali_private.h"
+#include "mali_pixel_hist.h"
 
 #define MALI_CMD_WROTE_MAX 64
 
 struct mali_cmd_buffer;
+struct mali_cmd_profile {
+   double setup, marks, prepare, indirect, graphics, compute, ops, concat, submit;
+   unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
+   uint64_t pixel_passes, pixel_area, pixel_fb, pixel_load, pixel_clear, pixel_dontcare, pixel_msaa;
+   unsigned pixel_big_w, pixel_big_h, pixel_fb_w, pixel_fb_h;
+   struct mali_pixel_hist pixel_hist;
+   uint64_t preload_modes[MALI_PF_NMODES], preload_px_intersect, preload_px_always;
+};
+static inline void
+mali_profile_preload(struct mali_cmd_profile *p, const struct mali_frame *f, uint64_t area)
+{
+   if (!f->has_colour || f->colour.clear || f->colour.dont_care || f->profile_colour_dontcare)
+      return;
+   enum mali_pf_mode mode = mali_preload_mode(f);
+   p->preload_modes[mode]++;
+   if (mode == MALI_PF_INTERSECT)
+      p->preload_px_intersect += area;
+   else
+      p->preload_px_always += area;
+}
+extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */
 void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);
 
@@ -116,6 +138,24 @@ static inline struct mali_cmd_buffer *
 mali_cmd_buffer_from_vk(struct vk_command_buffer *cmd)
 {
    return container_of(cmd, struct mali_cmd_buffer, vk);
+}
+
+/* These records read application data while building the command stream,
+ * rather than in the GPU stream behind its semaphore waits. */
+static inline bool
+mali_cmd_has_cpu_reads(const struct mali_cmd_buffer *cmd)
+{
+   for (unsigned i = 0; i < cmd->nframes; i++) {
+      if (cmd->frames[i].any_ind_cpu || cmd->frames[i].poly_cpu)
+         return true;
+      /* MALI_IND_CPU=1 intentionally suppresses the intra-command drain, but
+       * does not make its CPU argument read safe across foreign gates. */
+      if (cmd->frames[i].any_ind)
+         for (unsigned j = 0; j < cmd->frames[i].ndraws; j++)
+            if (cmd->frames[i].draws[j].ind && !cmd->frames[i].draws[j].ind_va)
+               return true;
+   }
+   return false;
 }
 
 /* M12/M13 hooks (mali_cmd.c): append a finished frame / an ops frame; ops recorded inside a render pass are deferred until it ends. */

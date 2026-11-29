@@ -95,6 +95,7 @@ struct kb_bo {
 	bool cpu_dirty;  /* driver-level: the CPU may have written it since the last CPU->device MEM_SYNC (MALI_SYNC_DIRTY) */
 	bool cpu_mapped; /* driver-level: the CPU holds a mapping now (vkMapMemory .. vkUnmapMemory): it may write at any time */
 	bool import_cpu_reader; /* sticky: a map or driver reader may leave cache lines / pointers alive */
+	bool import_reader_ready; /* first-reader invalidation has completed (guarded by backend bo_lock) */
 	bool user_mem;   /* driver-level: a VkDeviceMemory BO (MALI_BO_HOSTLAZY|EXPORT): the only kind MALI_SYNC_DIRTY covers */
 	uint64_t gpu_writes;   /* driver-level: GPU-write marks (kb_bo_wrote) since allocation */
 	uint64_t synced_writes; /* driver-level: gpu_writes value the last device->CPU MEM_SYNC covered */
@@ -201,6 +202,10 @@ unsigned long long kb_events_seen(const struct kb_ctx *ctx);
 int kb_kcpu_cqs_wait_gt64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val);   /* wait until *cqs > val (u64) */
 int kb_kcpu_cqs_set64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val, bool add);
 int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd);                      /* new sync_file, signals when prior KCPU commands finish */
+/* Enqueue FENCE_WAIT. Caller retains fd ownership and must keep it open through
+ * this call. Kernel support, fence-error propagation and cancellation are not
+ * established by enqueue success; do not use as a safe GPU dependency yet. */
+int kb_kcpu_fence_wait(struct kb_ctx *ctx, int sync_file_fd);
 /* Wait on a sync_file while servicing kbase notifications. 0 = signalled, -ETIMEDOUT, -EIO = group fault seen. */
 int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms);
 /* CQS objects are 16 bytes: u64 value at +0, u32 error at +8. They must live in KB_BO_CSF_EVENT memory. */
