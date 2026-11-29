@@ -397,6 +397,16 @@ run_hazard(enum hazard h)
    } else if (h==DONTCARE) {
       /* Unwritten pixels are undefined until restored; never hash them. */
       render(cmd,2,0,3,0);
+      /* Vulkan 1.0 equivalent of a synchronization2 colour-write ->
+       * colour-read/write image barrier; this test requests API 1.0. */
+      VkImageMemoryBarrier b = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout=VK_IMAGE_LAYOUT_GENERAL, .newLayout=VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+         .image=images[0], .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+      pCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,0,NULL,0,NULL,1,&b);
       render(cmd,0,0,0,0);
    } else if (h==DISCARD) {
       barrier(cmd,images[0],VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
