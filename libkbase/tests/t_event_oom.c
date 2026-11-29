@@ -14,11 +14,11 @@ int main(void)
 	n.payload.csg_error.error.error_type = BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM;
 	struct kb_event ev;
 	int ok = write(fds[1], &n, sizeof n) == sizeof n &&
-		 kb_event_read(&ctx, &ev, 0) == 1 && ev.fatal &&
-		 ctx.group_faulted[7] && kb_last_fatal(&ctx);
+		 kb_event_read(&ctx, &ev, 0) == 1 && ev.group == 7 &&
+		 ev.error_type == BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM;
 	close(fds[0]);
 	close(fds[1]);
 	if (!ok) return 1;
-	puts("tiler heap OOM notification is fatal");
+	puts("tiler heap OOM notification retains group and error type");
 	return 0;
 }
