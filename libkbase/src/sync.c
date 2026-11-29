@@ -151,7 +151,8 @@ int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
 		if (pf[1].revents & POLLIN) {
 			struct kb_event ev;
 			int e = kb_event_read(ctx, &ev, 0);
-			if (e > 0 && ev.fatal)
+			/* Propagate every group error, including unknown and nonfatal types. */
+			if (e > 0 && ev.group >= 0)
 				return -EIO;
 			continue;
 		}

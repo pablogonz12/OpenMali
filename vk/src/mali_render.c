@@ -319,7 +319,7 @@ mali_preload_mode_stats(unsigned *out)
 bool
 mali_frame_crc_write(const struct mali_frame *f, bool intersect_active)
 {
-   return f->colour.crc_va && (!f->colour.crc_snapshot || !atomic_load(&f->colour.crc_snapshot->dead)) &&
+   return !atomic_load(&mali_crc_off) && f->colour.crc_va && (!f->colour.crc_snapshot || !atomic_load(&f->colour.crc_snapshot->dead)) &&
           !intersect_active && f->has_colour && f->colour.store &&
           f->samples <= 1 && !f->colour.resolve_va && f->area[0] == 0 && f->area[1] == 0 &&
           f->area[2] >= 0 && f->area[3] >= 0 &&

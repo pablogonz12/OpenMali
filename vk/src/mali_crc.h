@@ -12,6 +12,8 @@
 #include <vulkan/vulkan.h>
 
 extern bool mali_crc_enabled;
+extern atomic_bool mali_crc_off;
+void mali_crc_fault(void);
 static inline bool mali_crc_on(void) { return mali_crc_enabled; }
 
 static inline bool mali_crc_read_enabled(void)

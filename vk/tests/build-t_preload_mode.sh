@@ -10,6 +10,6 @@ if grep -REn '(\.|->)crc_read[[:space:]]*=[^=]' "$V/src" | grep -Ev 'p\.crc_read
    exit 1
 fi
 cc -std=gnu11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I"$MESA/include" -I"$V/src" -I"$KB/include" \
-   -o "$OUT/t_preload_mode" "$V/tests/t_preload_mode.c" "$V/src/mali_render.c" "$KB/src/fb.c" "$KB/src/draw.c" -lm -lpthread
+   -o "$OUT/t_preload_mode" "$V/tests/t_preload_mode.c" "$V/src/mali_render.c" "$V/src/mali_crc_fault.c" "$KB/src/fb.c" "$KB/src/draw.c" -lm -lpthread
 env MALI_CRC=write timeout 120 "$OUT/t_preload_mode"
 env MALI_CRC=1 timeout 120 "$OUT/t_preload_mode"
