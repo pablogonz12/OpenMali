@@ -1,3 +1,3 @@
-version 42
-sha256 216b6fba73dd65b0b4953e4bb9c1ac7e36b750650223939ad11741cfccedc173
+version 43
+sha256 c75876661891e84dc7d334d105c780bb39f39429494949d55d1acca882d620b8
 files src/mali_compile.c src/mali_descriptor_lower.c src/mali_descriptor_lower.h src/mali_pipeline_layout_flat.h

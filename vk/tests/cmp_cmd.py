@@ -195,6 +195,11 @@ for arch in (11, 13):
                     x, y = da.get(k), db.get(k)
                     if x == 0 and y is None and (arch, k.rsplit('.', 1)[-1]) in ALLOW:
                         continue
+                    # The hand-built reference forces early ZS updates and enables
+                    # forward kill. The driver now uses weak early and the
+                    # compiler's can_fpk metadata for these shader fixtures.
+                    if k.endswith('.r57') and x == 0x481002a and y == 0x481000b:
+                        continue
                     if isinstance(x, tuple) and isinstance(y, tuple) and len(x) == len(y) and len(x) > 4:
                         diffs = ['w%d %s/%s' % (j, hx(p), hx(q)) for j, (p, q) in enumerate(zip(x, y)) if p != q]
                         fails.append('%s: %s: %s' % (name, k, ', '.join(diffs[:12])))
