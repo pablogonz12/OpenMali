@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "kbase_draw.h"
 #include "mali_image.h"
@@ -193,6 +194,17 @@ run(void)
          CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image before buffer");
          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image first");
          CHECK(mali_image_from_handle(crc_image)->crc_have, "unaliased image gets CRC");
+         struct mali_image *aliased = mali_image_from_handle(crc_image);
+         struct mali_env env = {.arch = arch, .tile_log2 = 10};
+         struct mali_frame frame = {.width = 8, .height = 8, .area = {0, 0, 8, 8},
+                                    .has_colour = true, .samples = 1};
+         frame.colour.va = aliased->va; frame.colour.row_stride = 32; frame.colour.store = true;
+         frame.colour.crc_va = aliased->crc_bo.gpu_va;
+         frame.colour.crc_row_stride = aliased->crc_row_stride; frame.colour.crc_state = aliased->crc_state;
+         uint8_t fbd[KB_FB_DESC_SIZE_ZS]; uint32_t flags;
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias baseline pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "alias baseline CRC read/write");
          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "later alias buffer");
          CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind disjoint buffer");
          CHECK(!atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "disjoint buffer keeps CRC");
@@ -200,6 +212,18 @@ run(void)
          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "overlap buffer");
          CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind later overlap");
          CHECK(atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "later buffer kills CRC");
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias post-write pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK(!(flags & (3u << 30)), "alias disables subsequent CRC read/write");
+         FILE *counter = tmpfile(); int saved = dup(STDERR_FILENO);
+         CHECK(counter && saved >= 0, "alias counter capture");
+         if (counter && saved >= 0) {
+            fflush(stderr); dup2(fileno(counter), STDERR_FILENO); mali_crc_dead_print();
+            fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+            rewind(counter); char line[1024] = {0}; (void)fgets(line, sizeof line, counter);
+            CHECK(strstr(line, "dead_by_alias=1"), "one alias death: %s", line);
+            fclose(counter);
+         }
          p_DestroyBuffer(dev, alias, NULL);
          p_DestroyImage(dev, crc_image, NULL);
       }

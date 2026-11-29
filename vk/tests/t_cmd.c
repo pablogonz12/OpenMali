@@ -693,6 +693,56 @@ test_crc_geometry_fault(void)
 }
 
 static void
+test_crc_build_kill(const char *route)
+{
+   struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                          .has_colour = true, .samples = 1};
+   struct mali_crc_state state = {0};
+   pthread_mutex_init(&state.lock, NULL);
+   atomic_init(&state.dead, false);
+   f.colour.va = F.rt.gpu_va;
+   f.colour.row_stride = W * 4;
+   f.colour.store = true;
+   f.colour.crc_va = 0x1234567800ull;
+   f.colour.crc_row_stride = 128;
+   f.colour.crc_state = &state;
+   struct mali_draw draw = {0};
+   draw.gfx.vs = &g_vs; draw.gfx.fs = &g_fs; draw.count = 3;
+   CHECK(!mali_frame_add_draw(&f, &draw) && !mali_frame_add_draw(&f, &draw), "CRC route geometry");
+   struct mali_hw hw = make_hw();
+   for (unsigned phase = 0; phase < 3; phase++) {
+      f.area[2] = phase == 1 && !strcmp(route, "partial") ? W - 1 : W;
+      f.pf_cand = phase == 1 && !strcmp(route, "intersect");
+      f.pf_src_va = f.colour.va;
+      hw_job_begin(&F); g_fbd = NULL;
+      uint64_t *cs = NULL; unsigned n = 0;
+      int rc = mali_frame_build(&hw, &f, &cs, &n);
+      CHECK(!rc && g_fbd, "%s phase %u build rc=%d", route, phase, rc);
+      if (g_fbd) {
+         uint32_t flags; memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (phase == 0 ? (3u << 30) : 0),
+               "%s phase %u CRC flags", route, phase);
+      }
+      free(cs);
+   }
+   CHECK(atomic_load(&state.dead), "%s permanently kills CRC", route);
+   FILE *log = tmpfile();
+   int saved = dup(STDERR_FILENO);
+   CHECK(log && saved >= 0, "CRC counter capture");
+   if (log && saved >= 0) {
+      fflush(stderr); dup2(fileno(log), STDERR_FILENO);
+      mali_crc_dead_print();
+      fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+      rewind(log); char line[1024] = {0}; (void)fgets(line, sizeof line, log);
+      char expected[64]; snprintf(expected, sizeof expected, "dead_by_%s=1", route);
+      CHECK(strstr(line, expected), "%s counter: %s", route, line);
+      fclose(log);
+   }
+   mali_frame_finish(&f);
+   pthread_mutex_destroy(&state.lock);
+}
+
+static void
 test_crc_default_stream(VkCommandPool pool)
 {
    if (mali_crc_on()) return;
@@ -1357,6 +1407,11 @@ int main(int argc, char **argv)
    CHECK(CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "CreateCommandPool");
    if (getenv("MALI_CRC_FAULT_TEST")) {
       test_crc_geometry_fault();
+      return g_fail != 0;
+   }
+   const char *crc_route = getenv("MALI_CRC_BUILD_ROUTE");
+   if (crc_route) {
+      test_crc_build_kill(crc_route);
       return g_fail != 0;
    }
    if (extra) {

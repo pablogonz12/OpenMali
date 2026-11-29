@@ -80,6 +80,9 @@ if stale "$OUT/ref_uniform13"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/r
 wait
 cd "$D/.."
 timeout -k 5 120 env MALI_CRC=1 MALI_CRC_FAULT_TEST=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+for route in partial intersect; do
+   timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_PRELOAD_INTERSECT=1 MALI_CRC_BUILD_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+done
 timeout -k 5 120 env KB_FAKE_ARCH=10 "$OUT/t_cmd10" --loadstore >/dev/null
 timeout -k 5 20 env MALI_ASYNC_EXT_WAIT=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --gate-read
 # The 5 s budget covers record + submit + decode + diff (everything after the build).
