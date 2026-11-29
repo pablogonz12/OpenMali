@@ -22,6 +22,7 @@
 
 #include "mali_cmd.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_query_core.h"
@@ -352,6 +353,15 @@ test_resolve_mismatched_view(VkCommandPool pool)
    DFN(EndCommandBuffer);
    CHECK(EndCommandBuffer(cb) == VK_SUCCESS && m->nframes == 1,
          "mismatched resolve must skip without recording a copy");
+   struct mali_crc_snapshot snap = {0};
+   pthread_mutex_init(&snap.lock, NULL);
+   atomic_init(&snap.dead, false);
+   dst.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   dst.crc_snapshot = &snap;
+   vc = new_cmd(pool, &cb);
+   mali_CmdBeginRendering(cb, &ri);
+   CHECK(atomic_load(&snap.dead), "resolve destination CRC must die at recording");
+   pthread_mutex_destroy(&snap.lock);
    g_resolve_test_view = VK_NULL_HANDLE;
 }
 

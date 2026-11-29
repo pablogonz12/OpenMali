@@ -1310,6 +1310,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
             unsupported(cmd, "MSAA colour resolve (AVERAGE into a matching single-sample view only)");
             return;
          }
+         mali_crc_kill(rt.crc_snapshot, CRC_DEAD_RESOLVE);
          if (f->colour.store) {
             struct mali_image_view *cv = mali_image_view_from_handle(ca->imageView);
             struct mali_image_view *rv = mali_image_view_from_handle(ca->resolveImageView);
@@ -1349,6 +1350,8 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       if (vb && ib && vb != ib) {
          /* An incompatible view cannot safely address the underlying image. */
       } else {
+         struct mali_image *resolve_img = container_of(rv->vk.image, struct mali_image, vk);
+         mali_crc_kill(resolve_img->crc_snapshot, CRC_DEAD_RESOLVE);
          f->resolve_src = (uint64_t)(uintptr_t)cv->vk.image;
          f->resolve_dst = (uint64_t)(uintptr_t)rv->vk.image;
          f->resolve_level = cv->vk.base_mip_level;
