@@ -1378,6 +1378,13 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
     * writes through overlapping aliases, which remain an OPEN GAP. */
    struct mali_crc_snapshot *s = f->colour.crc_snapshot;
    if (s) pthread_mutex_lock(&s->lock);
+   /* There is no userspace incremental-render / tiler-OOM recovery here.
+    * Fatal notifications mark the kbase queue lost (mali_backend_kbase.c
+    * device_lost), but firmware heap exhaustion behaviour before a fatal
+    * event is not established. Any tiler job can hit that path, so kill CRC
+    * before packing; geometry-free clears never start the tiler heap. */
+   if (s && geometry)
+      mali_crc_kill_locked(s, CRC_DEAD_OTHER);
    if (s && !mali_frame_crc_write(f, d0 != 0)) {
       bool partial = f->area[0] || f->area[1] || f->area[2] < 0 || f->area[3] < 0 ||
                      (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height;
