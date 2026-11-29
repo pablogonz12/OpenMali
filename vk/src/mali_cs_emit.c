@@ -222,6 +222,15 @@ struct ddesc {   /* per-draw GPU blocks */
    bool dyn_same;            /* ... and so do its dynamic offsets (s2) */
 };
 
+static bool
+has_nonunit_divisor(const struct mali_gfx_state *g)
+{
+   for (unsigned i = 0; i < g->nattr; i++)
+      if (g->attr[i].instance && (g->attr[i].zero_div || g->attr[i].divisor > 1))
+         return true;
+   return false;
+}
+
 static void *
 A(const struct mali_hw *hw, size_t n, size_t al, uint64_t *va)
 {
@@ -421,8 +430,9 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
             uint32_t stride = g->dyn_stride ? d->vb_stride[g->attr[i].binding] : g->attr[i].stride;
             kb_draw_attr_1d(e, g->attr[i].pixfmt, 0, KB_VS_ATTRS + 1 + g->attr[i].binding, g->attr[i].offset, stride);
             if (g->attr[i].instance) {
+               bool rebase = !d->ind_va && has_nonunit_divisor(g);
                kb_draw_attr_instance_base(e, g->attr[i].zero_div ? 0 : g->attr[i].divisor, stride,
-                                          d->ind_va ? 0 : d->first_instance);
+                                          rebase ? d->first_instance : 0);
             }
          }
          else
@@ -520,7 +530,7 @@ fau:;
       vfau[6] = d->first_vertex;
       vfau[7] = d->first_instance;
       vfau[8] = d->draw_id;
-      vfau[9] = 0; /* direct draws use zero IDVS instance offset */
+      vfau[9] = !d->ind_va && d->first_instance && has_nonunit_divisor(g);
    }
    kb_draw_fau_imm(ffau, (const uint32_t(*)[2])fs->imm, fs->nimm);
    for (int st = 0; st < 2; st++) {
@@ -732,7 +742,6 @@ emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t v
        * record (s1), so the store cannot change a block an earlier draw already ran with. */
       M48(c, KB_CS_SCRATCH2, vfau_va);
       E(c, kb_cs_store_multiple(v13 ? KB13_IDVS_VERTEX_OFFSET : KB_IDVS_VERTEX_OFFSET, KB_CS_SCRATCH2, 0x3, 24));
-      E(c, kb_cs_store_multiple(v13 ? KB13_IDVS_INSTANCE_OFFSET : KB_IDVS_INSTANCE_OFFSET, KB_CS_SCRATCH2, 0x1, 36));
       E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
    }
 }
@@ -812,7 +821,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M32(c, KB_IDVS_INSTANCE_COUNT, d->instance_count);
          M32(c, KB_IDVS_INDEX_OFFSET, d->first_index);
          M32(c, KB_IDVS_VERTEX_OFFSET, d->first_vertex);   /* UNVERIFIED for firstVertex != 0 (no hardware evidence) */
-         M32(c, KB_IDVS_INSTANCE_OFFSET, 0);
+         M32(c, KB_IDVS_INSTANCE_OFFSET, has_nonunit_divisor(g) ? 0 : d->first_instance);
       }
       M32(c, KB_IDVS_INDEX_BUFFER_SIZE, d->indexed ? d->index_bytes : 0);
       M48(c, KB_IDVS_INDEX_BUFFER, d->indexed ? d->index_va : 0);
@@ -851,7 +860,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M32(c, KB13_IDVS_INSTANCE_COUNT, d->instance_count);
          M32(c, KB13_IDVS_INDEX_OFFSET, d->first_index);
          M32(c, KB13_IDVS_VERTEX_OFFSET, d->first_vertex);   /* UNVERIFIED for firstVertex != 0 */
-         M32(c, KB13_IDVS_INSTANCE_OFFSET, 0);
+         M32(c, KB13_IDVS_INSTANCE_OFFSET, has_nonunit_divisor(g) ? 0 : d->first_instance);
       }
       M32(c, KB13_IDVS_SCISSOR, (uint32_t)scis);
       M32(c, KB13_IDVS_SCISSOR + 1, (uint32_t)(scis >> 32));
