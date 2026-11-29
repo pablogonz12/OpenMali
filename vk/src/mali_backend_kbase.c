@@ -36,6 +36,7 @@ struct mali_kdev {
    struct kb_bo cqs;            /* CSF_EVENT BO: u64 counter at +0 */
    bool cqs_live;
    uint64_t target;             /* value the counter reaches after the last submit */
+   uint64_t gate_target;        /* foreign-fence gate (u64 at cqs + KB_CQS_STRIDE): value it reaches once every gate so far opened */
    unsigned long submits;
    unsigned long fault_at;      /* MALI_FAULT_INJECT=n: the n-th submit carries an invalid instruction */
    bool lost;
@@ -174,6 +175,7 @@ kbase_device_create(const struct mali_gpu_info *gpu, struct mali_kdev **out)
    }
    k->cqs_live = true;
    *(volatile uint64_t *)k->cqs.cpu = 0;
+   memset((char *)k->cqs.cpu + KB_CQS_STRIDE, 0, KB_CQS_STRIDE); /* foreign-fence gate counter + its error word */
    *out = k;
    return 0;
 }
@@ -435,43 +437,89 @@ kbase_bo_wrote(struct mali_kdev *k, struct mali_bo *b)
  * the CPU's later writes would never be pushed. So take bo_lock here too, so a touch that overlaps a sync lands either
  * before the loop reads the flags or after it cleared them (and leaves the BO dirty for the next submit).
  * Buffer binding also passes the device: another thread can be sweeping the same imported memory. */
-static void
+static int kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms);
+
+static int
 kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
 {
    if (!k || !b || !b->priv)
-      return;
+      return 0;
    struct kb_bo *bo = b->priv;
+   int drain_fd = -1, r = 0;
+   bool needs_invalidate = false;
+   /* Admission and the reader transition serialize in submit_lock -> bo_lock
+    * order. Mark the reader before releasing submit_lock, so no later gate
+    * can slip in after the drain fence. Never hold either lock while waiting. */
+   if (bo->imported)
+      pthread_mutex_lock(&k->submit_lock);
    pthread_mutex_lock(&k->bo_lock);
-   const char *always = getenv("MALI_SYNC_IMPORTS_ALWAYS");
    if (bo->imported && !bo->import_cpu_reader) {
-      /* The import's dma-buf mmap exists even before vkMapMemory and may have speculative cache lines.
-       * Invalidate immediately before exposing it to the first reader, even if its preceding fence wait
-       * skipped it. Thereafter retain it in every blocking sweep: pointers and cache lines can outlive a
-       * vkUnmapMemory (e.g. an indirect buffer bound for CPU expansion). The escape hatch preserves
-       * the old ioctl sequence exactly. */
-      if ((kb_bo_extra_flags & 0x800) && !(always && always[0] == '1')) {
-         struct {
-            uint64_t handle, user_addr, size;
-            uint8_t type, pad[7];
-         } ms = {bo->gpu_va, (uint64_t)(uintptr_t)bo->cpu, bo->size, 2, {0}};
-         /* On failure the BO remains in later sweeps, but this immediate reader may see stale data. */
-         kb_ioctl_fd(kb_fd(bo->ctx), _IOW(KBASE_IOCTL_TYPE, 15, ms), &ms);
-      }
       bo->import_cpu_reader = true;
    }
+   if (bo->imported && !bo->import_reader_ready)
+      needs_invalidate = true;
    bo->host_lazy = false;
    /* MALI_SYNC_DIRTY: the CPU may write through this mapping at any time, so the BO is dirty until it is unmapped and
     * a sync has covered it (mem_sync_bos keeps it dirty while cpu_mapped is set). */
    bo->cpu_dirty = true;
    bo->cpu_mapped = true;
    pthread_mutex_unlock(&k->bo_lock);
+   if (bo->imported) {
+      uint64_t gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
+      if (k->gate_target > gate)
+         r = kb_kcpu_fence_signal(k->ctx, &drain_fd);
+      pthread_mutex_unlock(&k->submit_lock);
+      if (!r && drain_fd >= 0) {
+         r = kbase_fence_wait(k, drain_fd, -1);
+         close(drain_fd);
+      }
+      if (r) return r;
+   }
+   if (needs_invalidate) {
+      const char *always = getenv("MALI_SYNC_IMPORTS_ALWAYS");
+      if ((kb_bo_extra_flags & 0x800) && !(always && always[0] == '1')) {
+         struct {
+            uint64_t handle, user_addr, size;
+            uint8_t type, pad[7];
+         } ms = {bo->gpu_va, (uint64_t)(uintptr_t)bo->cpu, bo->size, 2, {0}};
+         /* Preserve the existing first-reader invalidate, after the drain. */
+         kb_ioctl_fd(kb_fd(bo->ctx), _IOW(KBASE_IOCTL_TYPE, 15, ms), &ms);
+      }
+      pthread_mutex_lock(&k->bo_lock);
+      bo->import_reader_ready = true;
+      pthread_mutex_unlock(&k->bo_lock);
+   }
+   return 0;
 }
 
-static void
+static int
 kbase_bo_import_buffer_reader(struct mali_kdev *k, struct mali_bo *b)
 {
    if (b && b->priv && ((struct kb_bo *)b->priv)->imported)
-      kbase_bo_host_touch(k, b);
+      return kbase_bo_host_touch(k, b);
+   return 0;
+}
+
+/* Conservative snapshot of the import portion of SYNC_FENCE's sweep. The
+ * sticky reader bit survives unmap; MALI_SYNC_IMPORTS_ALWAYS also makes
+ * otherwise unread imports observable. Holding bo_lock only protects this
+ * snapshot; an async submit must separately synchronize subsequent maps
+ * and binds with the deferred fence and its post-wait sweep. */
+static bool
+kbase_has_observable_imports(struct mali_kdev *k)
+{
+   bool found = false;
+   const char *always = getenv("MALI_SYNC_IMPORTS_ALWAYS");
+   pthread_mutex_lock(&k->bo_lock);
+   for (unsigned i = 0; i < k->nbos; i++) {
+      const struct kb_bo *bo = k->bos[i];
+      if (bo->imported && (bo->import_cpu_reader || (always && always[0] == '1'))) {
+         found = true;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&k->bo_lock);
+   return found;
 }
 
 /* MALI_SYNC_DIRTY: vkUnmapMemory leaves dirty set until the next sync. */
@@ -660,6 +708,55 @@ out:
       }
       k->lost = true;
    }
+   pthread_mutex_unlock(&k->submit_lock);
+   return r;
+}
+
+/* MALI_ASYNC_EXT_WAIT (mali_queue.c): gate the queue on a foreign fence instead of blocking the submitting thread.
+ * One monotonic u64 gate counter per device, next to the completion counter. Per gate:
+ *   KCPU queue (in order):  FENCE_WAIT(foreign fence);  gate += 1
+ *   command stream:         SYNC_WAIT64 until gate > gate_target (the value before this gate)
+ * The KCPU queue is FIFO, so the counter passes n only after the n-th foreign fence (and all earlier ones) signalled;
+ * the ring is one in-order stream, so every later submission runs behind the wait. No object is reused, so there is
+ * nothing to recycle at retire. UNVERIFIED: whether an errored foreign fence causes kbase to execute the following
+ * CQS operation and propagate its error. Until confirmed, this path has no proven no-hang/error behavior. A fence
+ * that never signals blocks the queue exactly as the CPU wait (UINT64_MAX) blocked the caller.
+ * Failure before the gate is armed leaves at most a stray FENCE_WAIT in the KCPU queue (it only delays later KCPU
+ * commands until that fence signals, which the caller's fallback CPU wait waits for anyway). */
+static int
+kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
+{
+   pthread_mutex_lock(&k->submit_lock);
+   int r = 0;
+   if (k->lost || kb_queue_faulted(&k->queue)) {
+      r = -EIO;
+      goto out;
+   }
+   /* Recheck under the same admission lock used by the reader transition.
+    * The earlier queue-layer snapshot alone can race a map or buffer bind. */
+   if (kbase_has_observable_imports(k)) {
+      r = -EBUSY;
+      goto out;
+   }
+   const uint64_t gate_va = k->cqs.gpu_va + KB_CQS_STRIDE;
+   struct kb_cs_buf b = {.n = 0};
+   kb_cs_emit(&b, kb_cs_move48(68, gate_va));
+   kb_cs_emit(&b, kb_cs_move48(70, k->gate_target));
+   kb_cs_emit(&b, kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER));
+   if ((r = wait_ring_space(k, ((size_t)b.n * 8 + 63) & ~(size_t)63)))
+      goto out;
+   if ((r = kb_kcpu_fence_wait(k->ctx, fence_fd)))
+      goto out;
+   if ((r = kb_kcpu_cqs_set64(k->ctx, gate_va, 1, true)))
+      goto out;
+   /* CS_INSERT is published before the kick ioctl, so even a failed kick
+    * can leave this wait in the ring. On a live queue, provided KCPU executes
+    * the accepted add, the target and counter each advance once and the
+    * caller's CPU fallback waits for the same fence. Device loss and
+    * errored-fence KCPU behavior are not established by this argument. */
+   k->gate_target++;
+   r = kb_queue_submit(&k->queue, b.ins, b.n, KB_KICK_IOCTL);
+out:
    pthread_mutex_unlock(&k->submit_lock);
    return r;
 }
@@ -988,12 +1085,14 @@ const struct mali_backend_ops mali_backend_kbase = {
    .bo_cache = kbase_bo_cache,
    .bo_export = kbase_bo_export,
    .submit_signal = kbase_submit_signal,
+   .submit_ext_gate = kbase_submit_ext_gate,
    .fence_wait = kbase_fence_wait,
    .device_lost = kbase_device_lost,
    .gpu_timestamp = kbase_gpu_timestamp,
    .host_sync = kbase_host_sync,
    .bo_host_touch = kbase_bo_host_touch,
    .bo_import_buffer_reader = kbase_bo_import_buffer_reader,
+   .has_observable_imports = kbase_has_observable_imports,
    .bo_host_unmap = kbase_bo_host_unmap,
    .bo_host_dirty = kbase_bo_host_dirty,
    .bo_wrote = kbase_bo_wrote,

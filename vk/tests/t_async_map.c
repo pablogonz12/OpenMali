@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: MIT
+ * Backend-level fake-kbase test: KCPU ordering and a CPU reader admission.
+ * The fake GPU does NOT execute the CS wait; this is not a GPU ordering test.
+ */
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
+#include "mali_backend.h"
+
+extern const struct mali_backend_ops mali_backend_kbase;
+struct test {
+   const struct mali_backend_ops *be;
+   struct mali_kdev *dev;
+   struct mali_bo *bo;
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   bool done;
+   int rc;
+};
+static void *reader(void *arg)
+{
+   struct test *t = arg;
+   int r = t->be->bo_host_touch(t->dev, t->bo);
+   pthread_mutex_lock(&t->lock);
+   t->rc = r;
+   t->done = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+int main(void)
+{
+   const struct mali_backend_ops *b = &mali_backend_kbase;
+   struct mali_gpu_info gi = { .arch_major = 11, .uapi_major = 1, .uapi_minor = 21, .core_count = 2 };
+   struct mali_kdev *k = NULL;
+   struct mali_bo source, imp;
+   if (b->device_create(&gi, &k) || b->bo_alloc(k, 65536, MALI_BO_EXPORT, &source)) return 1;
+   int dma = b->bo_export(k, &source), fence = eventfd(0, EFD_CLOEXEC);
+   if (dma < 0 || fence < 0 || b->bo_import(k, dma, 65536, 0, &imp) || b->submit_ext_gate(k, fence))
+      return 1;
+   struct test t = { .be = b, .dev = k, .bo = &imp,
+                     .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+   pthread_t thread;
+   if (pthread_create(&thread, NULL, reader, &t)) return 1;
+   struct timespec until;
+   clock_gettime(CLOCK_REALTIME, &until);
+   until.tv_nsec += 300000000;
+   if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+   pthread_mutex_lock(&t.lock);
+   while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &until) == 0) {}
+   bool early = t.done;
+   pthread_mutex_unlock(&t.lock);
+   /* Once the reader transition has begun, admission must recheck while
+    * holding the submit lock, even if an earlier snapshot was clear. */
+   int rejected = b->submit_ext_gate(k, fence);
+   uint64_t one = 1;
+   ssize_t wrote = write(fence, &one, sizeof one);
+   pthread_join(thread, NULL);
+   bool pass = !early && rejected == -EBUSY && wrote == sizeof one && !t.rc;
+   close(fence);
+   close(dma);
+   pthread_cond_destroy(&t.cv);
+   pthread_mutex_destroy(&t.lock);
+   b->bo_free(k, &imp);
+   b->bo_free(k, &source);
+   b->device_destroy(k);
+   printf("{\"test\":\"async_map_drain\",\"pass\":%s}\n", pass ? "true" : "false");
+   return pass ? 0 : 1;
+}

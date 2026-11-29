@@ -88,6 +88,23 @@ int main(void)
    if (fd < 0 || b->bo_import(k, fd, 65536, 0, &imp)) { printf("FAIL  bo_export/import\n"); return 1; }
 
    {
+      struct mali_bo reader;
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      EXPECT(b->has_observable_imports && !b->has_observable_imports(k),
+             "unread import does not need fence import sweep");
+      setenv("MALI_SYNC_IMPORTS_ALWAYS", "1", 1);
+      EXPECT(b->has_observable_imports(k), "always-sync makes unread import observable");
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      if (b->bo_import(k, fd, 65536, 0, &reader)) { printf("FAIL  reader import\n"); return 1; }
+      b->bo_host_touch(k, &reader);
+      EXPECT(b->has_observable_imports(k), "CPU-touched import requires fence sweep");
+      b->bo_host_unmap(k, &reader);
+      EXPECT(b->has_observable_imports(k), "unmapped import retains sticky CPU-reader state");
+      b->bo_free(k, &reader);
+      EXPECT(!b->has_observable_imports(k), "freed CPU reader no longer requires fence sweep");
+   }
+
+   {
       int event = eventfd(1, EFD_CLOEXEC);
       struct mali_bo reader, escape;
       if (b->bo_import(k, fd, 65536, 0, &reader) || b->bo_import(k, fd, 65536, 0, &escape)) {

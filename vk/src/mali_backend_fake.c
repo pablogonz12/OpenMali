@@ -70,6 +70,10 @@ fake_probe(struct mali_gpu_info *out)
  * MALI_FAULT_INJECT=n makes the n-th submission fail (device lost). MALI_FAKE_SLOW_US=n delays the
  * signal by n us (a helper thread writes the eventfd) so that waits really block. */
 struct slow_ev;
+struct fake_gate {
+   struct fake_gate *next;
+   int fd;
+};
 struct mali_kdev {
    pthread_mutex_t lock;
    unsigned long submits, fault_at;
@@ -85,6 +89,7 @@ struct mali_kdev {
     * thread per fence could still be returning from usleep() inside the driver .so when the loader dlclose()d it (SEGV at exit, pc in
     * unmapped code). */
    struct slow_ev *slow_q, *slow_tail;
+   struct fake_gate *gates;
    pthread_cond_t slow_cv;
    pthread_t slow_thr;
    bool slow_started, slow_stop;
@@ -94,6 +99,7 @@ struct slow_ev {
    struct slow_ev *next;
    int fd;                 /* dup of the fence eventfd: written then closed by the timer thread */
    uint64_t due_ns;
+   struct fake_gate *gates;
 };
 
 
@@ -105,6 +111,7 @@ struct fake_bo {
    uint32_t flags;
    int kind;                  /* 0 = BO, 1 = tiler heap (no CPU mapping) */
    bool live;
+   bool imported;
    void *cpu;
    uint64_t *phash;           /* per 4 KiB page FNV-1a of what was last dumped */
 };
@@ -258,6 +265,12 @@ fake_device_destroy(struct mali_kdev *k)
       pthread_mutex_unlock(&k->lock);
       pthread_join(k->slow_thr, NULL);
    }
+   while (k->gates) {
+      struct fake_gate *g = k->gates;
+      k->gates = g->next;
+      close(g->fd);
+      free(g);
+   }
    pthread_cond_destroy(&k->slow_cv);
    pthread_mutex_destroy(&k->lock);
    for (unsigned i = 0; i < k->nbos; i++)
@@ -327,6 +340,13 @@ fake_bo_import(struct mali_kdev *k, int fd, size_t size, uint32_t flags, struct 
    if (d < 0)
       return -errno;
    int r = fake_map(k, d, size, flags | MALI_BO_EXPORT, out);
+   if (!r) {
+      pthread_mutex_lock(&k->lock);
+      for (unsigned i = 0; i < k->nbos; i++)
+         if (k->bos[i].live && k->bos[i].va == out->gpu_va)
+            k->bos[i].imported = true;
+      pthread_mutex_unlock(&k->lock);
+   }
    if (r)
       close(d);
    return r;
@@ -402,6 +422,40 @@ now_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static bool
+fake_has_observable_imports(struct mali_kdev *k)
+{
+   const char *v = getenv("MALI_FAKE_OBSERVABLE_IMPORT");
+   bool found = v && !strcmp(v, "1");
+   pthread_mutex_lock(&k->lock);
+   for (unsigned i = 0; i < k->nbos; i++)
+      found |= k->bos[i].live && k->bos[i].imported && k->bos[i].cpu;
+   pthread_mutex_unlock(&k->lock);
+   return found;
+}
+
+static int
+fake_submit_ext_gate(struct mali_kdev *k, int fd)
+{
+   const char *v = getenv("MALI_FAKE_REJECT_EXT_GATE");
+   if (v && !strcmp(v, "1"))
+      return -ENOSYS;
+   struct fake_gate *g = malloc(sizeof(*g));
+   if (!g)
+      return -ENOMEM;
+   g->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+   if (g->fd < 0) {
+      int err = errno;
+      free(g);
+      return -err;
+   }
+   pthread_mutex_lock(&k->lock);
+   g->next = k->gates;
+   k->gates = g;
+   pthread_mutex_unlock(&k->lock);
+   return 0;
+}
+
 static void *
 slow_thread(void *arg)
 {
@@ -415,6 +469,24 @@ slow_thread(void *arg)
          pthread_cond_wait(&k->slow_cv, &k->lock);
          continue;
       }
+      struct fake_gate **p = &e->gates;
+      while (*p) {
+         struct fake_gate *g = *p;
+         struct pollfd pf = {g->fd, POLLIN, 0};
+         if (k->slow_stop || (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN))) {
+            *p = g->next;
+            close(g->fd);
+            free(g);
+         } else {
+            p = &g->next;
+         }
+      }
+      if (e->gates && !k->slow_stop) {
+         uint64_t wake = now_ns() + 10000000ull;
+         struct timespec ts = {(time_t)(wake / 1000000000ull), (long)(wake % 1000000000ull)};
+         pthread_cond_timedwait(&k->slow_cv, &k->lock, &ts);
+         continue;
+      }
       /* Sleep until due, but wake on destroy (slow_stop is rechecked under the lock): then everything left is signalled at once. */
       if (!k->slow_stop && now_ns() < e->due_ns) {
          struct timespec ts = {(time_t)(e->due_ns / 1000000000ull), (long)(e->due_ns % 1000000000ull)};
@@ -424,12 +496,10 @@ slow_thread(void *arg)
       k->slow_q = e->next;
       if (!k->slow_q)
          k->slow_tail = NULL;
-      pthread_mutex_unlock(&k->lock);
       uint64_t one = 1;
       if (write(e->fd, &one, sizeof(one)) < 0) {}
       close(e->fd);
       free(e);
-      pthread_mutex_lock(&k->lock);
    }
    pthread_mutex_unlock(&k->lock);
    return NULL;
@@ -453,6 +523,8 @@ slow_queue(struct mali_kdev *k, int fd, unsigned us)
       }
       k->slow_started = true;
    }
+   e->gates = k->gates;
+   k->gates = NULL;
    if (k->slow_tail)
       k->slow_tail->next = e;
    else
@@ -473,22 +545,24 @@ fake_submit_signal(struct mali_kdev *k, int *fence_fd)
    else
       k->submits++;
    unsigned slow = k->slow_us;
+   bool queued = k->gates || k->slow_q;
    pthread_mutex_unlock(&k->lock);
    if (bad)
       return -EIO;
 
-   int fd = eventfd(slow ? 0 : 1, EFD_CLOEXEC | EFD_NONBLOCK);
+   int fd = eventfd((slow || queued) ? 0 : 1, EFD_CLOEXEC | EFD_NONBLOCK);
    if (fd < 0)
       return -errno;
-   if (slow) {
+   if (slow || queued) {
       int d = dup(fd);
       if (d >= 0 && !slow_queue(k, d, slow)) {
-         uint64_t one = 1;
-         if (write(fd, &one, sizeof(one)) < 0) {}
          close(d);
+         close(fd);
+         return -ENOMEM;
       } else if (d < 0) {
-         uint64_t one = 1;
-         if (write(fd, &one, sizeof(one)) < 0) {}
+         int err = errno;
+         close(fd);
+         return -err;
       }
    }
    *fence_fd = fd;
@@ -590,6 +664,8 @@ const struct mali_backend_ops mali_backend_fake = {
    .bo_export = fake_bo_export,
    .va_cpu = fake_va_cpu,
    .submit_signal = fake_submit_signal,
+   .submit_ext_gate = fake_submit_ext_gate,
+   .has_observable_imports = fake_has_observable_imports,
    .fence_wait = fake_fence_wait,
    .device_lost = fake_device_lost,
    .gpu_timestamp = fake_gpu_timestamp,

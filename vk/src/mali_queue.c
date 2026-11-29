@@ -13,6 +13,7 @@ static bool queue_prof;
 static void queue_prof_init(void) { queue_prof = getenv("MALI_PROF") != NULL; }
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -686,7 +687,7 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
 
    double p0 = prof_now();
    pthread_once(&queue_prof_once, queue_prof_init);
-   unsigned deps_ext = 0, deps_own = 0, deps_already = 0;
+   unsigned deps_ext = 0, deps_own = 0, deps_already = 0, deps_async = 0, deps_fallback = 0;
    double deps_ext_ms = 0, deps_own_ms = 0, deps_max_ms = 0;
    /* CPU-wait dependencies unless the in-order shortcut or the unsafe diagnostic applies.
     * An imported sync_file has fd >= 0 and owner == NULL: mali_sync_import_sync_file
@@ -695,25 +696,54 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    for (uint32_t i = 0; i < submit->wait_count; i++) {
       const struct vk_sync_wait *w = &submit->waits[i];
       bool ext = false, same_queue = false, already = false;
-      if ((queue_prof || mali_present_fence_ok(dev)) &&
+      int gate_fd = -1;
+      if ((queue_prof || dev->async_ext_wait || mali_present_fence_ok(dev)) &&
           w->sync->type == &mali_sync_type) {
          struct mali_sync *ws = container_of(w->sync, struct mali_sync, vk);
          pthread_mutex_lock(&dev->sync_lock);
          ext = ws->fd >= 0 && ws->owner == NULL;
          same_queue = ws->fd >= 0 && ws->owner == vq;
-         if (queue_prof) {
+         if (queue_prof || (ext && dev->async_ext_wait)) {
             already = ws->fd < 0 && ws->signaled;
             if (ws->fd >= 0) {
                struct pollfd pf = { .fd = ws->fd, .events = POLLIN };
                already = poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN);
             }
          }
+         /* Async candidate: a foreign fence that has not signalled yet. Duplicate under the lock so the fd outlives
+          * a concurrent reset of the sync; the kernel takes its own reference to the fence at enqueue. */
+         if (ext && !already && dev->async_ext_wait && be->submit_ext_gate)
+            gate_fd = fcntl(ws->fd, F_DUPFD_CLOEXEC, 0);
          pthread_mutex_unlock(&dev->sync_lock);
       }
       if (queue_prof) {
          deps_ext += ext;
          deps_own += !ext;
          deps_already += already;
+      }
+      /* MALI_ASYNC_EXT_WAIT=1: let the GPU queue wait for the producer instead of this thread (submit_ext_gate,
+       * mali_backend.h). Ordering is kept: this submission's command streams, and everything after them, sit behind
+       * the gate in the ring. What the CPU wait also did was the device->CPU sweep of imports after the fence
+       * (mali_backend_kbase.c kbase_fence_wait); that only matters to an import some CPU reader can observe, so the
+       * async path is taken only while no import is observable (has_observable_imports), i.e. the GPU-only consumer
+       * case (a compositor / X server sampling a client buffer). Anything else, and any failure, takes the CPU wait
+       * below: the wait is never skipped. */
+      if (gate_fd >= 0) {
+         int gr = -ENOTSUP;
+         if (be->has_observable_imports && !be->has_observable_imports(dev->kdev))
+            gr = be->submit_ext_gate(dev->kdev, gate_fd);
+         close(gate_fd);
+         if (gr == 0) {
+            deps_async++;
+            continue;
+         }
+         deps_fallback++;
+         static bool warned;
+         if (!warned) {
+            warned = true;
+            fprintf(stderr, "mali_vk: MALI_ASYNC_EXT_WAIT: CPU-wait fallback (first reason: %d %s)\n", gr,
+                    gr == -ENOTSUP ? "an import is CPU-observable" : strerror(-gr));
+         }
       }
       /* A semaphore signalled by an earlier submission of THIS queue needs no CPU wait: the queue is one in-order
        * CS ring, so everything after it already runs behind that work. Waiting here made vkQueuePresent block
@@ -821,15 +851,15 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          fprintf(stderr, "PROF/submit(avg ms of %u): waits %.3f cmd_submit %.3f host_sync %.3f cmd_build %.3f signal+import %.3f\n", prof_n, prof_acc[0] / prof_n, prof_acc[1] / prof_n, prof_acc[3] / prof_n, prof_acc[4] / prof_n, prof_acc[2] / prof_n);
       }
       static _Thread_local unsigned dep_n;
-      static _Thread_local double dep_waits, dep_ext, dep_own, dep_already, dep_ext_ms, dep_own_ms, dep_max;
+      static _Thread_local double dep_waits, dep_ext, dep_own, dep_already, dep_ext_ms, dep_own_ms, dep_max, dep_async, dep_fallback;
       dep_n++;
       dep_waits += submit->wait_count; dep_ext += deps_ext; dep_own += deps_own; dep_already += deps_already;
-      dep_ext_ms += deps_ext_ms; dep_own_ms += deps_own_ms;
+      dep_ext_ms += deps_ext_ms; dep_own_ms += deps_own_ms; dep_async += deps_async; dep_fallback += deps_fallback;
       if (deps_max_ms > dep_max) dep_max = deps_max_ms;
       if (dep_n % 200 == 0)
-         fprintf(stderr, "PROF/submit_deps submits=%u waits=%.2f ext=%.2f own=%.2f already=%.2f ext_ms=%.3f own_ms=%.3f max_ms=%.3f\n",
+         fprintf(stderr, "PROF/submit_deps submits=%u waits=%.2f ext=%.2f own=%.2f already=%.2f ext_ms=%.3f own_ms=%.3f max_ms=%.3f async=%.2f fallback=%.2f\n",
                  dep_n, dep_waits / dep_n, dep_ext / dep_n, dep_own / dep_n, dep_already / dep_n,
-                 dep_ext_ms / dep_n, dep_own_ms / dep_n, dep_max);
+                 dep_ext_ms / dep_n, dep_own_ms / dep_n, dep_max, dep_async / dep_n, dep_fallback / dep_n);
       static _Thread_local struct mali_cmd_profile total;
       static _Thread_local double total_build;
       static _Thread_local unsigned build_n;

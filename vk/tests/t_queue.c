@@ -585,6 +585,100 @@ test_extwait(void)
    return 1;
 }
 
+struct extgate_test {
+   VkSemaphore sem[2];
+   VkFence fence;
+   unsigned count;
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   bool done;
+   VkResult result;
+};
+
+static void *
+extgate_submit(void *arg)
+{
+   struct extgate_test *t = arg;
+   VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = t->count,
+                      .pWaitSemaphores = t->sem, .pWaitDstStageMask = stages};
+   VkResult r = QueueSubmit(queue, 1, &si, t->fence);
+   pthread_mutex_lock(&t->lock);
+   t->result = r;
+   t->done = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+
+static int
+test_extgate(char which)
+{
+   bool async = which == 'a' || which == 'b';
+   struct extgate_test t = {.count = which == 'b' ? 2 : 1,
+                            .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+   int fd[2];
+   VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+   VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   CHECK(CreateFence(dev, &fi, NULL, &t.fence) == VK_SUCCESS, "fence");
+   for (unsigned i = 0; i < t.count; i++) {
+      fd[i] = eventfd(0, EFD_CLOEXEC);
+      CHECK(fd[i] >= 0, "eventfd");
+      CHECK(CreateSemaphore(dev, &ci, NULL, &t.sem[i]) == VK_SUCCESS, "semaphore");
+      int imported = dup(fd[i]);
+      CHECK(imported >= 0, "dup");
+      VkImportSemaphoreFdInfoKHR ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+         .semaphore = t.sem[i], .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = imported};
+      CHECK(ImportSemaphoreFdKHR(dev, &ii) == VK_SUCCESS, "import");
+   }
+   pthread_t thread;
+   CHECK(!pthread_create(&thread, NULL, extgate_submit, &t), "thread");
+   struct timespec deadline;
+   clock_gettime(CLOCK_REALTIME, &deadline);
+   deadline.tv_nsec += 200000000;
+   if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+   pthread_mutex_lock(&t.lock);
+   while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
+   bool early = t.done;
+   pthread_mutex_unlock(&t.lock);
+   VkFence later = VK_NULL_HANDLE;
+   if (async && early) {
+      CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "fence initially pending");
+      CHECK(CreateFence(dev, &fi, NULL, &later) == VK_SUCCESS, "later fence");
+      VkSubmitInfo empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      CHECK(QueueSubmit(queue, 1, &empty, later) == VK_SUCCESS, "later submit");
+      usleep(50000);
+      CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "fence still pending");
+      CHECK(GetFenceStatus(dev, later) == VK_NOT_READY, "later fence must remain ordered");
+   }
+   uint64_t one = 1;
+   if (t.count == 2) {
+      CHECK(write(fd[1], &one, sizeof(one)) == sizeof(one), "signal second");
+      usleep(50000);
+      CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "first gate still pending");
+      if (later) CHECK(GetFenceStatus(dev, later) == VK_NOT_READY, "later fence still pending");
+   }
+   CHECK(write(fd[0], &one, sizeof(one)) == sizeof(one), "signal first");
+   pthread_join(thread, NULL);
+   CHECK(early == async, "submit early=%d expected=%d", early, async);
+   CHECK(t.result == VK_SUCCESS, "submit result %d", t.result);
+   CHECK(WaitForFences(dev, 1, &t.fence, VK_TRUE, 2000000000ull) == VK_SUCCESS, "fence completion");
+   if (later) {
+      CHECK(WaitForFences(dev, 1, &later, VK_TRUE, 2000000000ull) == VK_SUCCESS, "later fence completion");
+      DestroyFence(dev, later, NULL);
+   }
+   for (unsigned i = 0; i < t.count; i++) {
+      close(fd[i]);
+      DestroySemaphore(dev, t.sem[i], NULL);
+   }
+   DestroyFence(dev, t.fence, NULL);
+   pthread_cond_destroy(&t.cv);
+   pthread_mutex_destroy(&t.lock);
+   printf("{\"test\":\"extgate-%c\",\"ok\":true}\n", which);
+   return 1;
+}
+
 static int
 test_syncfile(void)
 {
@@ -1059,6 +1153,8 @@ main(int argc, char **argv)
    if (ok && CASE_ON("timeline")) ok &= test_timeline(500);
    if (ok && CASE_ON("syncfile")) ok &= test_syncfile();
    if (ok && g_only && !strcmp(g_only, "extwait")) ok &= test_extwait();
+   if (ok && g_only && !strncmp(g_only, "extgate-", 8) && g_only[8] >= 'a' && g_only[8] <= 'e' && !g_only[9])
+      ok &= test_extgate(g_only[8]);
    if (ok && g_only && !strcmp(g_only, "poll0")) ok &= test_poll0();
    if (ok && g_only && !strcmp(g_only, "gpufence")) ok &= test_gpufence();
    if (ok && g_only && !strcmp(g_only, "order")) ok &= test_order(getenv("MALI_PRESENT_FENCE") && atoi(getenv("MALI_PRESENT_FENCE")));

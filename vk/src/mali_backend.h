@@ -98,6 +98,11 @@ struct mali_backend_ops {
    /* One submission whose command stream is only FLUSH_CACHE2(+wait) and a signal of a fresh fence.
     * *fence_fd gets a sync_file that signals when it retires. Serialised by the backend. */
    int (*submit_signal)(struct mali_kdev *kdev, int *fence_fd);
+   /* Optional (NULL = unsupported). Make everything submitted to the queue AFTER this call run only once the foreign
+    * sync_file has signalled, without blocking the caller: the kernel waits for the fence (KCPU FENCE_WAIT) and then
+    * releases a gate the command stream waits on. The caller keeps ownership of fence_fd and may close it on return.
+    * 0 = gated; <0 = nothing was gated, the caller MUST fall back to a CPU wait (never skip the wait). */
+   int (*submit_ext_gate)(struct mali_kdev *kdev, int fence_fd);
    /* Wait for a sync_file: 0 signalled, -ETIMEDOUT, -EIO = GPU fault (device lost). timeout_ms < 0 =
     * forever. Safe to call from several threads. */
    int (*fence_wait)(struct mali_kdev *kdev, int fence_fd, int timeout_ms);
@@ -115,9 +120,13 @@ struct mali_backend_ops {
    void (*bo_wrote)(struct mali_kdev *kdev, struct mali_bo *bo);
    /* The CPU is about to reach this BO through a fresh mapping (vkMapMemory): it may write from now on, so the
     * next CPU->device MEM_SYNC must cover it and a later submit may skip it. */
-   void (*bo_host_touch)(struct mali_kdev *kdev, struct mali_bo *bo);
+   int (*bo_host_touch)(struct mali_kdev *kdev, struct mali_bo *bo);
    /* A bound buffer can be read by CPU index/indirect expansion. Only imports need this conservative pin. */
-   void (*bo_import_buffer_reader)(struct mali_kdev *kdev, struct mali_bo *bo);
+   int (*bo_import_buffer_reader)(struct mali_kdev *kdev, struct mali_bo *bo);
+   /* Snapshot only: whether an imported BO needs the blocking-fence
+    * device->CPU sweep. A false result is NOT permission to skip the sweep:
+    * another thread can map/bind an import immediately after this returns. */
+   bool (*has_observable_imports)(struct mali_kdev *kdev);
    /* The mapping is gone (vkUnmapMemory): the bytes written so far still need the next sync, so the BO stays dirty;
     * only "the CPU can write at any moment" ends here. */
    void (*bo_host_unmap)(struct mali_kdev *kdev, struct mali_bo *bo);
