@@ -692,8 +692,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    struct mali_device *dev = container_of(vq->base.device, struct mali_device, vk);
    const struct mali_backend_ops *be = mali_device_pdev(dev)->backend;
 
-   if (vk_queue_is_lost(vq))
+   if (vk_queue_is_lost(vq)) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue already lost on submit\n");
       return VK_ERROR_DEVICE_LOST;
+   }
    if (vk_queue_submit_has_bind(submit))
       return vk_error(vq, VK_ERROR_FEATURE_NOT_PRESENT); /* sparse: not supported */
 
@@ -786,8 +788,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
                     calls, (double)sum.fence_calls / calls, (double)sum.kb_calls / calls,
                     (double)sum.kb_ns / calls / 1e6, (double)sum.sync_ns / calls / 1e6);
       }
-      if (r != VK_SUCCESS)
+      if (r != VK_SUCCESS) {
+         if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue dependency wait failed: %d\n", r);
          return vk_queue_set_lost(vq, "queue wait failed: %d", r);
+      }
    }
 
    /* Earlier submissions may themselves be behind an async gate, even if
@@ -799,8 +803,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          r = be->fence_wait(dev->kdev, drain_fd, -1);
          close(drain_fd);
       }
-      if (r)
+      if (r) {
+         if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: CPU-read drain failed: %d\n", r);
          return vk_queue_set_lost(vq, "CPU-read gate drain failed: %d", r);
+      }
    }
    double p1 = prof_now();
    if (submit->command_buffer_count && be->host_sync)
@@ -983,8 +989,10 @@ mali_device_check_status(struct vk_device *vk)
 {
    struct mali_device *dev = container_of(vk, struct mali_device, vk);
 
-   if (mali_device_pdev(dev)->backend->device_lost(dev->kdev))
+   if (mali_device_pdev(dev)->backend->device_lost(dev->kdev)) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: device check reports lost\n");
       return VK_ERROR_DEVICE_LOST;
+   }
    return VK_SUCCESS;
 }
 

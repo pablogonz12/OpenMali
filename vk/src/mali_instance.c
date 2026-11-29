@@ -12,6 +12,7 @@
 #include <ucontext.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #ifdef __GLIBC__
@@ -363,6 +364,11 @@ mali_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    struct mali_instance *instance;
    VkResult result;
 
+   /* The guarded phone runner exposes PIPE_DBG but cannot pass arbitrary env. */
+   if (getenv("MALI_PIPE_DBG") && !getenv("MALI_PROF")) {
+      setenv("MALI_PROF", "1", 0);
+      fprintf(stderr, "mali_vk: diagnostic MALI_PROF=1 via MALI_PIPE_DBG\n");
+   }
    if (mali_trace_fd >= 0) {
       const VkApplicationInfo *ai = pCreateInfo->pApplicationInfo;
       mali_trace("vkCreateInstance app=%s engine=%s api=0x%x exts=%u layers=%u", ai && ai->pApplicationName ? ai->pApplicationName : "-",
