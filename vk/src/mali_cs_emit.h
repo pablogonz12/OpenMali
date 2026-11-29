@@ -244,6 +244,7 @@ struct mali_att {
    uint64_t va;                           /* 64-byte aligned */
    uint64_t crc_va;
    uint32_t crc_row_stride;
+   struct mali_crc_snapshot *crc_snapshot;
    uint32_t row_stride;                   /* bytes, multiple of 16 */
    int zs_format;                         /* depth only: 1 D32F, 2 D24X8, 3 D16 (enum kb_zs_format); colour is RGBA8 */
    bool clear;                            /* loadOp CLEAR (false = DONT_CARE, handled as clear to 0; LOAD is rejected by the caller) */

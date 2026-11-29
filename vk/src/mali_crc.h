@@ -4,9 +4,20 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
+#include <pthread.h>
 #include <vulkan/vulkan.h>
 
 bool mali_crc_on(void);
+
+struct mali_crc_snapshot {
+   pthread_mutex_t lock;
+   const uint8_t *payload;
+   uint8_t *snapshot;
+   size_t size;
+   uint32_t width, height, stride;
+   bool have_snap;
+};
 
 /* No runtime users: image ownership and external-memory provenance must be
  * established before this predicate can be used to enable CRC. */

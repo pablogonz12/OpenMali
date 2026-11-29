@@ -29,6 +29,84 @@
 #include "mali_cs_emit.h"
 #include "mali_event.h"
 #include "mali_blend.h"
+#include "mali_crc.h"
+
+struct crc_te_counts {
+   uint64_t compares, tiles16, same16, zero16, tiles32, same32;
+};
+struct crc_te_extent {
+   uint32_t width, height;
+   struct crc_te_counts c;
+   struct crc_te_extent *next;
+};
+static pthread_mutex_t crc_te_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct crc_te_counts crc_te_total;
+static struct crc_te_extent *crc_te_extents;
+
+static void
+crc_te_sample(struct mali_crc_snapshot *s)
+{
+   if (!s)
+      return;
+   pthread_mutex_lock(&s->lock);
+   if (!s->snapshot)
+      s->snapshot = malloc(s->size);
+   if (!s->snapshot) {
+      pthread_mutex_unlock(&s->lock);
+      return;
+   }
+   struct crc_te_counts c = {0};
+   if (s->have_snap) {
+      const unsigned nx = (s->width + 15) / 16, ny = (s->height + 15) / 16;
+      c.compares = 1;
+      for (unsigned y = 0; y < ny; y += 2) {
+         for (unsigned x = 0; x < nx; x += 2) {
+            bool all_same = true;
+            for (unsigned dy = 0; dy < 2 && y + dy < ny; dy++) {
+               for (unsigned dx = 0; dx < 2 && x + dx < nx; dx++) {
+                  size_t off = (size_t)(y + dy) * s->stride + (x + dx) * 8;
+                  uint64_t now, old;
+                  memcpy(&now, s->payload + off, 8);
+                  memcpy(&old, s->snapshot + off, 8);
+                  c.tiles16++;
+                  c.same16 += now == old;
+                  c.zero16 += now == 0;
+                  all_same &= now == old;
+               }
+            }
+            c.tiles32++;
+            c.same32 += all_same;
+         }
+      }
+   }
+   /* Diagnostic only: no GPU wait or synchronization. The preceding job can
+    * still be executing and the GPU can change entries while the CPU reads. */
+   memcpy(s->snapshot, s->payload, s->size);
+   s->have_snap = true;
+   pthread_mutex_unlock(&s->lock);
+   if (!c.compares)
+      return;
+   pthread_mutex_lock(&crc_te_lock);
+#define ADD_CRC_COUNTS(dst) do { \
+   (dst).compares += c.compares; (dst).tiles16 += c.tiles16; (dst).same16 += c.same16; \
+   (dst).zero16 += c.zero16; (dst).tiles32 += c.tiles32; (dst).same32 += c.same32; \
+} while (0)
+   ADD_CRC_COUNTS(crc_te_total);
+   struct crc_te_extent *e = crc_te_extents;
+   while (e && (e->width != s->width || e->height != s->height))
+      e = e->next;
+   if (!e) {
+      e = calloc(1, sizeof *e);
+      if (e) {
+         e->width = s->width; e->height = s->height;
+         e->next = crc_te_extents; crc_te_extents = e;
+      }
+   }
+   if (e)
+      ADD_CRC_COUNTS(e->c);
+#undef ADD_CRC_COUNTS
+   pthread_mutex_unlock(&crc_te_lock);
+}
 
 static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool crc_prof_enabled;
@@ -73,6 +151,32 @@ mali_crc_prof_print(void)
            (unsigned long long)crc_prof_counts[2], (unsigned long long)crc_prof_counts[3],
            (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5]);
    pthread_mutex_unlock(&crc_prof_lock);
+   pthread_mutex_lock(&crc_te_lock);
+   struct crc_te_counts c = crc_te_total;
+   fprintf(stderr, "PROF/crc_te compares=%llu tiles16=%llu same16=%llu zero16=%llu tiles32=%llu same32=%llu\n",
+           (unsigned long long)c.compares, (unsigned long long)c.tiles16, (unsigned long long)c.same16,
+           (unsigned long long)c.zero16, (unsigned long long)c.tiles32, (unsigned long long)c.same32);
+   const struct crc_te_extent *top[6] = {0};
+   for (const struct crc_te_extent *e = crc_te_extents; e; e = e->next) {
+      for (unsigned i = 0; i < 6; i++) {
+         if (!top[i] || e->c.tiles16 > top[i]->c.tiles16) {
+            for (unsigned j = 5; j > i; j--) top[j] = top[j-1];
+            top[i] = e;
+            break;
+         }
+      }
+   }
+   fprintf(stderr, "PROF/crc_te_top");
+   for (unsigned i = 0; i < 6 && top[i]; i++) {
+      c = top[i]->c;
+      fprintf(stderr, " [%ux%u compares=%llu same16_pct=%.2f same32_pct=%.2f zero16_pct=%.2f]",
+              top[i]->width, top[i]->height, (unsigned long long)c.compares,
+              c.tiles16 ? 100.0 * c.same16 / c.tiles16 : 0.0,
+              c.tiles32 ? 100.0 * c.same32 / c.tiles32 : 0.0,
+              c.tiles16 ? 100.0 * c.zero16 / c.tiles16 : 0.0);
+   }
+   fputc('\n', stderr);
+   pthread_mutex_unlock(&crc_te_lock);
 }
 
 /* FAU block size in bytes: the qword count given to the hardware, rounded up to 64 B (V13-NEXT2.md). */
@@ -1344,6 +1448,8 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       E(&c, kb_cs_wait(1u << env->slot));
       E(&c, kb_cs_heap_operation(KB_CS_HEAP_VT_COMPLETED));
    }
+   if (f->colour.crc_snapshot && mali_frame_crc_write(f, d0 != 0))
+      crc_te_sample(f->colour.crc_snapshot);
    emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, d0 != 0);
    if (crc_prof_enabled)
       crc_prof_note(f, d0 != 0);

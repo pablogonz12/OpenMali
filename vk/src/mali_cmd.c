@@ -1275,6 +1275,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    if (ri->colorAttachmentCount == 1) {
       f->colour.crc_va = t.crc_va;
       f->colour.crc_row_stride = t.crc_row_stride;
+      f->colour.crc_snapshot = t.crc_snapshot;
    }
    f->samples = t.samples > 1 ? t.samples : 1;
    f->colour.surface_stride = t.surface_stride;

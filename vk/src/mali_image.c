@@ -462,6 +462,11 @@ mali_DestroyImage(VkDevice _dev, VkImage h, const VkAllocationCallbacks *alloc)
    VK_FROM_HANDLE(mali_device, dev, _dev);
    VK_FROM_HANDLE(mali_image, img, h);
    if (!img) return;
+   if (img->crc_snapshot) {
+      pthread_mutex_destroy(&img->crc_snapshot->lock);
+      free(img->crc_snapshot->snapshot);
+      free(img->crc_snapshot);
+   }
    if (img->crc_have)
       mali_device_pdev(dev)->backend->bo_free(dev->kdev, &img->crc_bo);
    vk_image_destroy(&dev->vk, alloc, &img->vk);
@@ -540,6 +545,22 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
          memset(img->crc_bo.cpu, 0, size);
          img->crc_row_stride = stride;
          img->crc_have = true;
+         const char *prof = getenv("MALI_PROF");
+         if (prof && strcmp(prof, "1") == 0) {
+            struct mali_crc_snapshot *s = calloc(1, sizeof *s);
+            if (s) {
+               if (pthread_mutex_init(&s->lock, NULL) == 0) {
+                  s->payload = (const uint8_t *)img->crc_bo.cpu + 64;
+                  s->size = size - 64;
+                  s->width = v->extent.width;
+                  s->height = v->extent.height;
+                  s->stride = stride;
+                  img->crc_snapshot = s;
+               } else {
+                  free(s);
+               }
+            }
+         }
       }
       img->mem_off = b[i].memoryOffset;
       img->va = mem->bo.gpu_va + b[i].memoryOffset;
