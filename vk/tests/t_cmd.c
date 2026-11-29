@@ -986,6 +986,12 @@ test_crc_default_stream(VkCommandPool pool)
    struct mali_cmd_buffer *m = mali_cmd_buffer_from_vk(vc);
    CHECK(m->nframes == 1, "CRC default test frame");
    struct mali_frame f = m->frames[0];
+   struct mali_crc_state state = {0};
+   pthread_mutex_init(&state.lock, NULL);
+   atomic_init(&state.dead, false);
+   f.colour.crc_va = 0x1234567800ull;
+   f.colour.crc_row_stride = 128;
+   f.colour.crc_state = &state;
    struct mali_hw hw = make_hw();
    uint8_t first[KB_FB_DESC_SIZE_ZS];
    uint64_t ptr[2] = {0, 0};
@@ -998,15 +1004,21 @@ test_crc_default_stream(VkCommandPool pool)
       uint64_t *cs = NULL;
       unsigned n = 0;
       CHECK(!mali_frame_build(&hw, &f, &cs, &n) && g_fbd, "CRC default build %u", k);
-      if (!k) memcpy(first, g_fbd, sizeof first);
-      else CHECK(!memcmp(first, g_fbd, sizeof first), "CRC default emitted FBD bytes differ");
+      if (g_fbd) {
+         uint32_t flags;
+         memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (k ? 0u : (1u << 31)), "CRC metadata flags %u", k);
+         if (!k) memcpy(first, g_fbd, sizeof first);
+         else CHECK(memcmp(first, g_fbd, sizeof first), "CRC metadata changes emitted FBD");
+      }
       for (unsigned i = 0; i < n; i++)
          if ((cs[i] >> 56) == KB_CS_OP_MOVE48 && ((cs[i] >> 48) & 255) == 40)
             ptr[k] = cs[i] & 0xffffffffffffull;
       free(cs);
    }
    F.ar = saved;
-   CHECK(ptr[0] && ptr[0] == ptr[1], "CRC default FBD_POINTER differs");
+   CHECK(ptr[0] && ptr[1] && (ptr[0] & 2u) && !(ptr[1] & 2u), "CRC metadata FBD_POINTER extension");
+   pthread_mutex_destroy(&state.lock);
 }
 
 /* Clear words of the RAW (non-blendable) render targets: the packed pixel replicated like pan_pack_raw (mali_render.c raw_special_words) */
