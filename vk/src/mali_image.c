@@ -12,6 +12,7 @@
 
 #include "util/macros.h"
 #include "vk_alloc.h"
+#include "vk_internal_exts.h"
 #include "vk_log.h"
 #include "vk_util.h"
 
@@ -482,6 +483,8 @@ mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationC
    if (is_bc) img->bc_lay = bc;
    img->lay = lay;
    img->arch = dev_arch(dev);
+   img->crc_wsi = vk_find_struct_const(ci->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
+                  vk_find_struct_const(ci->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
    if (ci->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) img->vk.drm_format_mod = mali_wsi_modifier;   /* M14: linear only */
    *out = mali_image_to_handle(img);
    return VK_SUCCESS;
@@ -567,6 +570,12 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
       if (mali_crc_on() && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
           v->samples == 1 && v->array_layers == 1 && v->mip_levels == 1 &&
           (v->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !v->external_handle_types &&
+          !(v->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
+          /* Host writes to an opaque OPTIMAL image layout are not a Vulkan
+           * image-writing operation. Aliased memory/buffers remain an OPEN GAP. */
+          !(v->create_flags & (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                               VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) &&
+          v->tiling == VK_IMAGE_TILING_OPTIMAL && !img->crc_wsi &&
           !mem->vk.import_handle_type && !mem->vk.export_handle_types && mem->bo.dmabuf_fd < 0 &&
           v->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !img->bc &&
           (img->arch == 10 || img->arch == 11) &&

@@ -14,6 +14,7 @@
 
 #include "mali_cmd.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_bc.h"
@@ -252,6 +253,7 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_snapshot, CRC_DEAD_COPY);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
@@ -295,6 +297,7 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(ci->srcBuffer);
    struct mali_image *img = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(img->crc_snapshot, CRC_DEAD_COPY);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, img);
@@ -593,6 +596,7 @@ mali_meta_blit_views(VkCommandBuffer h, const VkBlitImageInfo2 *ci, VkFormat src
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_snapshot, CRC_DEAD_BLIT);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
@@ -614,6 +618,7 @@ mali_CmdResolveImage2(VkCommandBuffer h, const VkResolveImageInfo2 *ci)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_snapshot, CRC_DEAD_RESOLVE);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
@@ -655,6 +660,7 @@ mali_meta_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout lo,
 {
    CMD(h);
    struct mali_image *img = mali_image_from_handle(image);
+   mali_crc_kill(img->crc_snapshot, CRC_DEAD_CLEAR);
    struct mali_meta_list l = { 0 };
    int err = 0;
    const struct mali_plane_layout *p = mali_image_plane_for_aspect(&img->lay, VK_IMAGE_ASPECT_COLOR_BIT);

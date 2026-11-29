@@ -136,6 +136,18 @@ run(void)
                "CRC BO layout");
       p_DestroyImage(dev, crc_image, NULL);
       CHECK(mali_fake_live_bos(md->kdev) == before, "CRC BO released with image");
+      for (unsigned k = 0; k < 4; k++) {
+         VkImageCreateInfo bad = crc_ci;
+         if (k == 0) bad.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+         if (k == 1) bad.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+         if (k == 2) bad.tiling = VK_IMAGE_TILING_LINEAR;
+         if (k == 3) bad.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+         CHECK(p_CreateImage(dev, &bad, NULL, &crc_image) == VK_SUCCESS, "ineligible image %u", k);
+         CHECK(p_BindImageMemory(dev, crc_image, mem, img_off) == VK_SUCCESS, "bind ineligible %u", k);
+         CHECK(!mali_image_from_handle(crc_image)->crc_have, "CRC ineligible %u", k);
+         p_DestroyImage(dev, crc_image, NULL);
+      }
+      CHECK(mali_fake_live_bos(md->kdev) == before, "ineligible images leaked BO");
    }
    struct mali_memory *mm = mali_memory_from_handle(mem);
    struct mali_buffer *mb = mali_buffer_from_handle(buf);

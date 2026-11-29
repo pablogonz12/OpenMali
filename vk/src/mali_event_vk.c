@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 
 #include "mali_cmd.h"
+#include "mali_crc.h"
 #include "mali_event_vk.h"
 #include "mali_meta.h"
 #include "mali_query.h"
@@ -78,6 +79,7 @@ mali_ResetEvent(VkDevice _dev, VkEvent h)
 VKAPI_ATTR void VKAPI_CALL
 mali_CmdSetEvent2(VkCommandBuffer h, VkEvent ev, const VkDependencyInfo *dep)
 {
+   mali_crc_barriers(dep);
    CMD(h);
    struct mali_op op = { .kind = MALI_OP_AVAIL, .va = mali_event_from_handle(ev)->va, .val = 1 };
    mali_cmd_push_ops(cmd, &op, 1);
@@ -96,6 +98,7 @@ mali_CmdWaitEvents2(VkCommandBuffer h, uint32_t n, const VkEvent *evs, const VkD
 {
    CMD(h);
    for (uint32_t i = 0; i < n; i++) {
+      mali_crc_barriers(deps ? &deps[i] : NULL);
       struct mali_op op = { .kind = MALI_OP_EVENT_WAIT, .va = mali_event_from_handle(evs[i])->va };
       mali_cmd_push_ops(cmd, &op, 1);
    }

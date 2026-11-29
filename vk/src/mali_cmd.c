@@ -1280,6 +1280,8 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
     * to a1_63 and 64 edge pixels at 0. */
    psrc.bytes[0] = t.row_stride * t.height * (t.samples > 1 ? t.samples : 1);
    f->colour.va = t.va;
+   if (g_hw.soft)
+      mali_crc_kill(t.crc_snapshot, CRC_DEAD_SOFT);
    if (ri->colorAttachmentCount == 1) {
       f->colour.crc_va = t.crc_va;
       f->colour.crc_row_stride = t.crc_row_stride;
@@ -1822,6 +1824,11 @@ mali_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout layout, 
    CMD(h);
    struct mali_cmd_target t;
    struct mali_frame f;
+   if (mali_crc_on()) {
+      struct mali_image *clear_img = mali_image_from_handle(image);
+      if (clear_img)
+         mali_crc_kill(clear_img->crc_snapshot, CRC_DEAD_CLEAR);
+   }
    mali_cmd_mark_image_written(cmd, image);   /* M15: GPU-written by this clear */
    /* Fast path (proven in M9): a render-target clear of a whole single-subresource RGBA8 image. Everything else: M12 compute clears. */
    memset(&t, 0, sizeof t);

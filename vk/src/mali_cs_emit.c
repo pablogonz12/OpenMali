@@ -1369,8 +1369,13 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    }
    if (d0 && (rc = build_frame_shader(hw, env, f, tsd, &tls_have, va_tsd, &va_pfd)))
       goto out;
-   /* Frames are built during submit. A record-time killer and descriptor packing
-    * must not race; the captured pointer bit matches the packed descriptor. */
+   /* Frames build in mali_cmd_submit during queue submission, not recording.
+    * This device exposes one queue; Vulkan requires external synchronization
+    * of concurrent submissions to that queue. Secondary replay and reused
+    * command buffers still rebuild their FBD on each submit. A concurrent
+    * record-time killer serializes against packing on this image mutex; the
+    * captured pointer bit matches the packed descriptor. This does not solve
+    * writes through overlapping aliases, which remain an OPEN GAP. */
    struct mali_crc_snapshot *s = f->colour.crc_snapshot;
    if (s) pthread_mutex_lock(&s->lock);
    if (s && !mali_frame_crc_write(f, d0 != 0)) {
