@@ -55,6 +55,94 @@ static int g_fail;
       }                                                                                                                        \
    } while (0)
 
+/* Interpret only the memory operations in a compute CS: the fake backend does
+ * not execute GPU instructions. VAs are synthetic and all accesses checked. */
+struct numwg_mem { void *p[8]; size_t size[8]; unsigned n; uint32_t indirect[3]; };
+static void *
+numwg_alloc(void *user, size_t size, size_t align, uint64_t *va)
+{
+   struct numwg_mem *m = user;
+   (void)align;
+   if (m->n == 8 || size > 65536) return NULL;
+   unsigned i = m->n++;
+   m->p[i] = calloc(1, size);
+   m->size[i] = size;
+   *va = 0x100000 + (uint64_t)i * 0x10000;
+   return m->p[i];
+}
+static void *
+numwg_ptr(struct numwg_mem *m, uint64_t va, size_t size)
+{
+   if (va >= 0x100000 && va < 0x180000) {
+      unsigned i = (va - 0x100000) / 0x10000;
+      size_t off = (va - 0x100000) % 0x10000;
+      if (i < m->n && off <= m->size[i] && size <= m->size[i] - off)
+         return (char *)m->p[i] + off;
+   }
+   if (va == 0x300000 && size <= sizeof m->indirect) return m->indirect;
+   return NULL;
+}
+static void
+test_numwg_stream(void)
+{
+   const uint32_t expected[3] = {7, 11, 19};
+   for (unsigned indirect = 0; indirect < 2; indirect++) {
+      struct numwg_mem m = {0};
+      memcpy(m.indirect, expected, sizeof expected);
+      struct mali_hw hw = {.user = &m, .alloc = numwg_alloc, .env = {.arch = ARCH}};
+      struct mali_compiled cs = {.bin_size = 8, .fau_count = 8, .fau_reserved = 8, .cs_num_workgroups = 1,
+                                 .local_size = {1, 1, 1}, .push_const_bytes = 4};
+      struct mali_frame f = {.compute = true};
+      f.disp.cs = &cs;
+      f.disp.cs_va = 0x400000;
+      memcpy(f.disp.groups, expected, sizeof expected);
+      f.disp.indirect_va = indirect ? 0x300000 : 0;
+      f.disp.push[0] = 0xa5;
+      uint64_t *stream = NULL;
+      unsigned count = 0;
+      int rc = mali_frame_build(&hw, &f, &stream, &count);
+      CHECK(rc == 0, "numwg stream build indirect=%u rc=%d", indirect, rc);
+      uint32_t reg[256] = {0};
+      bool loaded = false, stored = false, load_wait = false, store_wait = false, ran = false;
+      for (unsigned i = 0; !rc && i < count; i++) {
+         uint64_t ins = stream[i];
+         unsigned op = ins >> 56, dst = (ins >> 48) & 255, src = (ins >> 40) & 255;
+         if (op == KB_CS_OP_MOVE32) reg[dst] = (uint32_t)ins;
+         else if (op == KB_CS_OP_MOVE48) {
+            uint64_t v = ins & 0xffffffffffffull;
+            reg[dst] = v; reg[dst + 1] = v >> 32;
+         } else if (op == KB_CS_OP_WAIT && ((ins >> 16) & 1)) {
+            if (stored) store_wait = true;
+            else if (loaded) load_wait = true;
+         } else if (op == KB_CS_OP_LOAD_MULTIPLE || op == KB_CS_OP_STORE_MULTIPLE) {
+            uint64_t va = reg[src] | (uint64_t)reg[src + 1] << 32;
+            if (dst != 37 || ((ins >> 16) & 0xffff) != 7 || (int16_t)ins != 0) continue;
+            uint32_t *p = numwg_ptr(&m, va, sizeof expected);
+            CHECK(p != NULL, "numwg memory op has valid VA");
+            if (!p) continue;
+            if (op == KB_CS_OP_LOAD_MULTIPLE) {
+               memcpy(&reg[dst], p, sizeof expected); loaded = true;
+            } else {
+               CHECK(load_wait, "indirect load waited before FAU store");
+               memcpy(p, &reg[dst], sizeof expected); stored = true;
+            }
+         } else if (op == 4) {
+            uint64_t va = (reg[8] | (uint64_t)reg[9] << 32) & 0x00ffffffffffffffull;
+            uint32_t *p = numwg_ptr(&m, va, 20);
+            CHECK(p && !memcmp(p, expected, sizeof expected), "indirect=%u FAU group counts", indirect);
+            CHECK(p && ((uint8_t *)p)[16] == 0xa5, "indirect=%u push data preserved", indirect);
+            CHECK(!memcmp(&reg[37], expected, sizeof expected), "indirect=%u job counts", indirect);
+            CHECK(!indirect || (loaded && stored && store_wait), "indirect FAU store waited before run");
+            ran = true;
+            break;
+         }
+      }
+      CHECK(ran, "indirect=%u RUN_COMPUTE reached", indirect);
+      free(stream);
+      for (unsigned i = 0; i < m.n; i++) free(m.p[i]);
+   }
+}
+
 #define W 256
 #define H 256
 
@@ -1596,6 +1684,7 @@ int main(int argc, char **argv)
    }
    setenv("MALI_BACKEND", "fake", 1);
    setenv("MALI_FAKE_GPU", ARCH == 13 ? "v13" : ARCH == 10 ? "v10" : "v11", 1);
+   test_numwg_stream();
    test_clear_words();
    test_poly_assemble();
    test_store_op();
