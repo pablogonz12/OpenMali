@@ -1001,6 +1001,14 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
 
 int main(int argc, char **argv)
 {
+   struct mali_frame cpu_read_frames[2] = {0};
+   struct mali_cmd_buffer cpu_read_cmd = {.frames = cpu_read_frames, .nframes = 2};
+   CHECK(!mali_cmd_has_cpu_reads(&cpu_read_cmd), "GPU-only indexed records need no CPU drain");
+   cpu_read_frames[1].any_ind_cpu = true;
+   CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "CPU indirect record needs drain");
+   cpu_read_frames[1].any_ind_cpu = false;
+   cpu_read_frames[0].poly_cpu = true;
+   CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "polygon index assembly needs drain");
    int scene = 1;
    bool extra = false, m13 = false, loadstore = false, ringwrap = false;
    for (int i = 1; i < argc; i++) {

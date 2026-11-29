@@ -525,7 +525,8 @@ struct extwait_test {
    pthread_mutex_t lock;
    pthread_cond_t cv;
    bool done;
-   VkResult result;
+   bool submitted;
+   VkResult result, idle_result;
 };
 
 static void *
@@ -536,9 +537,14 @@ extwait_submit(void *arg)
    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
                        .pWaitSemaphores = &t->semaphore, .pWaitDstStageMask = &stage };
    VkResult r = QueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
-   if (r == VK_SUCCESS) r = QueueWaitIdle(queue);
    pthread_mutex_lock(&t->lock);
    t->result = r;
+   t->submitted = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   VkResult idle = r == VK_SUCCESS ? QueueWaitIdle(queue) : r;
+   pthread_mutex_lock(&t->lock);
+   t->idle_result = idle;
    t->done = true;
    pthread_cond_signal(&t->cv);
    pthread_mutex_unlock(&t->lock);
@@ -568,8 +574,8 @@ test_extwait(void)
    deadline.tv_nsec += 500000000;
    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
    pthread_mutex_lock(&t.lock);
-   while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
-   bool early = t.done;
+   while (!t.submitted && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
+   bool early = t.submitted;
    pthread_mutex_unlock(&t.lock);
    uint64_t one = 1;
    ssize_t wrote = write(fd, &one, sizeof(one));
@@ -579,7 +585,8 @@ test_extwait(void)
    pthread_cond_destroy(&t.cv);
    pthread_mutex_destroy(&t.lock);
    CHECK(wrote == sizeof(one), "signal eventfd");
-   CHECK(t.result == VK_SUCCESS, "submit and idle result %d", t.result);
+   CHECK(t.result == VK_SUCCESS && t.done && t.idle_result == VK_SUCCESS,
+         "submit %d idle %d", t.result, t.idle_result);
    CHECK(!early, "external wait returned early");
    printf("{\"test\":\"extwait\",\"ok\":true}\n");
    return 1;
@@ -618,6 +625,14 @@ test_extgate(char which)
    struct extgate_test t = {.count = which == 'b' ? 2 : 1,
                             .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
    int fd[2];
+   int ack = -1;
+   if (t.count == 2) {
+      ack = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+      CHECK(ack >= 0, "ack eventfd");
+      char value[32];
+      snprintf(value, sizeof(value), "%d", ack);
+      CHECK(!setenv("MALI_FAKE_GATE_ACK_FD", value, 1), "ack env");
+   }
    VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    CHECK(CreateFence(dev, &fi, NULL, &t.fence) == VK_SUCCESS, "fence");
@@ -655,7 +670,11 @@ test_extgate(char which)
    uint64_t one = 1;
    if (t.count == 2) {
       CHECK(write(fd[1], &one, sizeof(one)) == sizeof(one), "signal second");
-      usleep(50000);
+      struct pollfd pf = {ack, POLLIN, 0};
+      CHECK(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLIN), "second gate processed");
+      uint64_t processed;
+      CHECK(read(ack, &processed, sizeof(processed)) == sizeof(processed) && processed == 1,
+            "acknowledge one gate");
       CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "first gate still pending");
       if (later) CHECK(GetFenceStatus(dev, later) == VK_NOT_READY, "later fence still pending");
    }
@@ -667,6 +686,10 @@ test_extgate(char which)
    if (later) {
       CHECK(WaitForFences(dev, 1, &later, VK_TRUE, 2000000000ull) == VK_SUCCESS, "later fence completion");
       DestroyFence(dev, later, NULL);
+   }
+   if (ack >= 0) {
+      unsetenv("MALI_FAKE_GATE_ACK_FD");
+      close(ack);
    }
    for (unsigned i = 0; i < t.count; i++) {
       close(fd[i]);

@@ -633,7 +633,7 @@ kbase_bo_export(struct mali_kdev *k, const struct mali_bo *bo)
 static int
 wait_ring_space(struct mali_kdev *k, size_t bytes)
 {
-   for (int i = 0; i < 200000; i++) { /* ~10 s */
+   for (int i = 0;; i++) { /* ~10 s without a pending external gate */
       if (pthread_mutex_trylock(&k->wait_lock) == 0) {
          struct kb_event ev;
          while (kb_event_read(k->ctx, &ev, 0) > 0)
@@ -645,9 +645,16 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
          return -EIO;
       if (k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size)
          return 0;
+      if (i >= 200000) {
+         uint64_t gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
+         if (gate >= k->gate_target)
+            return -ETIMEDOUT;
+         /* A foreign producer can take arbitrarily long. Keep checking for
+          * faults while preserving backpressure rather than losing device. */
+         i = 0;
+      }
       usleep(50);
    }
-   return -ETIMEDOUT;
 }
 
 static int

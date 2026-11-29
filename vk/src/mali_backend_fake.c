@@ -475,6 +475,12 @@ slow_thread(void *arg)
          struct pollfd pf = {g->fd, POLLIN, 0};
          if (k->slow_stop || (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN))) {
             *p = g->next;
+            /* Optional test eventfd: acknowledge actual gate retirement. */
+            const char *ack = getenv("MALI_FAKE_GATE_ACK_FD");
+            if (!k->slow_stop && ack) {
+               uint64_t one = 1;
+               if (write(atoi(ack), &one, sizeof(one)) < 0) {}
+            }
             close(g->fd);
             free(g);
          } else {

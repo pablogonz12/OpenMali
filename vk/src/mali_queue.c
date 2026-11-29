@@ -689,7 +689,11 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    pthread_once(&queue_prof_once, queue_prof_init);
    unsigned deps_ext = 0, deps_own = 0, deps_already = 0, deps_async = 0, deps_fallback = 0;
    double deps_ext_ms = 0, deps_own_ms = 0, deps_max_ms = 0;
-   /* CPU-wait dependencies unless the in-order shortcut or the unsafe diagnostic applies.
+   bool cpu_reads = false;
+   if (dev->async_ext_wait)
+      for (uint32_t i = 0; i < submit->command_buffer_count; i++)
+         cpu_reads |= mali_cmd_has_cpu_reads(mali_cmd_buffer_from_vk(submit->command_buffers[i]));
+   /* CPU-wait dependencies unless the in-order shortcut applies.
     * An imported sync_file has fd >= 0 and owner == NULL: mali_sync_import_sync_file
     * (mali_sync.c) clears owner; our queue's signal import below sets owner to vq.
     * Non-mali syncs and no-fd states are conservatively treated as own, never skipped. */
@@ -712,7 +716,7 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          }
          /* Async candidate: a foreign fence that has not signalled yet. Duplicate under the lock so the fd outlives
           * a concurrent reset of the sync; the kernel takes its own reference to the fence at enqueue. */
-         if (ext && !already && dev->async_ext_wait && be->submit_ext_gate)
+         if (ext && !already && dev->async_ext_wait && !cpu_reads && be->submit_ext_gate)
             gate_fd = fcntl(ws->fd, F_DUPFD_CLOEXEC, 0);
          pthread_mutex_unlock(&dev->sync_lock);
       }
@@ -774,6 +778,18 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          return vk_queue_set_lost(vq, "queue wait failed: %d", r);
    }
 
+   /* Earlier submissions may themselves be behind an async gate, even if
+    * this submission has no foreign waits. Retire them before CPU reads. */
+   if (cpu_reads) {
+      int drain_fd = -1;
+      int r = be->submit_signal(dev->kdev, &drain_fd);
+      if (!r) {
+         r = be->fence_wait(dev->kdev, drain_fd, -1);
+         close(drain_fd);
+      }
+      if (r)
+         return vk_queue_set_lost(vq, "CPU-read gate drain failed: %d", r);
+   }
    double p1 = prof_now();
    if (submit->command_buffer_count && be->host_sync)
       be->host_sync(dev->kdev);

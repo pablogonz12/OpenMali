@@ -123,6 +123,17 @@ mali_cmd_buffer_from_vk(struct vk_command_buffer *cmd)
    return container_of(cmd, struct mali_cmd_buffer, vk);
 }
 
+/* These records read application data while building the command stream,
+ * rather than in the GPU stream behind its semaphore waits. */
+static inline bool
+mali_cmd_has_cpu_reads(const struct mali_cmd_buffer *cmd)
+{
+   for (unsigned i = 0; i < cmd->nframes; i++)
+      if (cmd->frames[i].any_ind_cpu || cmd->frames[i].poly_cpu)
+         return true;
+   return false;
+}
+
 /* M12/M13 hooks (mali_cmd.c): append a finished frame / an ops frame; ops recorded inside a render pass are deferred until it ends. */
 void mali_cmd_push_frame(struct mali_cmd_buffer *cmd, const struct mali_frame *f);
 /* Same, but a frame recorded while a render pass is open is queued and pushed when the pass ends: transfer work

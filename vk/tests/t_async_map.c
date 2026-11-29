@@ -47,12 +47,12 @@ int main(void)
                      .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
    pthread_t thread;
    if (pthread_create(&thread, NULL, reader, &t)) return 1;
-   struct timespec until;
-   clock_gettime(CLOCK_REALTIME, &until);
-   until.tv_nsec += 300000000;
-   if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+   /* The snapshot is protected by bo_lock and turns true only after the
+    * reader transition. A timeout is failure, not evidence of admission. */
+   bool admitted = false;
+   for (int i = 0; i < 2000 && !(admitted = b->has_observable_imports(k)); i++)
+      usleep(1000);
    pthread_mutex_lock(&t.lock);
-   while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &until) == 0) {}
    bool early = t.done;
    pthread_mutex_unlock(&t.lock);
    /* Once the reader transition has begun, admission must recheck while
@@ -61,7 +61,7 @@ int main(void)
    uint64_t one = 1;
    ssize_t wrote = write(fence, &one, sizeof one);
    pthread_join(thread, NULL);
-   bool pass = !early && rejected == -EBUSY && wrote == sizeof one && !t.rc;
+   bool pass = admitted && !early && rejected == -EBUSY && wrote == sizeof one && !t.rc;
    close(fence);
    close(dma);
    pthread_cond_destroy(&t.cv);
