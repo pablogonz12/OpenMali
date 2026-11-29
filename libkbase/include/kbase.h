@@ -198,7 +198,7 @@ const char *kb_exception_name(unsigned code);
 unsigned long long kb_events_seen(const struct kb_ctx *ctx);
 
 /* ---------------------------------------------------------------- D: sync */
-/* KCPU queue (one per context, created lazily). Commands execute in the kernel in order. */
+/* Default KCPU queue, created lazily. Commands execute in the kernel in order. */
 int kb_kcpu_cqs_wait_gt64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val);   /* wait until *cqs > val (u64) */
 int kb_kcpu_cqs_set64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val, bool add);
 int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd);                      /* new sync_file, signals when prior KCPU commands finish */
@@ -206,6 +206,13 @@ int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd);                
  * this call. Kernel support, fence-error propagation and cancellation are not
  * established by enqueue success; do not use as a safe GPU dependency yet. */
 int kb_kcpu_fence_wait(struct kb_ctx *ctx, int sync_file_fd);
+/* An independent queue for release commands that must not sit behind the
+ * default queue's completion waits. Caller serializes use and destroys it
+ * before closing ctx or freeing any referenced CQS memory. */
+struct kb_kcpu_release_queue { struct kb_ctx *ctx; int id; };
+int kb_kcpu_release_create(struct kb_ctx *ctx, struct kb_kcpu_release_queue *queue);
+int kb_kcpu_release_set64(struct kb_kcpu_release_queue *queue, uint64_t cqs_gpu_va, uint64_t val, bool add);
+void kb_kcpu_release_destroy(struct kb_kcpu_release_queue *queue);
 /* Wait on a sync_file while servicing kbase notifications. 0 = signalled, -ETIMEDOUT, -EIO = group fault seen. */
 int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms);
 /* As above, observing each consumed notification without changing its fatal classification. */

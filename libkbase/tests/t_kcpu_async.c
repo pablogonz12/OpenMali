@@ -101,9 +101,47 @@ done:
 	return 0;
 }
 
+/* A blocked completion queue must not hold up a release on another queue. */
+static int run_independent_release(void)
+{
+	struct kb_ctx *ctx = NULL;
+	struct kb_bo bo = {0};
+	struct kb_kcpu_release_queue release = {0};
+	int fd = -1, completion = -1, rc = 1;
+	if (kb_open(&ctx, NULL) ||
+	    kb_bo_alloc(ctx, KB_CQS_STRIDE, KB_BO_CSF_EVENT | KB_BO_GPU_RD | KB_BO_GPU_WR, &bo))
+		goto done;
+	fd = eventfd(0, EFD_CLOEXEC);
+	if (fd < 0 || kb_kcpu_fence_wait(ctx, fd) ||
+	    kb_kcpu_fence_signal(ctx, &completion) ||
+	    kb_kcpu_release_create(ctx, &release) ||
+	    kb_kcpu_release_set64(&release, bo.gpu_va, 1, false))
+		goto done;
+	struct pollfd p = { completion, POLLIN, 0 };
+	if (wait_value(bo.cpu, 1) || poll(&p, 1, 0) != 0 ||
+	    signal_fd(fd) || poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN))
+		goto done;
+	rc = 0;
+done:
+	/* Wake a blocked default queue before deleting it or freeing its BO. */
+	if (fd >= 0) signal_fd(fd);
+	kb_kcpu_release_destroy(&release);
+	if (completion >= 0) close(completion);
+	if (fd >= 0) close(fd);
+	if (ctx) {
+		if (rc) {
+			kb_close(ctx);
+			return rc;
+		}
+		if (bo.cpu) kb_bo_free(&bo);
+		kb_close(ctx);
+	}
+	return rc;
+}
+
 int main(void)
 {
-	if (run_order(0) || run_order(1) || run_error_model()) return 1;
+	if (run_order(0) || run_order(1) || run_error_model() || run_independent_release()) return 1;
 	struct kb_ctx *ctx = NULL;
 	int fd = eventfd(0, EFD_CLOEXEC);
 	if (fd < 0 || kb_open(&ctx, NULL) || kb_kcpu_fence_wait(ctx, fd)) return 1;
