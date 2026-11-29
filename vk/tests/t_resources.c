@@ -10,6 +10,7 @@
 
 #include "kbase_draw.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_pipeline_layout.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
@@ -123,9 +124,12 @@ run(void)
       VkImage crc_image;
       VkImageCreateInfo crc_ci = ici2;
       crc_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      VkMemoryAllocateInfo cmai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 16384, .memoryTypeIndex = 0};
+      VkDeviceMemory cmem;
+      CHECK(p_AllocateMemory(dev, &cmai, NULL, &cmem) == VK_SUCCESS, "CRC memory");
       unsigned before = mali_fake_live_bos(md->kdev);
       CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "CRC image");
-      CHECK(p_BindImageMemory(dev, crc_image, mem, img_off) == VK_SUCCESS, "bind CRC image");
+      CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind CRC image");
       struct mali_image *crc_img = mali_image_from_handle(crc_image);
       const char *crc_env = getenv("MALI_CRC");
       bool expected = crc_env && (!strcmp(crc_env, "1") || !strcmp(crc_env, "write") || !strcmp(crc_env, "read-unsafe")) && (arch == 10 || arch == 11);
@@ -143,11 +147,34 @@ run(void)
          if (k == 2) bad.tiling = VK_IMAGE_TILING_LINEAR;
          if (k == 3) bad.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
          CHECK(p_CreateImage(dev, &bad, NULL, &crc_image) == VK_SUCCESS, "ineligible image %u", k);
-         CHECK(p_BindImageMemory(dev, crc_image, mem, img_off) == VK_SUCCESS, "bind ineligible %u", k);
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind ineligible %u", k);
          CHECK(!mali_image_from_handle(crc_image)->crc_have, "CRC ineligible %u", k);
          p_DestroyImage(dev, crc_image, NULL);
       }
       CHECK(mali_fake_live_bos(md->kdev) == before, "ineligible images leaked BO");
+      if (expected) {
+         VkBuffer alias;
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "alias buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind buffer first");
+         CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after buffer");
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind overlapping image");
+         CHECK(!mali_image_from_handle(crc_image)->crc_have, "prior overlapping buffer disables CRC");
+         p_DestroyImage(dev, crc_image, NULL);
+         p_DestroyBuffer(dev, alias, NULL);
+         CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image before buffer");
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image first");
+         CHECK(mali_image_from_handle(crc_image)->crc_have, "unaliased image gets CRC");
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "later alias buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind disjoint buffer");
+         CHECK(!atomic_load(&mali_image_from_handle(crc_image)->crc_snapshot->dead), "disjoint buffer keeps CRC");
+         p_DestroyBuffer(dev, alias, NULL);
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "overlap buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind later overlap");
+         CHECK(atomic_load(&mali_image_from_handle(crc_image)->crc_snapshot->dead), "later buffer kills CRC");
+         p_DestroyBuffer(dev, alias, NULL);
+         p_DestroyImage(dev, crc_image, NULL);
+      }
+      p_FreeMemory(dev, cmem, NULL);
    }
    struct mali_memory *mm = mali_memory_from_handle(mem);
    struct mali_buffer *mb = mali_buffer_from_handle(buf);

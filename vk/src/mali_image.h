@@ -113,6 +113,7 @@ struct mali_image {
    struct vk_image vk;
    struct mali_image_layout lay;
    struct mali_memory *mem;
+   struct mali_mem_binding binding;
    uint64_t mem_off;
    uint64_t va;                  /* bound GPU address, 0 when unbound */
    struct mali_bo crc_bo;
@@ -151,6 +152,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(mali_image_view, vk.base, VkImageView, VK_OBJECT_
 struct mali_buffer {
    struct vk_buffer vk;
    struct mali_memory *mem;
+   struct mali_mem_binding binding;
    uint64_t mem_off;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_buffer, vk.base, VkBuffer, VK_OBJECT_TYPE_BUFFER)

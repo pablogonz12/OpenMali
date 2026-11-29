@@ -24,6 +24,41 @@ static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
 static bool crc_enabled;
 static atomic_uint_fast64_t crc_dead_counts[CRC_DEAD_COUNT];
 
+/* Caller holds binding_lock; use subtraction rather than potentially
+ * overflowing offset + size. A previous overlap stays disqualified. */
+void
+mali_binding_add_locked(struct mali_memory *mem, struct mali_mem_binding *b,
+                        uint64_t off, uint64_t size, struct mali_crc_snapshot **image_crc)
+{
+   b->mem = mem;
+   b->offset = off;
+   b->size = size;
+   b->image_crc = image_crc;
+   for (struct mali_mem_binding *p = mem->bindings; p; p = p->next) {
+      bool overlap = off <= p->offset ? p->offset - off < size : off - p->offset < p->size;
+      if (!overlap) continue;
+      b->aliased = p->aliased = true;
+      if (p->image_crc)
+         mali_crc_kill(*p->image_crc, CRC_DEAD_ALIAS);
+   }
+   b->next = mem->bindings;
+   mem->bindings = b;
+}
+
+void
+mali_binding_remove(struct mali_mem_binding *b)
+{
+   struct mali_memory *mem = b->mem;
+   if (!mem) return;
+   pthread_mutex_lock(&mem->binding_lock);
+   struct mali_mem_binding **p = &mem->bindings;
+   while (*p && *p != b) p = &(*p)->next;
+   if (*p) *p = b->next;
+   b->mem = NULL;
+   b->next = NULL;
+   pthread_mutex_unlock(&mem->binding_lock);
+}
+
 void
 mali_crc_kill_locked(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason)
 {
@@ -45,7 +80,7 @@ mali_crc_dead_print(void)
 {
    static const char *const names[CRC_DEAD_COUNT] = {
       "intersect", "partial", "mrt", "subresource", "meta", "copy",
-      "blit", "resolve", "clear", "storage", "soft", "other"
+      "blit", "resolve", "clear", "storage", "soft", "other", "alias"
    };
    fputs("PROF/crc", stderr);
    for (unsigned i = 0; i < CRC_DEAD_COUNT; i++)
@@ -496,6 +531,7 @@ mali_DestroyImage(VkDevice _dev, VkImage h, const VkAllocationCallbacks *alloc)
    VK_FROM_HANDLE(mali_device, dev, _dev);
    VK_FROM_HANDLE(mali_image, img, h);
    if (!img) return;
+   if (img->binding.mem) mali_binding_remove(&img->binding);
    if (img->crc_snapshot) {
       pthread_mutex_destroy(&img->crc_snapshot->lock);
       free(img->crc_snapshot->snapshot);
@@ -562,12 +598,19 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
       }
       if (st && st->pResult) *st->pResult = VK_SUCCESS;
       img->mem = mem;
+      if (mem->binding_tracking) {
+         mali_binding_remove(&img->binding);
+         pthread_mutex_lock(&mem->binding_lock);
+         mali_binding_add_locked(mem, &img->binding, b[i].memoryOffset,
+                                 align_up(img->lay.size, img->lay.alignment), &img->crc_snapshot);
+         if (img->binding.aliased) mali_crc_kill(img->crc_snapshot, CRC_DEAD_ALIAS);
+      }
       const struct vk_image *v = &img->vk;
       uint32_t stride;
       uint64_t size;
       bool fmt = v->format == VK_FORMAT_R8G8B8A8_UNORM || v->format == VK_FORMAT_R8G8B8A8_SRGB ||
                  v->format == VK_FORMAT_B8G8R8A8_UNORM || v->format == VK_FORMAT_B8G8R8A8_SRGB;
-      if (mali_crc_on() && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
+      if (mali_crc_on() && !img->binding.aliased && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
           v->samples == 1 && v->array_layers == 1 && v->mip_levels == 1 &&
           (v->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !v->external_handle_types &&
           !(v->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
@@ -608,6 +651,8 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
             }
          }
       }
+      if (mem->binding_tracking)
+         pthread_mutex_unlock(&mem->binding_lock);
       img->mem_off = b[i].memoryOffset;
       img->va = mem->bo.gpu_va + b[i].memoryOffset;
    }

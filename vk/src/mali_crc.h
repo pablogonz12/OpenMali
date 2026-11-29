@@ -39,7 +39,7 @@ struct mali_crc_snapshot {
 enum mali_crc_dead_reason {
    CRC_DEAD_INTERSECT, CRC_DEAD_PARTIAL, CRC_DEAD_MRT, CRC_DEAD_SUBRESOURCE,
    CRC_DEAD_META, CRC_DEAD_COPY, CRC_DEAD_BLIT, CRC_DEAD_RESOLVE,
-   CRC_DEAD_CLEAR, CRC_DEAD_STORAGE, CRC_DEAD_SOFT, CRC_DEAD_OTHER, CRC_DEAD_COUNT
+   CRC_DEAD_CLEAR, CRC_DEAD_STORAGE, CRC_DEAD_SOFT, CRC_DEAD_OTHER, CRC_DEAD_ALIAS, CRC_DEAD_COUNT
 };
 void mali_crc_kill(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason);
 void mali_crc_kill_locked(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason);
