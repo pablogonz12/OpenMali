@@ -26,6 +26,7 @@
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_query_core.h"
+#include "mali_queue.h"
 #include "mali_descriptor.h"
 #include "vk_buffer.h"
 #include "vk_command_buffer.h"
@@ -1943,6 +1944,26 @@ int main(int argc, char **argv)
                   (int32_t)c->first_vertex == -13 && c->draw_id == 1 &&
                   c->instance_count == 4 && c->first_instance == 15, "indexed multi draw fields");
          }
+         mali_CmdBindIndexBuffer(c2, VK_NULL_HANDLE, 0, VK_INDEX_TYPE_UINT32);
+         mali_CmdDrawIndexed(c2, 3, 1, 0, 2, 0);
+         CHECK(mc->cur.ndraws == 7 && mc->cur.draws[6].indexed &&
+               mc->cur.draws[6].index_va != 0 && mc->cur.draws[6].index_bytes == 0 &&
+               mc->cur.draws[6].index_size == 4, "null index direct record");
+         uint32_t args[] = {3, 1, 0, 0, 0, 1};
+         struct mali_memory mem = {0};
+         mem.bo.cpu = args;
+         struct mali_buffer ib = {0};
+         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof args,
+                                  .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
+         vk_buffer_init(&mali_device_from_handle(dev)->vk, &ib.vk, &bi);
+         ib.vk.size = sizeof args;
+         ib.mem = &mem;
+         VkBuffer bh = mali_buffer_to_handle(&ib);
+         mali_CmdDrawIndexedIndirectCount(c2, bh, 0, bh, 20, 1, 20);
+         CHECK(mc->cur.ndraws == 8 && mc->cur.draws[7].indexed &&
+               mc->cur.draws[7].index_va != 0 && mc->cur.draws[7].index_bytes == 0 &&
+               mc->cur.draws[7].index_size == 4 && mc->cur.draws[7].ind_count,
+               "null index indirect count record");
          mali_CmdEndRendering(c2);
          CHECK(EndCommandBuffer(c2) == VK_SUCCESS, "multi draw end");
       }

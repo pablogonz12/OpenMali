@@ -406,15 +406,17 @@ mali_CmdBindIndexBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkIndex
 {
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(b);
-   if (!buf) {
-      cmd->ib_va = 0;
-      cmd->ib_cpu = NULL;
-      cmd->ib_bytes = 0;
-      cmd->ib_size = 0;
-      return;
-   }
    if (t != VK_INDEX_TYPE_UINT16 && t != VK_INDEX_TYPE_UINT32 && t != VK_INDEX_TYPE_UINT8_KHR) {
       unsupported(cmd, "index type");
+      return;
+   }
+   if (!buf) {
+      /* A bound null index buffer has zero accessible bytes. On CSF the
+       * index bound makes every fetch return zero; the base must be nonzero. */
+      cmd->ib_va = 4096;
+      cmd->ib_cpu = NULL;
+      cmd->ib_bytes = 0;
+      cmd->ib_size = t == VK_INDEX_TYPE_UINT32 ? 4 : t == VK_INDEX_TYPE_UINT16 ? 2 : 1;
       return;
    }
    cmd->ib_va = vk_buffer_address(buf, off);
