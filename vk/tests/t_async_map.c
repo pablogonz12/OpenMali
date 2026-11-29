@@ -13,6 +13,14 @@
 #include "mali_backend.h"
 
 extern const struct mali_backend_ops mali_backend_kbase;
+extern void mali_test_gate_lose_device(struct mali_kdev *k);
+/* Only the fake backend test uses eventfd as a simulated sync_file. */
+int mali_test_gate_status(void *data, int fd)
+{
+   (void)data;
+   uint64_t value;
+   return read(fd, &value, sizeof(value)) == sizeof(value) && value == 1 ? 1 : -EIO;
+}
 struct test {
    const struct mali_backend_ops *be;
    struct mali_kdev *dev;
@@ -96,6 +104,39 @@ static bool test_error_and_destroy(const struct mali_backend_ops *b, const struc
           lost && rejected && pending ? "true" : "false");
    return lost && rejected && pending;
 }
+static bool test_drain_device_loss(const struct mali_backend_ops *b, const struct mali_gpu_info *gi)
+{
+   struct mali_kdev *k = NULL;
+   struct mali_bo source, imp;
+   if (b->device_create(gi, &k) || b->bo_alloc(k, 65536, MALI_BO_EXPORT, &source)) return false;
+   int dma = b->bo_export(k, &source), fence = eventfd(0, EFD_CLOEXEC);
+   if (dma < 0 || fence < 0 || b->bo_import(k, dma, 65536, 0, &imp) ||
+       b->submit_ext_gate(k, fence)) return false;
+   struct test t = { .be = b, .dev = k, .bo = &imp,
+                     .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+   pthread_t thread;
+   if (pthread_create(&thread, NULL, reader, &t)) return false;
+   bool admitted = false, done = false;
+   for (int i = 0; i < 2000 && !(admitted = b->has_observable_imports(k)); i++) usleep(1000);
+   mali_test_gate_lose_device(k);
+   for (int i = 0; i < 2000; i++) {
+      pthread_mutex_lock(&t.lock);
+      done = t.done;
+      pthread_mutex_unlock(&t.lock);
+      if (done) break;
+      usleep(1000);
+   }
+   /* Unblock a broken implementation before joining; it still fails the test. */
+   uint64_t one = 1;
+   if (!done) (void)write(fence, &one, sizeof(one));
+   pthread_join(thread, NULL);
+   bool pass = admitted && done && t.rc == -EIO;
+   close(fence); close(dma);
+   pthread_cond_destroy(&t.cv); pthread_mutex_destroy(&t.lock);
+   b->bo_free(k, &imp); b->bo_free(k, &source); b->device_destroy(k);
+   printf("{\"test\":\"drain_device_loss\",\"pass\":%s}\n", pass ? "true" : "false");
+   return pass;
+}
 int main(void)
 {
    const struct mali_backend_ops *b = &mali_backend_kbase;
@@ -134,5 +175,5 @@ int main(void)
    b->bo_free(k, &source);
    b->device_destroy(k);
    printf("{\"test\":\"async_map_drain\",\"pass\":%s}\n", pass ? "true" : "false");
-   return pass && test_error_and_destroy(b, &gi) ? 0 : 1;
+   return pass && test_error_and_destroy(b, &gi) && test_drain_device_loss(b, &gi) ? 0 : 1;
 }

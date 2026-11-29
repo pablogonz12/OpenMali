@@ -18,6 +18,14 @@ static int release(void *data, uint64_t target)
 	return 0;
 }
 static void lost(void *data) { struct state *s = data; atomic_store(&s->lost, 1); }
+/* eventfd value 1 means success, 2 means a signalled fence with an error. */
+static int fake_status(void *data, int fd)
+{
+	(void)data;
+	uint64_t value;
+	if (read(fd, &value, sizeof(value)) != sizeof(value)) return -1;
+	return value == 1 ? 1 : -EIO;
+}
 static int release_failure(void *data, uint64_t target)
 {
 	(void)data; (void)target;
@@ -38,14 +46,13 @@ int main(void)
 	struct kb_wait_worker *w = NULL;
 	int a = -1, p[2] = {-1, -1};
 	uint64_t one = 1;
-	if (kb_wait_worker_create(&w, release, lost, &s)) return 1;
+	if (kb_wait_worker_create_with_status(&w, release, lost, &s, fake_status)) return 1;
 	a = eventfd(0, EFD_CLOEXEC);
 	if (a < 0 || pipe(p) || kb_wait_worker_submit(w, a, 7) ||
 	    kb_wait_worker_submit(w, p[0], 8)) return 1;
 	if (kb_wait_worker_wait_published(w, 7, 10) != -ETIMEDOUT) return 1;
 	close(p[1]); p[1] = -1;
-	struct timespec nap = {0, 20000000};
-	nanosleep(&nap, NULL);
+	if (kb_wait_worker_wait_started(w, 7, 1000)) return 1;
 	if (atomic_load(&s.releases) || atomic_load(&s.lost)) return 1;
 	if (write(a, &one, sizeof(one)) != sizeof(one) ||
 	    until(&s.lost, 1) || atomic_load(&s.releases) != 1 ||
@@ -54,14 +61,14 @@ int main(void)
 	kb_wait_worker_destroy(w);
 	close(a); close(p[0]);
 	atomic_store(&s.lost, 0);
-	if (kb_wait_worker_create(&w, release, lost, &s)) return 1;
+	if (kb_wait_worker_create_with_status(&w, release, lost, &s, fake_status)) return 1;
 	a = eventfd(0, EFD_CLOEXEC);
 	if (a < 0 || kb_wait_worker_submit(w, a, 9)) return 1;
 	close(a);
 	kb_wait_worker_destroy(w);
 	atomic_store(&s.releases, 0);
 	atomic_store(&s.lost, 0);
-	if (kb_wait_worker_create(&w, release, lost, &s)) return 1;
+	if (kb_wait_worker_create_with_status(&w, release, lost, &s, fake_status)) return 1;
 	a = eventfd(1, EFD_CLOEXEC);
 	if (a < 0 || kb_wait_worker_submit(w, a, 11)) return 1;
 	close(a); /* worker owns its own reference */
@@ -69,12 +76,37 @@ int main(void)
 	    atomic_load(&s.lost) || kb_wait_worker_wait_published(w, 11, 1000)) return 1;
 	kb_wait_worker_destroy(w);
 	atomic_store(&s.lost, 0);
-	if (kb_wait_worker_create(&w, release_failure, lost, &s)) return 1;
+	if (kb_wait_worker_create_with_status(&w, release_failure, lost, &s, fake_status)) return 1;
 	a = eventfd(1, EFD_CLOEXEC);
 	if (a < 0 || kb_wait_worker_submit(w, a, 12)) return 1;
 	close(a);
 	if (until(&s.lost, 1)) return 1;
 	kb_wait_worker_destroy(w);
+	/* Successful fences publish in order; an error cannot release its gate. */
+	atomic_store(&s.releases, 0);
+	atomic_store(&s.lost, 0);
+	if (kb_wait_worker_create_with_status(&w, release, lost, &s, fake_status)) return 1;
+	a = eventfd(1, EFD_CLOEXEC);
+	int b = eventfd(1, EFD_CLOEXEC);
+	if (a < 0 || b < 0 || kb_wait_worker_submit(w, a, 13) ||
+	    kb_wait_worker_wait_published(w, 13, 1000) || atomic_load(&s.target) != 13 ||
+	    kb_wait_worker_submit(w, b, 14) || kb_wait_worker_wait_published(w, 14, 1000) ||
+	    atomic_load(&s.target) != 14 || atomic_load(&s.releases) != 2) return 1;
+	close(a); close(b);
+	a = eventfd(2, EFD_CLOEXEC);
+	if (a < 0 || kb_wait_worker_submit(w, a, 15) || until(&s.lost, 1) ||
+	    atomic_load(&s.releases) != 2 || kb_wait_worker_wait_published(w, 15, 0) != -EIO) return 1;
+	kb_wait_worker_destroy(w);
+	close(a);
+	/* Real ioctl on a readable pipe fails: a non-sync-file is never success. */
+	atomic_store(&s.releases, 0);
+	atomic_store(&s.lost, 0);
+	if (kb_wait_worker_create(&w, release, lost, &s) || pipe(p)) return 1;
+	if (write(p[1], "x", 1) != 1 || kb_wait_worker_submit(w, p[0], 16) ||
+	    until(&s.lost, 1) || atomic_load(&s.releases) ||
+	    kb_wait_worker_wait_published(w, 16, 0) != -EIO) return 1;
+	kb_wait_worker_destroy(w);
+	close(p[0]); close(p[1]);
 	puts("ordered wait worker: ready and delayed success, ordered error, release failure and cancellation passed");
 	return 0;
 }

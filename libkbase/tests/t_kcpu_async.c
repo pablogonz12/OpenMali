@@ -156,6 +156,12 @@ static void gate_loss(void *data)
 	struct gate_test *g = data;
 	atomic_store(&g->lost, 1);
 }
+static int gate_fake_status(void *data, int fd)
+{
+	(void)data;
+	uint64_t value;
+	return read(fd, &value, sizeof(value)) == sizeof(value) && value == 1 ? 1 : -1;
+}
 /* This fake models asynchronous KCPU SET execution, not GPU CS execution.
  * Publication and the observed gate value are intentionally distinct. */
 static int run_gate_worker(void)
@@ -169,7 +175,7 @@ static int run_gate_worker(void)
 	    kb_bo_alloc(ctx, KB_CQS_STRIDE, KB_BO_CSF_EVENT | KB_BO_GPU_RD | KB_BO_GPU_WR, &bo) ||
 	    kb_kcpu_release_create(ctx, &g.queue)) goto done;
 	g.va = bo.gpu_va;
-	if (kb_wait_worker_create(&w, gate_release, gate_loss, &g)) goto done;
+	if (kb_wait_worker_create_with_status(&w, gate_release, gate_loss, &g, gate_fake_status)) goto done;
 	fd = eventfd(0, EFD_CLOEXEC);
 	if (fd < 0 || pipe(p) || kb_wait_worker_submit(w, fd, 1) ||
 	    kb_wait_worker_submit(w, p[0], 2)) goto done;

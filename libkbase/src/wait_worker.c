@@ -5,11 +5,13 @@
 #include "kbase_wait_worker.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,13 +23,21 @@ struct kb_wait_worker {
 	pthread_t thread;
 	int cancel;
 	bool stop, failed;
-	uint64_t published;
+	uint64_t published, started;
 	struct job jobs[MAX_JOBS];
 	unsigned head, count;
 	kb_wait_release_fn release;
 	kb_wait_lost_fn lost;
+	kb_wait_status_fn status;
 	void *data;
 };
+
+static int sync_file_status(void *data, int fd)
+{
+	(void)data;
+	struct sync_file_info info = {0};
+	return ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 ? info.status : -1;
+}
 
 static void *worker_main(void *arg)
 {
@@ -40,14 +50,17 @@ static void *worker_main(void *arg)
 		struct job j = w->jobs[w->head];
 		w->head = (w->head + 1) % MAX_JOBS;
 		w->count--;
+		w->started = j.target;
+		pthread_cond_broadcast(&w->cv);
 		pthread_mutex_unlock(&w->lock);
 		struct pollfd pf[2] = {{j.fd, POLLIN, 0}, {w->cancel, POLLIN, 0}};
 		int r;
 		do { r = poll(pf, 2, -1); } while (r < 0 && errno == EINTR);
-		close(j.fd);
-		if (pf[1].revents) break;
+		if (pf[1].revents) { close(j.fd); break; }
 		bool failed = r <= 0 || (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
 			      !(pf[0].revents & POLLIN);
+		if (!failed) failed = w->status(w->data, j.fd) != 1;
+		close(j.fd);
 		if (!failed) failed = w->release(w->data, j.target) != 0;
 		if (failed) {
 			pthread_mutex_lock(&w->lock);
@@ -68,7 +81,13 @@ static void *worker_main(void *arg)
 int kb_wait_worker_create(struct kb_wait_worker **out, kb_wait_release_fn release,
 			  kb_wait_lost_fn lost, void *data)
 {
-	if (!out || !release || !lost) return -EINVAL;
+	return kb_wait_worker_create_with_status(out, release, lost, data, sync_file_status);
+}
+
+int kb_wait_worker_create_with_status(struct kb_wait_worker **out, kb_wait_release_fn release,
+				      kb_wait_lost_fn lost, void *data, kb_wait_status_fn status)
+{
+	if (!out || !release || !lost || !status) return -EINVAL;
 	*out = NULL;
 	struct kb_wait_worker *w = calloc(1, sizeof(*w));
 	if (!w) return -ENOMEM;
@@ -78,7 +97,7 @@ int kb_wait_worker_create(struct kb_wait_worker **out, kb_wait_release_fn releas
 	if (e) { close(w->cancel); free(w); return -e; }
 	e = pthread_cond_init(&w->cv, NULL);
 	if (e) { pthread_mutex_destroy(&w->lock); close(w->cancel); free(w); return -e; }
-	w->release = release; w->lost = lost; w->data = data;
+	w->release = release; w->lost = lost; w->data = data; w->status = status;
 	e = pthread_create(&w->thread, NULL, worker_main, w);
 	if (e) {
 		pthread_cond_destroy(&w->cv); pthread_mutex_destroy(&w->lock);
@@ -105,7 +124,7 @@ int kb_wait_worker_submit(struct kb_wait_worker *w, int fd, uint64_t target)
 	return r;
 }
 
-int kb_wait_worker_wait_published(struct kb_wait_worker *w, uint64_t target, int timeout_ms)
+static int wait_sequence(struct kb_wait_worker *w, uint64_t target, int timeout_ms, bool started)
 {
 	if (!w) return -EINVAL;
 	struct timespec until;
@@ -120,7 +139,7 @@ int kb_wait_worker_wait_published(struct kb_wait_worker *w, uint64_t target, int
 	}
 	pthread_mutex_lock(&w->lock);
 	int r = 0;
-	while (w->published < target && !w->failed && !w->stop) {
+	while ((started ? w->started : w->published) < target && !w->failed && !w->stop) {
 		int e = timeout_ms < 0 ? pthread_cond_wait(&w->cv, &w->lock) :
 			pthread_cond_timedwait(&w->cv, &w->lock, &until);
 		if (e) { r = -e; break; }
@@ -128,6 +147,16 @@ int kb_wait_worker_wait_published(struct kb_wait_worker *w, uint64_t target, int
 	if (w->failed || w->stop) r = -EIO;
 	pthread_mutex_unlock(&w->lock);
 	return r;
+}
+
+int kb_wait_worker_wait_published(struct kb_wait_worker *w, uint64_t target, int timeout_ms)
+{
+	return wait_sequence(w, target, timeout_ms, false);
+}
+
+int kb_wait_worker_wait_started(struct kb_wait_worker *w, uint64_t target, int timeout_ms)
+{
+	return wait_sequence(w, target, timeout_ms, true);
 }
 
 void kb_wait_worker_destroy(struct kb_wait_worker *w)

@@ -447,6 +447,9 @@ kbase_bo_wrote(struct mali_kdev *k, struct mali_bo *b)
  * before the loop reads the flags or after it cleared them (and leaves the BO dirty for the next submit).
  * Buffer binding also passes the device: another thread can be sweeping the same imported memory. */
 static int kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms);
+#ifdef MALI_TEST_GATE_STATUS
+void mali_test_gate_lose_device(struct mali_kdev *k) { k->lost = true; }
+#endif
 
 static int
 kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
@@ -481,7 +484,13 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
          r = kb_kcpu_fence_signal(k->ctx, &drain_fd);
       pthread_mutex_unlock(&k->submit_lock);
       if (!r && drain_fd >= 0 && k->gate_worker) {
-         r = kb_wait_worker_wait_published(k->gate_worker, drain_gate, -1);
+         do {
+            if (k->lost || kb_queue_faulted(&k->queue)) {
+               r = -EIO;
+               break;
+            }
+            r = kb_wait_worker_wait_published(k->gate_worker, drain_gate, 100);
+         } while (r == -ETIMEDOUT);
          while (!r && __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE),
                                       __ATOMIC_ACQUIRE) < drain_gate) {
             if (k->lost || kb_queue_faulted(&k->queue))
@@ -490,10 +499,10 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
                usleep(1000);
          }
       }
-      if (!r && drain_fd >= 0) {
+      if (!r && drain_fd >= 0)
          r = kbase_fence_wait(k, drain_fd, -1);
+      if (drain_fd >= 0)
          close(drain_fd);
-      }
       if (r) return r;
    }
    if (needs_invalidate) {
@@ -793,7 +802,13 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
       r = kb_kcpu_release_create(k->ctx, &k->gate_release);
       if (r)
          goto out;
+#ifdef MALI_TEST_GATE_STATUS
+      extern int mali_test_gate_status(void *data, int fd);
+      r = kb_wait_worker_create_with_status(&k->gate_worker, gate_release, gate_lost, k,
+                                            mali_test_gate_status);
+#else
       r = kb_wait_worker_create(&k->gate_worker, gate_release, gate_lost, k);
+#endif
       if (r) {
          kb_kcpu_release_destroy(&k->gate_release);
          goto out;
