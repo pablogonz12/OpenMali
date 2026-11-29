@@ -111,6 +111,7 @@ crc_te_sample(struct mali_crc_snapshot *s)
 static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool crc_prof_enabled;
 static uint64_t crc_prof_counts[6];
+static uint64_t crc_prof_reads, crc_prof_noncrc;
 
 __attribute__((constructor))
 static void
@@ -139,6 +140,10 @@ crc_prof_note(const struct mali_frame *f, bool intersect)
    pthread_mutex_lock(&crc_prof_lock);
    crc_prof_counts[0]++;
    crc_prof_counts[reason]++;
+   if (reason == 1 && mali_crc_read_unsafe())
+      crc_prof_reads++;
+   if (reason != 1 && f->colour.crc_va)
+      crc_prof_noncrc++;
    pthread_mutex_unlock(&crc_prof_lock);
 }
 
@@ -146,10 +151,11 @@ void
 mali_crc_prof_print(void)
 {
    pthread_mutex_lock(&crc_prof_lock);
-   fprintf(stderr, "PROF/crc passes=%llu crc_write=%llu no_bo=%llu intersect=%llu partial_area=%llu other=%llu\n",
+   fprintf(stderr, "PROF/crc passes=%llu crc_write=%llu no_bo=%llu intersect=%llu partial_area=%llu other=%llu crc_read=%llu noncrc_pass_on_crc_image=%llu\n",
            (unsigned long long)crc_prof_counts[0], (unsigned long long)crc_prof_counts[1],
            (unsigned long long)crc_prof_counts[2], (unsigned long long)crc_prof_counts[3],
-           (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5]);
+           (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5],
+           (unsigned long long)crc_prof_reads, (unsigned long long)crc_prof_noncrc);
    pthread_mutex_unlock(&crc_prof_lock);
    pthread_mutex_lock(&crc_te_lock);
    struct crc_te_counts c = crc_te_total;

@@ -16,6 +16,7 @@
 
 #include "kbase_fb.h"
 #include "mali_cs_emit.h"
+#include "mali_crc.h"
 #include "mali_rtfmt_tab.h"
 #include <vulkan/vulkan_core.h>
 
@@ -413,11 +414,22 @@ mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, 
    p.arch = env->arch == 13 ? 13 : 0;
    if (mali_frame_crc_write(f, pf_dcds_va != 0)) {
       p.crc_write = 1;
-      p.crc_read = 0;
+      p.crc_read = mali_crc_read_unsafe();
+      if (p.crc_read) {
+         uint64_t hash = 0;
+         if (f->colour.clear) {
+            uint32_t words[4];
+            static const uint64_t primes[4] = { 16381, 16369, 16363, 16361 };
+            mali_rtfmt_clear_words(f->colour.rt, f->colour.clear_color, words);
+            for (unsigned i = 0; i < 4; i++)
+               hash ^= primes[i] * words[i];
+         }
+         p.crc_clear_color = ((1ull << 46) | hash) << 16;
+      }
       p.crc_gpu_va = f->colour.crc_va;
       p.crc_row_stride = f->colour.crc_row_stride;
    }
-   assert(!p.crc_read);
+   assert(!p.crc_read || mali_crc_read_unsafe());
    int rc = kb_fb_pack(out, &p);
    if (rc)
       return rc;

@@ -25,7 +25,7 @@ static void
 crc_init(void)
 {
    const char *e = getenv("MALI_CRC");
-   crc_enabled = e && strcmp(e, "1") == 0;
+   crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "read-unsafe") == 0);
 }
 
 bool

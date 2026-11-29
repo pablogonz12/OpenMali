@@ -90,11 +90,14 @@ int kb_fb_pack(uint8_t *out, const struct kb_fb_params *p)
 	put(f, 12, 16, 2, !zs ? 1 : p->zs_format == KB_ZS_D32F ? 2 : p->zs_format == KB_ZS_D24X8 ? 1 : 0);
 	if (ext) put(f, 12, 21, 1, 1);                           /* Has ZS CRC Extension */
 	if (crc) {
+		if (p->crc_read) put(f, 12, 28, 1, 1);            /* empty tile read, one RT */
 		put(f, 12, 30, 1, p->crc_read);
 		put(f, 12, 31, 1, p->crc_write);
 		/* v10/v11/v13 XML CRC overlay: target 0, row at word 1,
 		 * clear colour zero at words 2..3, checksum address at 4..5. */
 		put(x, 1, 0, 27, p->crc_row_stride);
+		put(x, 2, 0, 32, (uint32_t)p->crc_clear_color);
+		put(x, 3, 0, 32, (uint32_t)(p->crc_clear_color >> 32));
 		put(x, 4, 0, 32, (uint32_t)p->crc_gpu_va);
 		put(x, 5, 0, 32, (uint32_t)(p->crc_gpu_va >> 32));
 	}

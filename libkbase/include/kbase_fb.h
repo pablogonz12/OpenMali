@@ -68,6 +68,7 @@ struct kb_fb_params {
 	 * The extension must be reflected in the fragment framebuffer pointer. */
 	unsigned crc_write, crc_read;
 	uint64_t crc_gpu_va;          /* address of checksum data, after 64-byte header */
+	uint64_t crc_clear_color;
 	uint32_t crc_row_stride;      /* byte stride, 64-byte aligned */
 	unsigned arch;                /* GPU arch major (kb_props()->arch); 0 = assume 11. Layouts below are v11 only: other values
 	                               * (e.g. 13 on Mali-G925) still pack the v11 layout but warn once on stderr. */

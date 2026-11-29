@@ -6,9 +6,18 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 bool mali_crc_on(void);
+
+/* PERF PROBE ONLY: unsafe, lane-only, never merge; stale tiles are possible. */
+static inline bool mali_crc_read_unsafe(void)
+{
+   const char *e = getenv("MALI_CRC");
+   return e && strcmp(e, "read-unsafe") == 0;
+}
 
 struct mali_crc_snapshot {
    pthread_mutex_t lock;
