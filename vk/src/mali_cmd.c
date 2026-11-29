@@ -172,6 +172,10 @@ reset_state(struct mali_cmd_buffer *cmd)
    cmd->in_render = false;
    memset(&cmd->gfx, 0, sizeof cmd->gfx);
    cmd->have_gfx = false;
+   cmd->ib_va = 0;
+   cmd->ib_cpu = NULL;
+   cmd->ib_bytes = cmd->ib_size = 0;
+   cmd->ib_null = false;
    cmd->cs = NULL;
    memset(cmd->push_cs, 0, sizeof cmd->push_cs);
    memset(cmd->vb_va, 0, sizeof cmd->vb_va);
@@ -410,6 +414,7 @@ mali_CmdBindIndexBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkIndex
       unsupported(cmd, "index type");
       return;
    }
+   cmd->ib_null = !buf;
    if (!buf) {
       /* A bound null index buffer has zero accessible bytes. On CSF the
        * index bound makes every fetch return zero; the base must be nonzero. */
@@ -750,6 +755,7 @@ mali_CmdDrawIndexed(VkCommandBuffer h, uint32_t icount, uint32_t inst, uint32_t 
       return;
    }
    sl->indexed = true;
+   sl->index_null = cmd->ib_null;
    sl->index_va = cmd->ib_va;
    sl->index_cpu = cmd->ib_cpu;
    sl->index_bytes = cmd->ib_bytes;
@@ -866,6 +872,7 @@ record_indirect(VkCommandBuffer h, bool indexed, VkBuffer b, VkDeviceSize off, V
    }
    d.indexed = indexed;
    if (indexed) {
+      d.index_null = cmd->ib_null;
       d.index_va = cmd->ib_va;
       d.index_cpu = cmd->ib_cpu;
       d.index_bytes = cmd->ib_bytes;

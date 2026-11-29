@@ -116,6 +116,7 @@ struct mali_cmd_buffer {
    unsigned ndyn;                       /* dynamic buffer descriptors (offset applied), table-0 entry MALI_DYN_BUF_START + i */
    uint32_t dyn_desc[MALI_MAX_DYN][8];
    uint64_t ib_va;       /* bound index buffer, offset applied (0 = none) */
+   bool ib_null;         /* explicitly bound VK_NULL_HANDLE, not an unmapped buffer */
    uint32_t ib_bytes;
    const uint8_t *ib_cpu;   /* CPU view of ib_va (NULL = unmapped) */
    unsigned ib_size;     /* bytes per index */

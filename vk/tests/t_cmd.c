@@ -848,6 +848,42 @@ static struct mali_hw make_hw(void)
 }
 
 static void
+test_null_index_poly(void)
+{
+   struct mali_hw hw = make_hw();
+   for (unsigned mode = 1; mode <= 2; mode++) {
+      struct mali_draw d = {0}, out;
+      d.gfx.vs = &g_vs; d.gfx.fs = &g_fs;
+      d.gfx.poly_mode = mode; d.gfx.poly_prim = 8;
+      d.indexed = true; d.index_null = true; d.index_va = 4096;
+      d.index_size = 4; d.first_index = 7; d.count = 3; d.instance_count = 1;
+      struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                             .has_colour = true, .samples = 1};
+      f.colour.va = F.rt.gpu_va; f.colour.row_stride = W * 4;
+      CHECK(!mali_frame_add_draw(&f, &d), "null poly add");
+      hw_job_begin(&F);
+      uint64_t *cs = NULL; unsigned n = 0;
+      int rc = mali_frame_build(&hw, &f, &cs, &n);
+      CHECK(!rc, "null poly mode %u frame build rc=%d", mode, rc);
+      free(cs);
+      hw_job_begin(&F);
+      rc = mali_poly_lines(&hw, &d, &out);
+      CHECK(!rc && out.count == (mode == 1 ? 6u : 3u), "null poly mode %u rewrite rc=%d", mode, rc);
+      if (!rc) {
+         uint32_t *indices = (uint32_t *)((uint8_t *)F.ar.bo.cpu + (out.index_va - F.ar.bo.gpu_va));
+         for (unsigned i = 0; i < out.count; i++)
+            CHECK(indices[i] == 0, "null poly mode %u index %u = %u", mode, i, indices[i]);
+      }
+      d.index_null = false;
+      CHECK(mali_poly_lines(&hw, &d, &out) == -EINVAL, "unmapped non-null poly mode %u", mode);
+      uint32_t indices[] = {1, 2, 3};
+      d.index_cpu = (const uint8_t *)indices; d.index_bytes = sizeof indices;
+      CHECK(mali_poly_lines(&hw, &d, &out) == -EINVAL, "out of bounds non-null poly mode %u", mode);
+      mali_frame_finish(&f);
+   }
+}
+
+static void
 test_crc_geometry_fault(bool during_pack)
 {
    struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
@@ -1946,7 +1982,7 @@ int main(int argc, char **argv)
          }
          mali_CmdBindIndexBuffer(c2, VK_NULL_HANDLE, 0, VK_INDEX_TYPE_UINT32);
          mali_CmdDrawIndexed(c2, 3, 1, 0, 2, 0);
-         CHECK(mc->cur.ndraws == 7 && mc->cur.draws[6].indexed &&
+         CHECK(mc->cur.ndraws == 7 && mc->cur.draws[6].indexed && mc->cur.draws[6].index_null &&
                mc->cur.draws[6].index_va != 0 && mc->cur.draws[6].index_bytes == 0 &&
                mc->cur.draws[6].index_size == 4, "null index direct record");
          uint32_t args[] = {3, 1, 0, 0, 0, 1};
@@ -1960,7 +1996,7 @@ int main(int argc, char **argv)
          ib.mem = &mem;
          VkBuffer bh = mali_buffer_to_handle(&ib);
          mali_CmdDrawIndexedIndirectCount(c2, bh, 0, bh, 20, 1, 20);
-         CHECK(mc->cur.ndraws == 8 && mc->cur.draws[7].indexed &&
+         CHECK(mc->cur.ndraws == 8 && mc->cur.draws[7].indexed && mc->cur.draws[7].index_null &&
                mc->cur.draws[7].index_va != 0 && mc->cur.draws[7].index_bytes == 0 &&
                mc->cur.draws[7].index_size == 4 && mc->cur.draws[7].ind_count,
                "null index indirect count record");
@@ -2053,6 +2089,8 @@ int main(int argc, char **argv)
       mali_meta_set_dev(NULL);
       printf("{\"test\":\"t_cmd%d\",\"loadstore\":true,\"pass\":%s}\n", ARCH, g_fail ? "false" : "true");
    }
+   if (extra)
+      test_null_index_poly();
    DestroyCommandPool(dev, pool, NULL);
    kb_queue_destroy(&F.q);
    return g_fail ? 1 : 0;
