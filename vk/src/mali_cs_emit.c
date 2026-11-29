@@ -30,11 +30,11 @@
 #include "mali_event.h"
 #include "mali_blend.h"
 
-static pthread_once_t crc_prof_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool crc_prof_enabled;
 static uint64_t crc_prof_counts[6];
 
+__attribute__((constructor))
 static void
 crc_prof_init(void)
 {
@@ -44,8 +44,7 @@ crc_prof_init(void)
 static void
 crc_prof_note(const struct mali_frame *f, bool intersect)
 {
-   pthread_once(&crc_prof_once, crc_prof_init);
-   if (!crc_prof_enabled || !f->has_colour)
+   if (!f->has_colour)
       return;
    unsigned reason;
    if (mali_frame_crc_write(f, intersect))
@@ -1346,7 +1345,8 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       E(&c, kb_cs_heap_operation(KB_CS_HEAP_VT_COMPLETED));
    }
    emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, d0 != 0);
-   crc_prof_note(f, d0 != 0);
+   if (crc_prof_enabled)
+      crc_prof_note(f, d0 != 0);
    if (geometry && !getenv("MALI_NOTF")) {
       M32(&c, R->flush_id, 0);
       E(&c, kb_cs_flush_cache2(1, 1, 0, R->flush_id));
