@@ -1002,7 +1002,7 @@ test_triangle_coverage_flags(void)
       if ((cs[i] >> 56) == KB_CS_OP_MOVE32 && ((cs[i] >> 48) & 255) == 57) {
          uint32_t flags = (uint32_t)cs[i];
          uint32_t want = (1u << 20) | (1u << 22) | (2u << 17);
-         CHECK((flags & want) == want, "triangle coverage/cull flags: 0x%x", flags);
+         CHECK((flags & (want | (3u << 17))) == want, "triangle coverage/cull flags: 0x%x", flags);
          found = true;
       }
    }
