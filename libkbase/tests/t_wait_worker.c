@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _POSIX_C_SOURCE 200809L
 #include "kbase_wait_worker.h"
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,13 +42,15 @@ int main(void)
 	a = eventfd(0, EFD_CLOEXEC);
 	if (a < 0 || pipe(p) || kb_wait_worker_submit(w, a, 7) ||
 	    kb_wait_worker_submit(w, p[0], 8)) return 1;
+	if (kb_wait_worker_wait_published(w, 7, 10) != -ETIMEDOUT) return 1;
 	close(p[1]); p[1] = -1;
 	struct timespec nap = {0, 20000000};
 	nanosleep(&nap, NULL);
 	if (atomic_load(&s.releases) || atomic_load(&s.lost)) return 1;
 	if (write(a, &one, sizeof(one)) != sizeof(one) ||
 	    until(&s.lost, 1) || atomic_load(&s.releases) != 1 ||
-	    atomic_load(&s.target) != 7) return 1;
+	    atomic_load(&s.target) != 7 ||
+	    kb_wait_worker_wait_published(w, 8, 0) != -EIO) return 1;
 	kb_wait_worker_destroy(w);
 	close(a); close(p[0]);
 	atomic_store(&s.lost, 0);
@@ -63,7 +66,7 @@ int main(void)
 	if (a < 0 || kb_wait_worker_submit(w, a, 11)) return 1;
 	close(a); /* worker owns its own reference */
 	if (until(&s.releases, 1) || atomic_load(&s.target) != 11 ||
-	    atomic_load(&s.lost)) return 1;
+	    atomic_load(&s.lost) || kb_wait_worker_wait_published(w, 11, 1000)) return 1;
 	kb_wait_worker_destroy(w);
 	atomic_store(&s.lost, 0);
 	if (kb_wait_worker_create(&w, release_failure, lost, &s)) return 1;

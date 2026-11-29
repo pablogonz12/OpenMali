@@ -12,6 +12,11 @@ int kb_wait_worker_create(struct kb_wait_worker **out, kb_wait_release_fn releas
 			  kb_wait_lost_fn lost, void *data);
 /* Takes its own CLOEXEC duplicate. -ENOSPC means no job was admitted. */
 int kb_wait_worker_submit(struct kb_wait_worker *worker, int fd, uint64_t target);
+/* Wait for all release callbacks through target to return successfully.
+ * This is publication, not proof that an asynchronously enqueued CQS SET
+ * has executed: callers must separately observe the actual gate value.
+ * timeout_ms < 0 waits indefinitely. The caller must keep worker alive. */
+int kb_wait_worker_wait_published(struct kb_wait_worker *worker, uint64_t target, int timeout_ms);
 /* Cancels pending waits, joins the thread and closes all owned descriptors. */
 void kb_wait_worker_destroy(struct kb_wait_worker *worker);
 #endif

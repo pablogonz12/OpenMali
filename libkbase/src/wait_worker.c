@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { MAX_JOBS = 64 };
@@ -20,6 +21,7 @@ struct kb_wait_worker {
 	pthread_t thread;
 	int cancel;
 	bool stop, failed;
+	uint64_t published;
 	struct job jobs[MAX_JOBS];
 	unsigned head, count;
 	kb_wait_release_fn release;
@@ -50,10 +52,15 @@ static void *worker_main(void *arg)
 		if (failed) {
 			pthread_mutex_lock(&w->lock);
 			w->failed = true;
+			pthread_cond_broadcast(&w->cv);
 			pthread_mutex_unlock(&w->lock);
 			w->lost(w->data);
 			break;
 		}
+		pthread_mutex_lock(&w->lock);
+		w->published = j.target;
+		pthread_cond_broadcast(&w->cv);
+		pthread_mutex_unlock(&w->lock);
 	}
 	return NULL;
 }
@@ -91,10 +98,35 @@ int kb_wait_worker_submit(struct kb_wait_worker *w, int fd, uint64_t target)
 	if (!r) {
 		w->jobs[(w->head + w->count) % MAX_JOBS] = (struct job){dupfd, target};
 		w->count++;
-		pthread_cond_signal(&w->cv);
+		pthread_cond_broadcast(&w->cv);
 	}
 	pthread_mutex_unlock(&w->lock);
 	if (r) close(dupfd);
+	return r;
+}
+
+int kb_wait_worker_wait_published(struct kb_wait_worker *w, uint64_t target, int timeout_ms)
+{
+	if (!w) return -EINVAL;
+	struct timespec until;
+	if (timeout_ms >= 0) {
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_sec += timeout_ms / 1000;
+		until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+		if (until.tv_nsec >= 1000000000L) {
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000L;
+		}
+	}
+	pthread_mutex_lock(&w->lock);
+	int r = 0;
+	while (w->published < target && !w->failed && !w->stop) {
+		int e = timeout_ms < 0 ? pthread_cond_wait(&w->cv, &w->lock) :
+			pthread_cond_timedwait(&w->cv, &w->lock, &until);
+		if (e) { r = -e; break; }
+	}
+	if (w->failed || w->stop) r = -EIO;
+	pthread_mutex_unlock(&w->lock);
 	return r;
 }
 
@@ -103,7 +135,7 @@ void kb_wait_worker_destroy(struct kb_wait_worker *w)
 	if (!w) return;
 	pthread_mutex_lock(&w->lock);
 	w->stop = true;
-	pthread_cond_signal(&w->cv);
+	pthread_cond_broadcast(&w->cv);
 	pthread_mutex_unlock(&w->lock);
 	uint64_t one = 1;
 	ssize_t ignored = write(w->cancel, &one, sizeof(one));
