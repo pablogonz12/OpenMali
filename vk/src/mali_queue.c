@@ -818,6 +818,8 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    /* Recorded frames: each is built, submitted and retired in order (mali_cmd_submit -> hw_submit). */
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       VkResult cr = mali_cmd_submit(submit->command_buffers[i]);
+      if (cr != VK_SUCCESS && getenv("MALI_PIPE_DBG"))
+         fprintf(stderr, "mali_vk: mali_cmd_submit returned %d\n", cr);
       if (cr != VK_SUCCESS)
          mali_cmd_profile = NULL;
       if (cr == VK_ERROR_DEVICE_LOST && getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: frame submit lost\n");
@@ -875,8 +877,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
     * semaphore as signal (an app's fence-only submit has no waits, so it is not counted). */
    if (dev->hw && dev->hw->fp.on && submit->command_buffer_count == 0 && submit->wait_count > 0 && submit->signal_count > 0)
       mali_fprof_present(&dev->hw->fp);
-   if (res != VK_SUCCESS)
+   if (res != VK_SUCCESS) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue signal import failed: %d\n", res);
       return vk_queue_set_lost(vq, "queue signal import failed: %d", res); /* GPU work is in flight, its fence is lost */
+   }
    if (queue_prof) {
       double p3 = prof_now();
       pthread_mutex_lock(&pixels_lock);

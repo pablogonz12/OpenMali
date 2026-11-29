@@ -1944,6 +1944,9 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       if (ind)
          free(fr.draws);
       if (rc) {
+         if (getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: frame build refused: frame=%u/%u rc=%d draws=%u ops=%u\n",
+                    i, cmd->nframes, rc, cmd->frames[i].ndraws, cmd->frames[i].nops);
          if (rc == -ENOMEM)
             res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          else if (rc == -ENOTSUP || rc == -EINVAL)
