@@ -306,8 +306,16 @@ mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_
    const unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx), h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
    const unsigned z0 = d->type == VK_IMAGE_TYPE_3D ? minify(d->extent.depth, v->base_level) : 1;
    unsigned swz = 0x688;   /* identity RGBA */
-   if (!v->storage)
-      swz = swz_sel(v->swizzle.r, 0) | (swz_sel(v->swizzle.g, 1) << 3) | (swz_sel(v->swizzle.b, 2) << 6) | (swz_sel(v->swizzle.a, 3) << 9);
+   if (!v->storage) {
+      unsigned sel[4] = { swz_sel(v->swizzle.r, 0), swz_sel(v->swizzle.g, 1),
+                          swz_sel(v->swizzle.b, 2), swz_sel(v->swizzle.a, 3) };
+      if (v->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         const unsigned expand[4] = { 0, 4, 4, 5 };
+         for (unsigned i = 0; i < 4; i++)
+            if (sel[i] < 4) sel[i] = expand[sel[i]];
+      }
+      swz = sel[0] | (sel[1] << 3) | (sel[2] << 6) | (sel[3] << 9);
+   }
    const bool interleave = d->tiled || vf.compressed;
    tex->w[0] = 2u | (dim << 4) | (hw << 10);
    tex->w[1] = (w0 - 1) | ((h0 - 1) << 16);
