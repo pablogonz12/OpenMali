@@ -27,6 +27,7 @@
 #include "kbase_fb.h"
 #include "kbase_samples.h"
 #include "mali_cs_emit.h"
+#include "mali_earlyzs.h"
 #include "mali_event.h"
 #include "mali_blend.h"
 #include "mali_crc.h"
@@ -755,14 +756,29 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
       return;
    }
    unsigned pk = ((g->depth_test && f->has_zs) || (f->has_st && d->fx.set && d->fx.st_test)) ? 0 : 2;
-   struct kb_dcd_opts dop = { pk, 0, 1, 1, 1 };
+   const struct mali_compiled *fs = g->fs;
+   const struct mali_st_face *sf = &d->fx.st_f, *sb = &d->fx.st_b;
+   bool st_write = f->has_st && d->fx.set && d->fx.st_test &&
+      ((sf->wmask && (sf->fail || sf->dfail || sf->pass)) ||
+       (sb->wmask && (sb->fail || sb->dfail || sb->pass)));
+   struct mali_earlyzs_result zs = mali_earlyzs_decide((struct mali_earlyzs_input){
+      .writes_zs = fs && (fs->fs_writes_depth || fs->fs_writes_stencil),
+      .discard = fs && fs->fs_can_discard,
+      .writes_coverage = fs && fs->fs_writes_coverage,
+      .alpha_to_coverage = g->alpha_to_coverage,
+      .early_tests = fs && fs->fs_early_fragment_tests,
+      .side_effects = fs && fs->writes_global,
+      .zs_write_or_query = (f->has_zs && g->depth_test && g->depth_write) || st_write || d->occ_va,
+      .tests_always_pass = pk == 2,
+   });
+   struct kb_dcd_opts dop = { zs.kill, zs.update, 1, 1, 1 };
    /* a Z/S-only fragment shader (gl_FragDepth / stencil export, no colour output): no render target is written (panvk rt_written = 0: DCD render-target and write masks, blend count) */
    const bool nort = !f->has_colour || (g->fs && (g->fs->fs_writes_depth || g->fs->fs_writes_stencil) && !g->fs->fs_writes_colour);   /* no colour attachment: the colour output has no render target (panvk rt_written = 0) */
    if (g->fs && (g->fs->fs_writes_depth || g->fs->fs_writes_stencil)) {
-      dop.pixel_kill = 3;   /* the fragment shader produces Z/S: the test and the update both run late (panvk: force late for shader-written depth) */
-      dop.zs_update = 3;
       dop.allow_fpk = 0;
    }
+   if (fs && (fs->fs_can_discard || fs->fs_writes_coverage || fs->writes_global))
+      dop.allow_fpk = 0;
    /* stencil-only pass (no colour attachment): the stencil update is the draw's only visible effect; forward pixel kill would drop the fragment on a depth fail before the stencil dfail op runs */
    if (!f->has_colour && f->has_st && d->fx.set && d->fx.st_test)
       dop.allow_fpk = 0;

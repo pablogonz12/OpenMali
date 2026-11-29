@@ -569,6 +569,8 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
          return false;
       d->pipe = bp;
       bp->gfx = cmd->gfx;
+      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))
+         bp->gfx.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
       if (xfb_off) {   /* no range open: the non-XFB program (mali_pipeline.c), so nothing is stored */
          bp->gfx.vs = bp->gfx.vs_plain;
          bp->gfx.vs_va = bp->gfx.vs_plain_va;

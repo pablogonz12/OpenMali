@@ -799,6 +799,7 @@ do_compile(const struct mali_compile_opts *o, unsigned fau_reserved, unsigned pu
    out->writes_global = info.writes_global;
    if (stage == MESA_SHADER_FRAGMENT) {
       out->fs_can_discard = info.fs.can_discard;
+      out->fs_writes_coverage = info.fs.writes_coverage;
       out->fs_writes_depth = info.fs.writes_depth;
       out->fs_writes_stencil = info.fs.writes_stencil;
       out->fs_writes_colour = (info.outputs_written >> 4 /* FRAG_RESULT_DATA0 */) & 0xff ? 1 : 0;
