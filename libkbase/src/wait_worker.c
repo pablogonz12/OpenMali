@@ -23,7 +23,7 @@ struct kb_wait_worker {
 	pthread_t thread;
 	int cancel;
 	bool stop, failed;
-	uint64_t published, started;
+	uint64_t published, started, error_count;
 	struct job jobs[MAX_JOBS];
 	unsigned head, count;
 	kb_wait_release_fn release;
@@ -32,11 +32,13 @@ struct kb_wait_worker {
 	void *data;
 };
 
-static int sync_file_status(void *data, int fd)
+static int sync_file_status(void *data, int fd, int *status)
 {
 	(void)data;
 	struct sync_file_info info = {0};
-	return ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 ? info.status : -1;
+	if (ioctl(fd, SYNC_IOC_FILE_INFO, &info)) return -1;
+	*status = info.status;
+	return 0;
 }
 
 static void *worker_main(void *arg)
@@ -59,7 +61,12 @@ static void *worker_main(void *arg)
 		if (pf[1].revents) { close(j.fd); break; }
 		bool failed = r <= 0 || (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
 			      !(pf[0].revents & POLLIN);
-		if (!failed) failed = w->status(w->data, j.fd) != 1;
+		int status;
+		if (!failed && !w->status(w->data, j.fd, &status) && status < 0) {
+			pthread_mutex_lock(&w->lock);
+			w->error_count++;
+			pthread_mutex_unlock(&w->lock);
+		}
 		close(j.fd);
 		if (!failed) failed = w->release(w->data, j.target) != 0;
 		if (failed) {
@@ -157,6 +164,15 @@ int kb_wait_worker_wait_published(struct kb_wait_worker *w, uint64_t target, int
 int kb_wait_worker_wait_started(struct kb_wait_worker *w, uint64_t target, int timeout_ms)
 {
 	return wait_sequence(w, target, timeout_ms, true);
+}
+
+uint64_t kb_wait_worker_error_count(struct kb_wait_worker *w)
+{
+	if (!w) return 0;
+	pthread_mutex_lock(&w->lock);
+	uint64_t count = w->error_count;
+	pthread_mutex_unlock(&w->lock);
+	return count;
 }
 
 void kb_wait_worker_destroy(struct kb_wait_worker *w)

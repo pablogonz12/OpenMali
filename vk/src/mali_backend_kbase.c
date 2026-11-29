@@ -803,7 +803,7 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
       if (r)
          goto out;
 #ifdef MALI_TEST_GATE_STATUS
-      extern int mali_test_gate_status(void *data, int fd);
+      extern int mali_test_gate_status(void *data, int fd, int *status);
       r = kb_wait_worker_create_with_status(&k->gate_worker, gate_release, gate_lost, k,
                                             mali_test_gate_status);
 #else

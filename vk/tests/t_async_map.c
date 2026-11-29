@@ -15,11 +15,13 @@
 extern const struct mali_backend_ops mali_backend_kbase;
 extern void mali_test_gate_lose_device(struct mali_kdev *k);
 /* Only the fake backend test uses eventfd as a simulated sync_file. */
-int mali_test_gate_status(void *data, int fd)
+int mali_test_gate_status(void *data, int fd, int *status)
 {
    (void)data;
    uint64_t value;
-   return read(fd, &value, sizeof(value)) == sizeof(value) && value == 1 ? 1 : -EIO;
+   if (read(fd, &value, sizeof(value)) != sizeof(value)) return -EIO;
+   *status = value == 1 ? 1 : -EIO;
+   return 0;
 }
 struct test {
    const struct mali_backend_ops *be;

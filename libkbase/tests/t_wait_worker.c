@@ -19,12 +19,13 @@ static int release(void *data, uint64_t target)
 }
 static void lost(void *data) { struct state *s = data; atomic_store(&s->lost, 1); }
 /* eventfd value 1 means success, 2 means a signalled fence with an error. */
-static int fake_status(void *data, int fd)
+static int fake_status(void *data, int fd, int *status)
 {
 	(void)data;
 	uint64_t value;
 	if (read(fd, &value, sizeof(value)) != sizeof(value)) return -1;
-	return value == 1 ? 1 : -EIO;
+	*status = value == 1 ? 1 : -EIO;
+	return 0;
 }
 static int release_failure(void *data, uint64_t target)
 {
@@ -82,7 +83,7 @@ int main(void)
 	close(a);
 	if (until(&s.lost, 1)) return 1;
 	kb_wait_worker_destroy(w);
-	/* Successful fences publish in order; an error cannot release its gate. */
+	/* Successful and errored fences both publish in order; count the error. */
 	atomic_store(&s.releases, 0);
 	atomic_store(&s.lost, 0);
 	if (kb_wait_worker_create_with_status(&w, release, lost, &s, fake_status)) return 1;
@@ -94,19 +95,30 @@ int main(void)
 	    atomic_load(&s.target) != 14 || atomic_load(&s.releases) != 2) return 1;
 	close(a); close(b);
 	a = eventfd(2, EFD_CLOEXEC);
-	if (a < 0 || kb_wait_worker_submit(w, a, 15) || until(&s.lost, 1) ||
-	    atomic_load(&s.releases) != 2 || kb_wait_worker_wait_published(w, 15, 0) != -EIO) return 1;
+	if (a < 0 || kb_wait_worker_submit(w, a, 15) ||
+	    kb_wait_worker_wait_published(w, 15, 1000) || atomic_load(&s.lost) ||
+	    atomic_load(&s.releases) != 3 || atomic_load(&s.target) != 15 ||
+	    kb_wait_worker_error_count(w) != 1) return 1;
 	kb_wait_worker_destroy(w);
 	close(a);
-	/* Real ioctl on a readable pipe fails: a non-sync-file is never success. */
+	/* Real ioctl on a readable pipe fails: retain poll-readiness semantics. */
 	atomic_store(&s.releases, 0);
 	atomic_store(&s.lost, 0);
 	if (kb_wait_worker_create(&w, release, lost, &s) || pipe(p)) return 1;
 	if (write(p[1], "x", 1) != 1 || kb_wait_worker_submit(w, p[0], 16) ||
-	    until(&s.lost, 1) || atomic_load(&s.releases) ||
-	    kb_wait_worker_wait_published(w, 16, 0) != -EIO) return 1;
+	    kb_wait_worker_wait_published(w, 16, 1000) || atomic_load(&s.lost) ||
+	    atomic_load(&s.releases) != 1 || kb_wait_worker_error_count(w)) return 1;
 	kb_wait_worker_destroy(w);
 	close(p[0]); close(p[1]);
+	/* A pipe write end with no reader reports POLLERR and must lose. */
+	atomic_store(&s.releases, 0);
+	atomic_store(&s.lost, 0);
+	if (kb_wait_worker_create(&w, release, lost, &s) || pipe(p)) return 1;
+	close(p[0]);
+	if (kb_wait_worker_submit(w, p[1], 17) || until(&s.lost, 1) ||
+	    atomic_load(&s.releases) || kb_wait_worker_wait_published(w, 17, 0) != -EIO) return 1;
+	kb_wait_worker_destroy(w);
+	close(p[1]);
 	puts("ordered wait worker: ready and delayed success, ordered error, release failure and cancellation passed");
 	return 0;
 }

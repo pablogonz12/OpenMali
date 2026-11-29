@@ -156,11 +156,13 @@ static void gate_loss(void *data)
 	struct gate_test *g = data;
 	atomic_store(&g->lost, 1);
 }
-static int gate_fake_status(void *data, int fd)
+static int gate_fake_status(void *data, int fd, int *status)
 {
 	(void)data;
 	uint64_t value;
-	return read(fd, &value, sizeof(value)) == sizeof(value) && value == 1 ? 1 : -1;
+	if (read(fd, &value, sizeof(value)) != sizeof(value)) return -1;
+	*status = value == 1 ? 1 : -1;
+	return 0;
 }
 /* This fake models asynchronous KCPU SET execution, not GPU CS execution.
  * Publication and the observed gate value are intentionally distinct. */
