@@ -610,7 +610,7 @@ test_crc_wiring(VkCommandPool pool, const char *route)
    if (log && saved >= 0) {
       fflush(stderr); dup2(fileno(log), STDERR_FILENO); mali_crc_dead_print();
       fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
-      rewind(log); char line[1024] = {0}; (void)fgets(line, sizeof line, log);
+      rewind(log); char line[1024] = {0}; if (!fgets(line, sizeof line, log)) line[0] = '\0';
       CHECK(strstr(line, !strcmp(route, "mrt") ? "dead_by_mrt=1" : "dead_by_mrt=0"), "wiring counter %s", line);
       CHECK(strstr(line, !strcmp(route, "clear") ? "dead_by_clear=1" : "dead_by_clear=0"), "wiring counter %s", line);
       if (transfer) {
@@ -951,7 +951,7 @@ test_crc_build_kill(const char *route)
       fflush(stderr); dup2(fileno(log), STDERR_FILENO);
       mali_crc_dead_print();
       fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
-      rewind(log); char line[1024] = {0}; (void)fgets(line, sizeof line, log);
+      rewind(log); char line[1024] = {0}; if (!fgets(line, sizeof line, log)) line[0] = '\0';
       char expected[64]; snprintf(expected, sizeof expected, "dead_by_%s=1", route);
       CHECK(strstr(line, expected), "%s counter: %s", route, line);
       fclose(log);

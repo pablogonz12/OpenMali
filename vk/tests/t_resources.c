@@ -237,7 +237,7 @@ run(void)
          if (counter && saved >= 0) {
             fflush(stderr); dup2(fileno(counter), STDERR_FILENO); mali_crc_dead_print();
             fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
-            rewind(counter); char line[1024] = {0}; (void)fgets(line, sizeof line, counter);
+            rewind(counter); char line[1024] = {0}; if (!fgets(line, sizeof line, counter)) line[0] = '\0';
             CHECK(strstr(line, "dead_by_alias=1"), "one alias death: %s", line);
             fclose(counter);
          }
