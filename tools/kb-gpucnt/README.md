@@ -1,7 +1,14 @@
 # kb-gpucnt (experimental)
 
-Not yet validated on Mali-G615. Do not use its
-clock-shaped output as GPU frequency: it currently uses GPU active cycles.
+Validated on a Mali-G615 phone: exit 0 and 289 samples per 58 s run.
+GPU active, fragment, tiler, non-fragment, MCU, any-active, queue utilisations,
+IRQ, pixels, tiles, fragment jobs, primitives and bus-byte counters were present.
+Non-fragment, binning and main queue active counters were missing.
+New raster, ZS, FPK, shader-thread, transaction-elimination and bus-stall
+counters are queried where supported and reported in `CNT_MISSING` otherwise;
+their availability and values have not yet been checked on the phone.
+
+Do not use its clock-shaped output as GPU frequency: it uses GPU active cycles.
 Percent of wall time cannot be obtained from cycles and wall time alone without
 an independent GPU frequency measurement. Sampler output semantics, precise
 counter mapping and reader contention require verification before deployment.
