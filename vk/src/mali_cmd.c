@@ -172,6 +172,10 @@ reset_state(struct mali_cmd_buffer *cmd)
    cmd->in_render = false;
    memset(&cmd->gfx, 0, sizeof cmd->gfx);
    cmd->have_gfx = false;
+   cmd->ib_va = 0;
+   cmd->ib_cpu = NULL;
+   cmd->ib_bytes = cmd->ib_size = 0;
+   cmd->ib_null = false;
    cmd->cs = NULL;
    memset(cmd->push_cs, 0, sizeof cmd->push_cs);
    memset(cmd->vb_va, 0, sizeof cmd->vb_va);
@@ -406,15 +410,18 @@ mali_CmdBindIndexBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkIndex
 {
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(b);
-   if (!buf) {
-      cmd->ib_va = 0;
-      cmd->ib_cpu = NULL;
-      cmd->ib_bytes = 0;
-      cmd->ib_size = 0;
-      return;
-   }
    if (t != VK_INDEX_TYPE_UINT16 && t != VK_INDEX_TYPE_UINT32 && t != VK_INDEX_TYPE_UINT8_KHR) {
       unsupported(cmd, "index type");
+      return;
+   }
+   cmd->ib_null = !buf;
+   if (!buf) {
+      /* A bound null index buffer has zero accessible bytes. On CSF the
+       * index bound makes every fetch return zero; the base must be nonzero. */
+      cmd->ib_va = 4096;
+      cmd->ib_cpu = NULL;
+      cmd->ib_bytes = 0;
+      cmd->ib_size = t == VK_INDEX_TYPE_UINT32 ? 4 : t == VK_INDEX_TYPE_UINT16 ? 2 : 1;
       return;
    }
    cmd->ib_va = vk_buffer_address(buf, off);
@@ -748,6 +755,7 @@ mali_CmdDrawIndexed(VkCommandBuffer h, uint32_t icount, uint32_t inst, uint32_t 
       return;
    }
    sl->indexed = true;
+   sl->index_null = cmd->ib_null;
    sl->index_va = cmd->ib_va;
    sl->index_cpu = cmd->ib_cpu;
    sl->index_bytes = cmd->ib_bytes;
@@ -755,6 +763,36 @@ mali_CmdDrawIndexed(VkCommandBuffer h, uint32_t icount, uint32_t inst, uint32_t 
    sl->first_index = first;
    cmd->cur.ndraws++;
    mali_frame_note_rec(&cmd->cur, sl);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdDrawMultiEXT(VkCommandBuffer h, uint32_t n, const VkMultiDrawInfoEXT *info,
+                     uint32_t instances, uint32_t first_instance, uint32_t stride)
+{
+   CMD(h);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawInfoEXT *d = (const void *)((const uint8_t *)info + (size_t)i * stride);
+      unsigned before = cmd->cur.ndraws;
+      mali_CmdDraw(h, d->vertexCount, instances, d->firstVertex, first_instance);
+      if (cmd->cur.ndraws != before)
+         cmd->cur.draws[before].draw_id = i;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdDrawMultiIndexedEXT(VkCommandBuffer h, uint32_t n, const VkMultiDrawIndexedInfoEXT *info,
+                            uint32_t instances, uint32_t first_instance, uint32_t stride,
+                            const int32_t *vertex_offset)
+{
+   CMD(h);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawIndexedInfoEXT *d = (const void *)((const uint8_t *)info + (size_t)i * stride);
+      unsigned before = cmd->cur.ndraws;
+      mali_CmdDrawIndexed(h, d->indexCount, instances, d->firstIndex,
+                          vertex_offset ? *vertex_offset : d->vertexOffset, first_instance);
+      if (cmd->cur.ndraws != before)
+         cmd->cur.draws[before].draw_id = i;
+   }
 }
 
 /* Indirect draws: the command array is either read through the CPU mapping when the frame is submitted (frames are serialised,
@@ -834,6 +872,7 @@ record_indirect(VkCommandBuffer h, bool indexed, VkBuffer b, VkDeviceSize off, V
    }
    d.indexed = indexed;
    if (indexed) {
+      d.index_null = cmd->ib_null;
       d.index_va = cmd->ib_va;
       d.index_cpu = cmd->ib_cpu;
       d.index_bytes = cmd->ib_bytes;
