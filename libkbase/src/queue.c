@@ -276,8 +276,6 @@ int kb_event_read(struct kb_ctx *ctx, struct kb_event *ev, int timeout_ms)
 			snprintf(ev->text, sizeof ev->text, "group %d progress TIMEOUT", ev->group);
 			break;
 		case BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM:
-			/* kbase r48p0 mali_kbase_csf.c:1950-1964,2056-2071 terminates the group. */
-			ev->fatal = true;
 			snprintf(ev->text, sizeof ev->text, "group %d tiler heap OOM", ev->group);
 			break;
 		default:
