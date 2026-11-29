@@ -19,8 +19,16 @@ static Counter counters[] = {
  {"gpu_active", MaliGPUActiveCy, true, false, 0},
  {"fragment_active", MaliFragActiveCy, true, false, 0},
  {"tiler_active", MaliTilerActiveCy, true, false, 0},
+ {"non_fragment_active", MaliNonFragActiveCy, true, false, 0},
+ {"mcu_active", MaliCSFMCUActiveCy, true, false, 0},
  {"any_active", MaliAnyActiveCy, true, false, 0},
  {"any_queue_active", MaliGPUAnyQueueActiveCy, true, false, 0},
+ {"fragment_queue_active", MaliFragQueueActiveCy, true, false, 0},
+ {"non_fragment_queue_active", MaliNonFragQueueActiveCy, true, false, 0},
+ {"compute_queue_active", MaliCompQueueActiveCy, true, false, 0},
+ {"vertex_queue_active", MaliVertQueueActiveCy, true, false, 0},
+ {"binning_queue_active", MaliBinningQueueActiveCy, true, false, 0},
+ {"main_queue_active", MaliMainQueueActiveCy, true, false, 0},
  {"irq_active", MaliGPUIRQActiveCy, true, false, 0},
  {"pixels", MaliGPUPix, false, false, 0},
  {"tiles", MaliFragTile, false, false, 0},
@@ -50,9 +58,10 @@ int main(int argc,char **argv) {
  std::signal(SIGALRM,deadline); alarm(secs+5);
  auto gpu=hwcpipe::gpu(0); if(!gpu) return error("open /dev/mali0","GPU unavailable or permission denied");
  auto cfg=hwcpipe::sampler_config(gpu);
- std::printf("# clock_source=MaliGPUActiveCy (active cycles, not GPU clock)\nCNT_MISSING");
- for(auto &c:counters) { auto ec=cfg.add_counter(c.id); c.present=!ec; if(ec) std::printf(" %s",c.name); }
- std::puts(" compute_active mcu_active");
+ std::printf("# clock_source=MaliGPUActiveCy (active cycles, not GPU clock)\nCNT_MISSING ");
+ const char *sep="";
+ for(auto &c:counters) { auto ec=cfg.add_counter(c.id); c.present=!ec; if(ec) { std::printf("%s%s",sep,c.name); sep=","; } }
+ std::puts("");
  if(!counters[0].present) return error("configure","GPU active cycle counter unavailable");
  auto sampler=hwcpipe::sampler<>(cfg); auto ec=sampler.start_sampling();
  if(ec) return error("start",ec.message().c_str());
@@ -78,8 +87,18 @@ int main(int argc,char **argv) {
  }
  ec=sampler.stop_sampling(); if(ec) return error("stop",ec.message().c_str());
  double seconds=std::chrono::duration<double>(last-start).count();
- std::printf("CNT_SUMMARY"); for(const auto &c:counters) if(c.present && c.cycles) std::printf(" %s_cycles_per_s=%.3f",c.name,rate(c.total,seconds));
- std::printf(" pixels_per_s=%.3f tiles_per_s=%.3f\n",rate(counters[6].total,seconds),rate(counters[7].total,seconds));
+ double pixels=0, tiles=0, gpu_active=counters[0].total;
+ std::printf("CNT_SUMMARY wall_s=%.6f",seconds);
+ for(const auto &c:counters) if(c.present) {
+  if(c.cycles) {
+   std::printf(" %s_cycles_per_s=%.3f",c.name,rate(c.total,seconds));
+   if(gpu_active>0) std::printf(" %s_pct_of_gpu_active=%.3f",c.name,100.0*c.total/gpu_active);
+   else std::printf(" %s_pct_of_gpu_active=unavailable",c.name);
+  }
+  if(c.id==MaliGPUPix) pixels=c.total;
+  if(c.id==MaliFragTile) tiles=c.total;
+ }
+ std::printf(" pixels_per_s=%.3f tiles_per_s=%.3f\n",rate(pixels,seconds),rate(tiles,seconds));
  if(values.empty()) return error("summary","no samples");
  std::sort(values.begin(),values.end()); size_t n=values.size();
  double median=n%2?values[n/2]:(values[n/2-1]+values[n/2])/2;
