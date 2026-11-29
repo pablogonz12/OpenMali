@@ -121,7 +121,7 @@ struct mali_image {
    bool crc_have;
    bool crc_wsi;
    bool crc_preinitialized;
-   struct mali_crc_snapshot *crc_snapshot;
+   struct mali_crc_state *crc_state;
    unsigned arch;
    /* R4-M7 BC emulation: `lay` describes the compressed region (planes taken from bc_lay.comp), views are built over sh_lay (decoded shadow) */
    bool bc;

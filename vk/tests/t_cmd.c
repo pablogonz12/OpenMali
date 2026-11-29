@@ -240,14 +240,14 @@ static int res_pipeline(VkPipeline p, struct mali_gfx_state *o)
    return 0;
 }
 static VkImageView g_resolve_test_view;
-static struct mali_crc_snapshot *g_resolve_crc;
+static struct mali_crc_state *g_resolve_crc;
 static int res_view(VkImageView v, struct mali_cmd_target *o)
 {
    if ((uintptr_t)v == 10 || (uintptr_t)v == 11) {
       bool dst = (uintptr_t)v == 11;
       *o = (struct mali_cmd_target){.va = F.rt.gpu_va, .row_stride = W * 4,
          .width = W, .height = H, .samples = dst ? 1 : 4,
-         .crc_snapshot = dst ? g_resolve_crc : NULL};
+         .crc_state = dst ? g_resolve_crc : NULL};
       return 0;
    }
    /* --loadstore attachment handles: 1 = RGBA8 colour, 2 = D32F depth, 3 = D32F + S8 (depth and stencil, separate plane VAs),
@@ -361,11 +361,11 @@ test_resolve_mismatched_view(VkCommandPool pool)
    DFN(EndCommandBuffer);
    CHECK(EndCommandBuffer(cb) == VK_SUCCESS && m->nframes == 1,
          "mismatched resolve must skip without recording a copy");
-   struct mali_crc_snapshot snap = {0};
+   struct mali_crc_state snap = {0};
    pthread_mutex_init(&snap.lock, NULL);
    atomic_init(&snap.dead, false);
    dst.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
-   dst.crc_snapshot = &snap;
+   dst.crc_state = &snap;
    vc = new_cmd(pool, &cb);
    mali_CmdBeginRendering(cb, &ri);
    CHECK(atomic_load(&snap.dead), "resolve destination CRC must die at recording");
@@ -655,7 +655,7 @@ test_crc_geometry_fault(void)
 {
    struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
                           .has_colour = true, .samples = 1};
-   struct mali_crc_snapshot snap = {0};
+   struct mali_crc_state snap = {0};
    pthread_mutex_init(&snap.lock, NULL);
    atomic_init(&snap.dead, false);
    f.colour.va = F.rt.gpu_va;
@@ -663,7 +663,7 @@ test_crc_geometry_fault(void)
    f.colour.store = true;
    f.colour.crc_va = 0x1234567800ull;
    f.colour.crc_row_stride = 128;
-   f.colour.crc_snapshot = &snap;
+   f.colour.crc_state = &snap;
    struct mali_draw draw = {0};
    draw.gfx.vs = &g_vs;
    draw.gfx.fs = &g_fs;
@@ -711,7 +711,7 @@ test_crc_default_stream(VkCommandPool pool)
    uint64_t ptr[2] = {0, 0};
    struct kb_arena saved = F.ar;
    for (unsigned k = 0; k < 2; k++) {
-      if (k) { f.colour.crc_va = 0; f.colour.crc_row_stride = 0; f.colour.crc_snapshot = NULL; }
+      if (k) { f.colour.crc_va = 0; f.colour.crc_row_stride = 0; f.colour.crc_state = NULL; }
       F.ar.off = 0;
       hw_job_begin(&F);
       g_fbd = NULL;

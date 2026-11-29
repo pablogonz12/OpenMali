@@ -1199,7 +1199,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
          struct mali_cmd_target other = {0};
          if (ri->pColorAttachments[i].imageView && !g_res.image_view(ri->pColorAttachments[i].imageView, &other))
-            mali_crc_kill(other.crc_snapshot, CRC_DEAD_MRT);
+            mali_crc_kill(other.crc_state, CRC_DEAD_MRT);
       }
    }
    f->colour_slot = no_col ? 0u : c0;   /* CmdClearAttachments must target this slot, and only this one */
@@ -1281,11 +1281,11 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    psrc.bytes[0] = t.row_stride * t.height * (t.samples > 1 ? t.samples : 1);
    f->colour.va = t.va;
    if (g_hw.soft)
-      mali_crc_kill(t.crc_snapshot, CRC_DEAD_SOFT);
+      mali_crc_kill(t.crc_state, CRC_DEAD_SOFT);
    if (ri->colorAttachmentCount == 1) {
       f->colour.crc_va = t.crc_va;
       f->colour.crc_row_stride = t.crc_row_stride;
-      f->colour.crc_snapshot = t.crc_snapshot;
+      f->colour.crc_state = t.crc_state;
    }
    f->samples = t.samples > 1 ? t.samples : 1;
    f->colour.surface_stride = t.surface_stride;
@@ -1310,7 +1310,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
             unsupported(cmd, "MSAA colour resolve (AVERAGE into a matching single-sample view only)");
             return;
          }
-         mali_crc_kill(rt.crc_snapshot, CRC_DEAD_RESOLVE);
+         mali_crc_kill(rt.crc_state, CRC_DEAD_RESOLVE);
          if (f->colour.store) {
             struct mali_image_view *cv = mali_image_view_from_handle(ca->imageView);
             struct mali_image_view *rv = mali_image_view_from_handle(ca->resolveImageView);
@@ -1351,7 +1351,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
          /* An incompatible view cannot safely address the underlying image. */
       } else {
          struct mali_image *resolve_img = container_of(rv->vk.image, struct mali_image, vk);
-         mali_crc_kill(resolve_img->crc_snapshot, CRC_DEAD_RESOLVE);
+         mali_crc_kill(resolve_img->crc_state, CRC_DEAD_RESOLVE);
          f->resolve_src = (uint64_t)(uintptr_t)cv->vk.image;
          f->resolve_dst = (uint64_t)(uintptr_t)rv->vk.image;
          f->resolve_level = cv->vk.base_mip_level;
@@ -1830,7 +1830,7 @@ mali_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout layout, 
    if (mali_crc_on()) {
       struct mali_image *clear_img = mali_image_from_handle(image);
       if (clear_img)
-         mali_crc_kill(clear_img->crc_snapshot, CRC_DEAD_CLEAR);
+         mali_crc_kill(clear_img->crc_state, CRC_DEAD_CLEAR);
    }
    mali_cmd_mark_image_written(cmd, image);   /* M15: GPU-written by this clear */
    /* Fast path (proven in M9): a render-target clear of a whole single-subresource RGBA8 image. Everything else: M12 compute clears. */

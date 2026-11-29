@@ -79,9 +79,9 @@ int main(void)
       f.colour.clear_color[0] = 1.0f;
       EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "CRC CLEAR pack");
       EXPECT(word(a, 34) == 0x0e0e0000u && word(a, 35) == 0x40000000u, "CLEAR hashed colour");
-      struct mali_crc_snapshot s = {0};
+      struct mali_crc_state s = {0};
       atomic_init(&s.dead, true);
-      f.colour.crc_snapshot = &s;
+      f.colour.crc_state = &s;
       EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0) && !(word(a, 12) & (3u << 30)),
              "dead image disables CRC read and write");
       printf(fails ? "FAILED\n" : "PASS\n");

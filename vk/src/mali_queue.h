@@ -46,12 +46,12 @@ mali_device_pdev(struct mali_device *dev)
 }
 
 /* Embedded resource nodes permit removal even if memory is freed first. */
-struct mali_crc_snapshot;
+struct mali_crc_state;
 struct mali_memory;
 struct mali_mem_binding {
    struct mali_mem_binding *next;
    struct mali_memory *mem;
-   struct mali_crc_snapshot **image_crc;
+   struct mali_crc_state **image_crc;
    uint64_t offset, size;
    bool aliased;
 };
@@ -65,7 +65,7 @@ struct mali_memory {
    struct mali_mem_binding *bindings;
    bool binding_tracking;
 };
-void mali_binding_add_locked(struct mali_memory *, struct mali_mem_binding *, uint64_t, uint64_t, struct mali_crc_snapshot **);
+void mali_binding_add_locked(struct mali_memory *, struct mali_mem_binding *, uint64_t, uint64_t, struct mali_crc_state **);
 void mali_binding_remove(struct mali_mem_binding *);
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_memory, vk.base, VkDeviceMemory, VK_OBJECT_TYPE_DEVICE_MEMORY)
 

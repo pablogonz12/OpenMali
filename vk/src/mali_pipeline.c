@@ -856,15 +856,15 @@ res_image_view(VkImageView h, struct mali_cmd_target *out)
                      v->vk.view_type == VK_IMAGE_VIEW_TYPE_3D, out);
    out->crc_va = 0;
    out->crc_row_stride = 0;
-   out->crc_snapshot = NULL;
+   out->crc_state = NULL;
    if (!r && img->crc_have && !out->is_zs && v->vk.base_mip_level == 0 &&
        v->vk.base_array_layer == 0 && v->vk.layer_count == 1 &&
        out->width == img->vk.extent.width && out->height == img->vk.extent.height) {
       out->crc_va = img->crc_bo.gpu_va + 64;
       out->crc_row_stride = img->crc_row_stride;
-      out->crc_snapshot = img->crc_snapshot;
+      out->crc_state = img->crc_state;
    } else if (!r && img->crc_have && !out->is_zs) {
-      mali_crc_kill(img->crc_snapshot, CRC_DEAD_SUBRESOURCE);
+      mali_crc_kill(img->crc_state, CRC_DEAD_SUBRESOURCE);
    }
    /* VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: an SRGB view of a UNORM image (zink paints the window that way: notes/apilog.md,
     * vfmt=50 over ifmt=44) or the reverse renders with the VIEW's encoding, and target_of() above resolved the image's.
@@ -896,7 +896,7 @@ res_image(VkImage h, struct mali_cmd_target *out)
    struct mali_image *img = mali_image_from_handle(h);
    if (!img)
       return -EINVAL;
-   mali_crc_kill(img->crc_snapshot, CRC_DEAD_CLEAR); /* image resolver is used by out-of-pass clears */
+   mali_crc_kill(img->crc_state, CRC_DEAD_CLEAR); /* image resolver is used by out-of-pass clears */
    int r = target_of(img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, img->vk.image_type == VK_IMAGE_TYPE_3D, out);
    if (!r)
       out->multi = img->lay.d.levels != 1 || img->lay.d.layers != 1 || img->lay.d.type != VK_IMAGE_TYPE_2D || img->lay.d.samples != 1;

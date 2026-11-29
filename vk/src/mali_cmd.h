@@ -53,7 +53,7 @@ struct mali_cmd_target {
    uint64_t va;
    uint64_t crc_va;
    uint32_t crc_row_stride;
-   struct mali_crc_snapshot *crc_snapshot;
+   struct mali_crc_state *crc_state;
    uint32_t row_stride;
    unsigned width, height;
    const struct mali_rtfmt *rt;   /* colour: NULL = R8G8B8A8_UNORM */

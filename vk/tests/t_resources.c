@@ -135,7 +135,7 @@ run(void)
       CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind CRC image");
       struct mali_image *crc_img = mali_image_from_handle(crc_image);
       const char *crc_env = getenv("MALI_CRC");
-      bool expected = crc_env && (!strcmp(crc_env, "1") || !strcmp(crc_env, "write")) && (arch == 10 || arch == 11);
+      bool expected = crc_env && !strcmp(crc_env, "1") && (arch == 10 || arch == 11);
       CHECK(crc_img->crc_have == expected, "CRC allocation switch");
       CHECK(mali_fake_live_bos(md->kdev) == before + (unsigned)expected, "CRC BO count after bind");
       if (expected)
@@ -150,7 +150,7 @@ run(void)
          frame.colour.store = true;
          frame.colour.crc_va = crc_img->crc_bo.gpu_va;
          frame.colour.crc_row_stride = crc_img->crc_row_stride;
-         frame.colour.crc_snapshot = crc_img->crc_snapshot;
+         frame.colour.crc_state = crc_img->crc_state;
          uint8_t fbd[KB_FB_DESC_SIZE_ZS];
          uint32_t flags;
          CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC before barrier pack");
@@ -195,11 +195,11 @@ run(void)
          CHECK(mali_image_from_handle(crc_image)->crc_have, "unaliased image gets CRC");
          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "later alias buffer");
          CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind disjoint buffer");
-         CHECK(!atomic_load(&mali_image_from_handle(crc_image)->crc_snapshot->dead), "disjoint buffer keeps CRC");
+         CHECK(!atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "disjoint buffer keeps CRC");
          p_DestroyBuffer(dev, alias, NULL);
          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "overlap buffer");
          CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind later overlap");
-         CHECK(atomic_load(&mali_image_from_handle(crc_image)->crc_snapshot->dead), "later buffer kills CRC");
+         CHECK(atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "later buffer kills CRC");
          p_DestroyBuffer(dev, alias, NULL);
          p_DestroyImage(dev, crc_image, NULL);
       }
