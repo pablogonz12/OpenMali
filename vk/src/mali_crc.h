@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef MALI_CRC_H
+#define MALI_CRC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+/* No runtime users: image ownership and external-memory provenance must be
+ * established before this predicate can be used to enable CRC. */
+struct mali_crc_candidate {
+   VkFormat format;
+   uint32_t width, height, framebuffer_width, framebuffer_height;
+   uint32_t samples, layers, mip, view_layers, rt_index, rt_count;
+   bool colour, external, imported, exported, wsi;
+};
+
+static inline bool
+mali_crc_eligible(const struct mali_crc_candidate *c)
+{
+   bool format = c->format == VK_FORMAT_R8G8B8A8_UNORM ||
+                 c->format == VK_FORMAT_R8G8B8A8_SRGB ||
+                 c->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                 c->format == VK_FORMAT_B8G8R8A8_SRGB;
+   return format && c->width && c->height && c->colour && c->samples == 1 &&
+          c->layers == 1 && c->view_layers == 1 && c->mip == 0 &&
+          c->rt_index == 0 && c->rt_count == 1 &&
+          c->framebuffer_width == c->width && c->framebuffer_height == c->height &&
+          !c->external && !c->imported && !c->exported && !c->wsi;
+}
+
+/* Mesa pan_layout.c: 64-byte header, eight bytes per 16x16 tile,
+ * prefetched in 32x32 regions (64x64 on v12+); stride aligned to 64. */
+static inline bool
+mali_crc_layout(unsigned arch, uint32_t width, uint32_t height,
+                uint32_t *stride, uint64_t *size)
+{
+   if ((arch != 10 && arch != 11 && arch != 13) || !width || !height)
+      return false;
+   uint64_t region = arch >= 12 ? 64 : 32;
+   uint64_t x = ((uint64_t)width + region - 1) / region * (region / 16);
+   uint64_t y = ((uint64_t)height + region - 1) / region * (region / 16);
+   uint64_t row = (x * 8 + 63) & ~(uint64_t)63;
+   if (row >= (1u << 27) || y > (UINT64_MAX - 64) / row)
+      return false;
+   *stride = (uint32_t)row;
+   *size = 64 + row * y;
+   return true;
+}
+#endif

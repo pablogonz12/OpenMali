@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* M5 offline tests: format table, image layout, descriptor bytes vs libkbase (hardware-proven). No GPU. Usage: t_image [-v] */
 #include "../src/mali_image.h"
+#include "../src/mali_crc.h"
 #include "../src/mali_rtfmt_tab.h"
 #include "../../libkbase/include/kbase_draw.h"
 
@@ -378,9 +379,37 @@ test_afbc_wiring(unsigned arch)
    CHECK(mali_image_plain_layout(arch, &c2, &d2, true, &on) == 0 && on.afbc && on.size == 4 * on.afbc_lay.array_stride, "afbc layers");
 }
 
+static void
+test_crc_groundwork(void)
+{
+   uint32_t stride;
+   uint64_t size;
+   CHECK(mali_crc_layout(11, 1, 1, &stride, &size) && stride == 64 && size == 192, "v11 1x1 CRC layout");
+   CHECK(mali_crc_layout(13, 1, 1, &stride, &size) && stride == 64 && size == 320, "v13 1x1 CRC layout");
+   CHECK(mali_crc_layout(10, 1920, 1080, &stride, &size) && stride == 960 && size == 65344, "v10 1080p CRC layout");
+   CHECK(!mali_crc_layout(11, 0, 1, &stride, &size), "zero width rejected");
+   CHECK(!mali_crc_layout(9, 1, 1, &stride, &size), "unknown arch rejected");
+   CHECK(!mali_crc_layout(11, UINT32_MAX, 1, &stride, &size), "stride overflow rejected");
+   struct mali_crc_candidate c = { .format = VK_FORMAT_R8G8B8A8_UNORM, .width = 64, .height = 32,
+      .framebuffer_width = 64, .framebuffer_height = 32, .samples = 1, .layers = 1,
+      .view_layers = 1, .rt_count = 1, .colour = true };
+   CHECK(mali_crc_eligible(&c), "eligible CRC");
+   const VkFormat formats[] = { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+   for (unsigned i = 0; i < 3; i++) { c.format = formats[i]; CHECK(mali_crc_eligible(&c), "eligible format"); }
+   c.format = VK_FORMAT_R16_SFLOAT; CHECK(!mali_crc_eligible(&c), "format rejected");
+   c.format = VK_FORMAT_R8G8B8A8_UNORM;
+#define REJECT(field, value) do { struct mali_crc_candidate q = c; q.field = value; CHECK(!mali_crc_eligible(&q), #field " rejected"); } while (0)
+   REJECT(samples, 4); REJECT(layers, 2); REJECT(view_layers, 2); REJECT(mip, 1);
+   REJECT(rt_index, 1); REJECT(rt_count, 2); REJECT(colour, false);
+   REJECT(framebuffer_width, 63); REJECT(framebuffer_height, 31);
+   REJECT(external, true); REJECT(imported, true); REJECT(exported, true); REJECT(wsi, true);
+#undef REJECT
+}
+
 int
 main(int argc, char **argv)
 {
+   test_crc_groundwork();
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
    struct timespec t0, t1;
