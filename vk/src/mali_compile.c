@@ -174,7 +174,7 @@ mkey(const struct mali_compile_opts *o, unsigned fau_reserved, unsigned push_bas
 {
    struct opts_key k;
    memset(&k, 0, sizeof k);
-   k.version = MALI_COMPILE_VERSION;
+   k.version = MALI_COMPILE_VERSION + 1; /* compiled FS metadata now includes the helper-thread requirement */
    k.arch = o->arch;
    k.stage = o->stage;
    k.fau_reserved = fau_reserved;
@@ -798,6 +798,7 @@ do_compile(const struct mali_compile_opts *o, unsigned fau_reserved, unsigned pu
    out->wait_7 = info.bifrost.wait_7;
    out->writes_global = info.writes_global;
    if (stage == MESA_SHADER_FRAGMENT) {
+      out->fs_requires_helper_threads = info.contains_barrier;
       out->fs_can_discard = info.fs.can_discard;
       out->fs_writes_depth = info.fs.writes_depth;
       out->fs_writes_stencil = info.fs.writes_stencil;

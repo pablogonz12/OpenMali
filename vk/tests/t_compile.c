@@ -130,6 +130,24 @@ test_pairing(void)
    free(vs.w); free(fs.w);
 }
 
+static void
+test_helper_threads(void)
+{
+   struct spv plain = load("var.frag.spv"), deriv = load("demote.frag.spv");
+   if (!plain.w || !deriv.w) { free(plain.w); free(deriv.w); return; }
+   for (unsigned arch = 10; arch <= 13; arch++) {
+      if (arch == 12) continue;
+      struct mali_compiled c;
+      if (compile(arch, MALI_STAGE_FRAGMENT, &plain, NULL, "", &c)) { g_fail++; continue; }
+      CHECK(!c.fs_requires_helper_threads, "v%u plain shader requires helpers", arch);
+      mali_compiled_free(&c);
+      if (compile(arch, MALI_STAGE_FRAGMENT, &deriv, NULL, "", &c)) { g_fail++; continue; }
+      CHECK(c.fs_requires_helper_threads, "v%u derivative shader lost helper requirement", arch);
+      mali_compiled_free(&c);
+   }
+   free(plain.w); free(deriv.w);
+}
+
 /* A Private global with a constant initializer (DXVK/dxc `static` variables) used to hit an assert in nir_lower_vars_to_ssa. */
 static void
 test_private_init(void)
@@ -686,6 +704,7 @@ main(int argc, char **argv)
    if (getenv("T_COMPILE_GOLDEN")) test_golden();
    else printf("golden: skipped (stale, T_COMPILE_GOLDEN=1 to run)\n");
    test_pairing();
+   test_helper_threads();
    test_compute();
    test_push256();
    test_private_init();
