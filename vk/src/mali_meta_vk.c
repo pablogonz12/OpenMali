@@ -135,6 +135,7 @@ emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err, const 
       struct mali_frame f;
       memset(&f, 0, sizeof f);
       f.compute = true;
+      f.profile_meta = true;
       int r = mem ? mali_meta_materialize(&l->j[i], mem, &f.disp) : -ENOMEM;
       if (r) {
          fprintf(stderr, "mali_vk: %s: materialize failed (%d) -> %s\n", op, r,

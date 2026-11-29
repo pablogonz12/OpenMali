@@ -370,6 +370,28 @@ int main(void)
    b->bo_wrote(k, &exp);
    b->wait_counter(k, &cnt, 1, 100);
    EXPECT(kb_fake_memsync_count(exp.gpu_va) > before, "mapped export: device->CPU invalidate after a counter wait, once the GPU wrote it");
+   if (getenv("MALI_PROF")) {
+      for (int i = 0; i < 200; i++) {
+         b->host_sync(k);
+         b->submit_cs(k, cs, 0);
+      }
+      int event = eventfd(1, EFD_CLOEXEC);
+      EXPECT(event >= 0, "profile eventfd available");
+      if (event >= 0) {
+         struct mali_wait_prof start = mali_wait_prof;
+         unsigned imports = kb_fake_memsync_count(imp.gpu_va);
+         for (int i = 0; i < 200; i++) {
+            b->fence_wait(k, event, 0);
+            b->fence_wait(k, event, 10);
+         }
+         EXPECT(mali_wait_prof.fence_calls - start.fence_calls == 400 &&
+                mali_wait_prof.kb_calls - start.kb_calls == 200,
+                "profile counts polls, blocking waits and kernel waits");
+         EXPECT(kb_fake_memsync_count(imp.gpu_va) - imports == 200,
+                "only blocking waits sync imports");
+         close(event);
+      }
+   }
    b->device_destroy(k);
    printf("{\"test\":\"t_memsync\",\"pass\":%s}\n", fails ? "false" : "true");
    return fails != 0;

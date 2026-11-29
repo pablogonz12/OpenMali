@@ -46,6 +46,9 @@ struct mali_kdev {
    struct kb_bo **bos;
    unsigned nbos, capbos;
    bool sync_all_pending;   /* M15: a write the front end could not pin to a BO: next device->CPU sync sweeps everything */
+   struct {
+      uint64_t calls, ns, ioctls, bytes, mapped, dirty, internal, imported, imported_bytes, other;
+   } memprof[5]; /* guarded by bo_lock */
 
    /* Free list of recently freed VkDeviceMemory BOs (HOSTLAZY only), oldest first; guarded by bo_lock. A hit skips MEM_ALLOC + mmap (+ the zero/flush of a
     * CACHED BO) and the matching MEM_FREE + munmap. Pooled BOs are not in bos[] (no MEM_SYNC for them). */
@@ -664,9 +667,22 @@ out:
 static void mem_sync_all(struct mali_kdev *k, unsigned op);
 enum sync_sel { SYNC_ALL, SYNC_HOT, SYNC_COLD, SYNC_POLL, SYNC_FENCE };
 static void mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel);
+static pthread_once_t memprof_once = PTHREAD_ONCE_INIT;
+static bool memprof_enabled;
+static void memprof_init(void) { memprof_enabled = getenv("MALI_PROF") != NULL; }
+static uint64_t memprof_now(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+_Thread_local struct mali_wait_prof mali_wait_prof;
 static int
 kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
 {
+   pthread_once(&memprof_once, memprof_init);
+   if (memprof_enabled)
+      mali_wait_prof.fence_calls++;
    /* kb_fence_wait reads kbase notifications from the shared fd, so only one thread at a time; slice
     * the wait so that others (and the timeout) get their turn. */
    if (timeout_ms == 0) {
@@ -705,10 +721,18 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
          left = 0;
       int slice = left > 20 ? 20 : (int)left;
       pthread_mutex_lock(&k->wait_lock);
+      uint64_t start = memprof_enabled ? memprof_now() : 0;
       int r = kb_fence_wait(k->ctx, fence_fd, slice);
+      if (memprof_enabled) {
+         mali_wait_prof.kb_calls++;
+         mali_wait_prof.kb_ns += memprof_now() - start;
+      }
       pthread_mutex_unlock(&k->wait_lock);
       if (r == 0) {
+         start = memprof_enabled ? memprof_now() : 0;
          mem_sync_bos(k, 2, SYNC_FENCE); /* blocking wait: sync observable imports and native BOs */
+         if (memprof_enabled)
+            mali_wait_prof.sync_ns += memprof_now() - start;
          return 0;
       }
       if (r == -EIO) {
@@ -750,9 +774,17 @@ mem_sync_all(struct mali_kdev *k, unsigned op)
 static void
 mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel)
 {
+   pthread_once(&memprof_once, memprof_init);
+   uint64_t start = memprof_enabled ? memprof_now() : 0;
+   uint64_t count = 0, bytes = 0, mapped = 0, dirty = 0, internal = 0, imported = 0, imported_bytes = 0, other = 0;
    /* COHERENT_LOCAL BOs (arch 13, MALI_BO_COHERENT_LOCAL=1): CPU -> device MEM_SYNC before every submit (V13-NEXT2.md). */
-   if (!(kb_bo_extra_flags & 0x800))
+   if (!(kb_bo_extra_flags & 0x800)) {
+      if (memprof_enabled) {
+         pthread_mutex_lock(&k->bo_lock);
+         goto record;
+      }
       return;
+   }
    /* M15: a device->CPU sync only has to cover BOs the GPU wrote since the last one. The front end marks every
     * GPU write (copy destinations, render targets, clears, storage descriptors) with bo_wrote, whose counter is
     * monotonic per BO: a BO also marked by a frame that is still in flight is synced again at the next wait
@@ -761,11 +793,12 @@ mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel)
    const bool dev2cpu = op == 2;
    const char *e = getenv("MALI_SYNC_ALL"), *t = getenv("MALI_SYNC_TRACK");   /* read per call: the tests flip them */
    const char *always = sel == SYNC_FENCE ? getenv("MALI_SYNC_IMPORTS_ALWAYS") : NULL;
+   const char *dd = op == 1 ? getenv("MALI_SYNC_DIRTY") : NULL;
    pthread_mutex_lock(&k->bo_lock);
    bool sweep_all = dev2cpu && (k->sync_all_pending || (e && e[0] == '1') || (t && t[0] == '0'));
    k->sync_all_pending = false;
    static unsigned prof_calls;
-   if (getenv("MALI_PROF") && ++prof_calls == 600) {
+   if (memprof_enabled && ++prof_calls == 600) {
       unsigned n = 0;
       for (unsigned i = 0; i < k->nbos; i++) if (!k->bos[i]->host_lazy && !(k->bos[i]->flags & KB_BO_NOCOH)) { n++; fprintf(stderr, "PROF/memsync bo size %zu flags %x hot %d dmabuf %d\n", k->bos[i]->size, k->bos[i]->flags, k->bos[i]->hot, k->bos[i]->dmabuf_fd >= 0); }
       fprintf(stderr, "PROF/memsync nbos=%u non-lazy=%u\n", k->nbos, n);
@@ -789,7 +822,6 @@ mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel)
        * TLS, CS) are not covered by the rule at all - they keep the per-submit sync - since only the front end knows who
        * writes them. MALI_SYNC_DIRTY=0 restores the old "sync every mapped BO at every submit". */
       if (!dev2cpu && b->user_mem) {
-         const char *dd = getenv("MALI_SYNC_DIRTY");
          if (!dd || dd[0] != '0')
             if (!b->cpu_dirty && !b->cpu_mapped)
                continue;
@@ -807,11 +839,38 @@ mem_sync_bos(struct mali_kdev *k, unsigned op, enum sync_sel sel)
          uint64_t handle, user_addr, size;
          uint8_t type, pad[7];
       } ms = {b->gpu_va, (uint64_t)(uintptr_t)b->cpu, b->size, (uint8_t)op, {0}};
+      if (memprof_enabled) {
+         count++; bytes += b->size;
+         if (b->imported) { imported++; imported_bytes += b->size; }
+         else if (!b->user_mem) internal++;
+         else if (b->cpu_mapped) mapped++;
+         else if (b->cpu_dirty) dirty++;
+         else other++;
+      }
       int sr = kb_ioctl_fd(kb_fd(k->ctx), _IOW(KBASE_IOCTL_TYPE, 15, ms), &ms);
       if (dev2cpu && !b->imported && sr >= 0)
          b->synced_writes = wrote;   /* what this ioctl covered; a concurrent submit's mark stays pending */
       else if (!dev2cpu && sr >= 0 && !b->cpu_mapped)
          b->cpu_dirty = false;   /* the CPU cannot write it now: this ioctl covered everything it wrote */
+   }
+record:
+   if (memprof_enabled) {
+      unsigned c = op == 2 ? (sel == SYNC_FENCE ? 2 : sel == SYNC_POLL ? 3 : 4) : sel == SYNC_HOT ? 1 : 0;
+      k->memprof[c].calls++;
+      k->memprof[c].ns += memprof_now() - start;
+      k->memprof[c].ioctls += count; k->memprof[c].bytes += bytes;
+      k->memprof[c].mapped += mapped; k->memprof[c].dirty += dirty;
+      k->memprof[c].internal += internal; k->memprof[c].imported += imported;
+      k->memprof[c].imported_bytes += imported_bytes; k->memprof[c].other += other;
+      double n = (double)k->memprof[c].calls;
+      if (k->memprof[c].calls % 200 == 0)
+         fprintf(stderr, "PROF/memsync_cost class=%s calls=%.0f ms=%.3f ioctls=%.2f bytes=%.0f native=%.2f native_bytes=%.0f mapped=%.2f dirty=%.2f internal=%.2f imported=%.2f imported_bytes=%.0f other=%.2f\n",
+                 c == 0 ? "op1-cold" : c == 1 ? "op1-hot" : c == 2 ? "op2-fence" : c == 3 ? "op2-poll" : "op2-other", n,
+                 k->memprof[c].ns / n / 1e6, k->memprof[c].ioctls / n, k->memprof[c].bytes / n,
+                 (k->memprof[c].ioctls - k->memprof[c].imported) / n,
+                 (k->memprof[c].bytes - k->memprof[c].imported_bytes) / n,
+                 k->memprof[c].mapped / n, k->memprof[c].dirty / n, k->memprof[c].internal / n,
+                 k->memprof[c].imported / n, k->memprof[c].imported_bytes / n, k->memprof[c].other / n);
    }
    pthread_mutex_unlock(&k->bo_lock);
 }

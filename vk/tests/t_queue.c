@@ -14,12 +14,14 @@
 #include <dlfcn.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/eventfd.h>
 
 static int g_fail;
 static const char *g_only;
@@ -518,6 +520,71 @@ test_timeline(int n)
    return 1;
 }
 
+struct extwait_test {
+   VkSemaphore semaphore;
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   bool done;
+   VkResult result;
+};
+
+static void *
+extwait_submit(void *arg)
+{
+   struct extwait_test *t = arg;
+   VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                       .pWaitSemaphores = &t->semaphore, .pWaitDstStageMask = &stage };
+   VkResult r = QueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+   if (r == VK_SUCCESS) r = QueueWaitIdle(queue);
+   pthread_mutex_lock(&t->lock);
+   t->result = r;
+   t->done = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+
+/* Fake backend accepts eventfd as a sync-file stand-in. Keep the signal under
+ * test control so a wait that erroneously finishes early is unambiguous. */
+static int
+test_extwait(void)
+{
+   int fd = eventfd(0, EFD_CLOEXEC);
+   CHECK(fd >= 0, "eventfd");
+   int imported_fd = dup(fd);
+   CHECK(imported_fd >= 0, "dup eventfd");
+   VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+   struct extwait_test t = { .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+   CHECK(CreateSemaphore(dev, &ci, NULL, &t.semaphore) == VK_SUCCESS, "semaphore");
+   VkImportSemaphoreFdInfoKHR ii = { .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+      .semaphore = t.semaphore, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = imported_fd };
+   CHECK(ImportSemaphoreFdKHR(dev, &ii) == VK_SUCCESS, "import eventfd");
+   pthread_t thread;
+   CHECK(pthread_create(&thread, NULL, extwait_submit, &t) == 0, "submit thread");
+   struct timespec deadline;
+   clock_gettime(CLOCK_REALTIME, &deadline);
+   deadline.tv_nsec += 500000000;
+   if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+   pthread_mutex_lock(&t.lock);
+   while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
+   bool early = t.done;
+   pthread_mutex_unlock(&t.lock);
+   uint64_t one = 1;
+   ssize_t wrote = write(fd, &one, sizeof(one));
+   pthread_join(thread, NULL);
+   close(fd);
+   DestroySemaphore(dev, t.semaphore, NULL);
+   pthread_cond_destroy(&t.cv);
+   pthread_mutex_destroy(&t.lock);
+   CHECK(wrote == sizeof(one), "signal eventfd");
+   CHECK(t.result == VK_SUCCESS, "submit and idle result %d", t.result);
+   CHECK(!early, "external wait returned early");
+   printf("{\"test\":\"extwait\",\"ok\":true}\n");
+   return 1;
+}
+
 static int
 test_syncfile(void)
 {
@@ -991,6 +1058,7 @@ main(int argc, char **argv)
    if (ok && CASE_ON("binary")) ok &= test_binary();
    if (ok && CASE_ON("timeline")) ok &= test_timeline(500);
    if (ok && CASE_ON("syncfile")) ok &= test_syncfile();
+   if (ok && g_only && !strcmp(g_only, "extwait")) ok &= test_extwait();
    if (ok && g_only && !strcmp(g_only, "poll0")) ok &= test_poll0();
    if (ok && g_only && !strcmp(g_only, "gpufence")) ok &= test_gpufence();
    if (ok && g_only && !strcmp(g_only, "order")) ok &= test_order(getenv("MALI_PRESENT_FENCE") && atoi(getenv("MALI_PRESENT_FENCE")));

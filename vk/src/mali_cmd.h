@@ -23,6 +23,11 @@
 #define MALI_CMD_WROTE_MAX 64
 
 struct mali_cmd_buffer;
+struct mali_cmd_profile {
+   double setup, marks, prepare, indirect, graphics, compute, ops, concat, submit;
+   unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
+};
+extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */
 void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);
 

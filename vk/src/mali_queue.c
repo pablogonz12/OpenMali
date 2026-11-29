@@ -4,11 +4,16 @@
  * called from the runtime's submit thread, one submission at a time. */
 #include "mali_queue.h"
 #include "mali_fprof.h"
+#include <pthread.h>
 #include <time.h>
 static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static double prof_acc[6]; static unsigned prof_n;
+static pthread_once_t queue_prof_once = PTHREAD_ONCE_INIT;
+static bool queue_prof;
+static void queue_prof_init(void) { queue_prof = getenv("MALI_PROF") != NULL; }
 
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -680,23 +685,61 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       return vk_error(vq, VK_ERROR_FEATURE_NOT_PRESENT); /* sparse: not supported */
 
    double p0 = prof_now();
-   /* Every wait is a CPU wait for now (this queue is the only producer, external sync_files are the
-    * rare case); the GPU-side wait is M8 work. */
+   pthread_once(&queue_prof_once, queue_prof_init);
+   unsigned deps_ext = 0, deps_own = 0, deps_already = 0;
+   double deps_ext_ms = 0, deps_own_ms = 0, deps_max_ms = 0;
+   /* CPU-wait dependencies unless the in-order shortcut or the unsafe diagnostic applies.
+    * An imported sync_file has fd >= 0 and owner == NULL: mali_sync_import_sync_file
+    * (mali_sync.c) clears owner; our queue's signal import below sets owner to vq.
+    * Non-mali syncs and no-fd states are conservatively treated as own, never skipped. */
    for (uint32_t i = 0; i < submit->wait_count; i++) {
       const struct vk_sync_wait *w = &submit->waits[i];
+      bool ext = false, same_queue = false, already = false;
+      if ((queue_prof || mali_present_fence_ok(dev)) &&
+          w->sync->type == &mali_sync_type) {
+         struct mali_sync *ws = container_of(w->sync, struct mali_sync, vk);
+         pthread_mutex_lock(&dev->sync_lock);
+         ext = ws->fd >= 0 && ws->owner == NULL;
+         same_queue = ws->fd >= 0 && ws->owner == vq;
+         if (queue_prof) {
+            already = ws->fd < 0 && ws->signaled;
+            if (ws->fd >= 0) {
+               struct pollfd pf = { .fd = ws->fd, .events = POLLIN };
+               already = poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN);
+            }
+         }
+         pthread_mutex_unlock(&dev->sync_lock);
+      }
+      if (queue_prof) {
+         deps_ext += ext;
+         deps_own += !ext;
+         deps_already += already;
+      }
       /* A semaphore signalled by an earlier submission of THIS queue needs no CPU wait: the queue is one in-order
        * CS ring, so everything after it already runs behind that work. Waiting here made vkQueuePresent block
        * until the GPU finished the frame it presents, which serialised CPU and GPU whatever the frames in flight.
        * Only valid while the present carries the frame's fence to the compositor (mali_present_fence_ok). */
-      if (w->sync->type == &mali_sync_type && mali_present_fence_ok(dev)) {
-         struct mali_sync *ws = container_of(w->sync, struct mali_sync, vk);
-         pthread_mutex_lock(&dev->sync_lock);
-         bool own = ws->owner == vq && ws->fd >= 0;
-         pthread_mutex_unlock(&dev->sync_lock);
-         if (own)
-            continue;
-      }
+      if (same_queue && mali_present_fence_ok(dev))
+         continue;
+      struct mali_wait_prof before = {0};
+      if (queue_prof) before = mali_wait_prof;
+      double wait_start = queue_prof ? prof_now() : 0;
       VkResult r = vk_sync_wait(&dev->vk, w->sync, w->wait_value, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (queue_prof) {
+         double elapsed = prof_now() - wait_start;
+         if (ext) deps_ext_ms += elapsed; else deps_own_ms += elapsed;
+         if (elapsed > deps_max_ms) deps_max_ms = elapsed;
+         static _Thread_local struct mali_wait_prof sum;
+         static _Thread_local unsigned calls;
+         sum.fence_calls += mali_wait_prof.fence_calls - before.fence_calls;
+         sum.kb_calls += mali_wait_prof.kb_calls - before.kb_calls;
+         sum.kb_ns += mali_wait_prof.kb_ns - before.kb_ns;
+         sum.sync_ns += mali_wait_prof.sync_ns - before.sync_ns;
+         if (++calls % 200 == 0)
+            fprintf(stderr, "PROF/submit_wait calls=%u kbase_fence_wait=%.2f kb_fence_wait=%.2f kb_ms=%.3f memsync_ms=%.3f\n",
+                    calls, (double)sum.fence_calls / calls, (double)sum.kb_calls / calls,
+                    (double)sum.kb_ns / calls / 1e6, (double)sum.sync_ns / calls / 1e6);
+      }
       if (r != VK_SUCCESS)
          return vk_queue_set_lost(vq, "queue wait failed: %d", r);
    }
@@ -704,9 +747,15 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    double p1 = prof_now();
    if (submit->command_buffer_count && be->host_sync)
       be->host_sync(dev->kdev);
+   double ph = queue_prof ? prof_now() : 0;
+   struct mali_cmd_profile build_prof = {0};
+   if (queue_prof)
+      mali_cmd_profile = &build_prof;
    /* Recorded frames: each is built, submitted and retired in order (mali_cmd_submit -> hw_submit). */
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       VkResult cr = mali_cmd_submit(submit->command_buffers[i]);
+      if (cr != VK_SUCCESS)
+         mali_cmd_profile = NULL;
       if (cr == VK_ERROR_DEVICE_LOST && getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: frame submit lost\n");
       if (cr == VK_ERROR_DEVICE_LOST)
          return vk_queue_set_lost(vq, "frame submit failed");
@@ -715,6 +764,8 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    }
 
    double p2 = prof_now();
+   if (queue_prof)
+      mali_cmd_profile = NULL;
    int fd = -1;
    /* The fence is only consumed through submit->signals (VkFence, semaphores, QueueWaitIdle and present all signal), so a
     * submission without signals skips the 2 KCPU ioctls, the kick and the fd close. Exception: a light ops frame (event.c)
@@ -762,11 +813,40 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       mali_fprof_present(&dev->hw->fp);
    if (res != VK_SUCCESS)
       return vk_queue_set_lost(vq, "queue signal import failed: %d", res); /* GPU work is in flight, its fence is lost */
-   if (getenv("MALI_PROF")) {
+   if (queue_prof) {
       double p3 = prof_now();
       prof_acc[0] += p1 - p0; prof_acc[1] += p2 - p1; prof_acc[2] += p3 - p2;
+      prof_acc[3] += ph - p1; prof_acc[4] += p2 - ph;
       if (++prof_n % 200 == 0) {
-         fprintf(stderr, "PROF/submit(avg ms of %u): waits %.3f cmd_submit %.3f signal+import %.3f\n", prof_n, prof_acc[0] / prof_n, prof_acc[1] / prof_n, prof_acc[2] / prof_n);
+         fprintf(stderr, "PROF/submit(avg ms of %u): waits %.3f cmd_submit %.3f host_sync %.3f cmd_build %.3f signal+import %.3f\n", prof_n, prof_acc[0] / prof_n, prof_acc[1] / prof_n, prof_acc[3] / prof_n, prof_acc[4] / prof_n, prof_acc[2] / prof_n);
+      }
+      static _Thread_local unsigned dep_n;
+      static _Thread_local double dep_waits, dep_ext, dep_own, dep_already, dep_ext_ms, dep_own_ms, dep_max;
+      dep_n++;
+      dep_waits += submit->wait_count; dep_ext += deps_ext; dep_own += deps_own; dep_already += deps_already;
+      dep_ext_ms += deps_ext_ms; dep_own_ms += deps_own_ms;
+      if (deps_max_ms > dep_max) dep_max = deps_max_ms;
+      if (dep_n % 200 == 0)
+         fprintf(stderr, "PROF/submit_deps submits=%u waits=%.2f ext=%.2f own=%.2f already=%.2f ext_ms=%.3f own_ms=%.3f max_ms=%.3f\n",
+                 dep_n, dep_waits / dep_n, dep_ext / dep_n, dep_own / dep_n, dep_already / dep_n,
+                 dep_ext_ms / dep_n, dep_own_ms / dep_n, dep_max);
+      static _Thread_local struct mali_cmd_profile total;
+      static _Thread_local double total_build;
+      static _Thread_local unsigned build_n;
+#define ADD(field) total.field += build_prof.field
+      ADD(setup); ADD(marks); ADD(prepare); ADD(indirect); ADD(graphics); ADD(compute); ADD(ops); ADD(concat); ADD(submit);
+      ADD(passes); ADD(draws); ADD(dispatches); ADD(meta_ops); ADD(sync_ops); ADD(gpu_write_bos); ADD(write_overflow);
+#undef ADD
+      total_build += p2 - ph;
+      if (++build_n % 200 == 0) {
+         double measured = total.setup + total.marks + total.prepare + total.indirect + total.graphics + total.compute +
+                           total.ops + total.concat + total.submit;
+         fprintf(stderr, "PROF/cmd_build submits=%u passes=%.2f draws=%.2f dispatches=%.2f meta_ops=%.2f sync_ops=%.2f gpu_write_bos=%.2f write_overflow=%.2f setup=%.3f marks=%.3f prepare=%.3f indirect=%.3f graphics=%.3f compute=%.3f ops=%.3f concat=%.3f submit=%.3f other=%.3f total=%.3f ms\n",
+                 build_n, (double)total.passes/build_n, (double)total.draws/build_n, (double)total.dispatches/build_n,
+                 (double)total.meta_ops/build_n, (double)total.sync_ops/build_n, (double)total.gpu_write_bos/build_n,
+                 (double)total.write_overflow/build_n, total.setup/build_n, total.marks/build_n, total.prepare/build_n,
+                 total.indirect/build_n, total.graphics/build_n, total.compute/build_n, total.ops/build_n,
+                 total.concat/build_n, total.submit/build_n, (total_build-measured)/build_n, total_build/build_n);
       }
    }
    return res;

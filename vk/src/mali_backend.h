@@ -30,6 +30,11 @@ struct mali_gpu_info {
 
 struct mali_kdev;
 
+struct mali_wait_prof {
+   uint64_t fence_calls, kb_calls, kb_ns, sync_ns;
+};
+extern _Thread_local struct mali_wait_prof mali_wait_prof;
+
 /* ---- M4: memory, submit, fences ---- */
 #define MALI_BO_CACHED (1u << 0) /* CPU-cached mapping: needs bo_cache() before GPU reads / after GPU writes */
 #define MALI_BO_EXPORT (1u << 1) /* dma-heap backed, can be exported as a dma-buf fd */
