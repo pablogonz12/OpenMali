@@ -13,4 +13,3 @@ cc -std=gnu11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I"$MESA/include" -I"$V/sr
    -o "$OUT/t_preload_mode" "$V/tests/t_preload_mode.c" "$V/src/mali_render.c" "$KB/src/fb.c" "$KB/src/draw.c" -lm -lpthread
 env MALI_CRC=write timeout 120 "$OUT/t_preload_mode"
 env MALI_CRC=1 timeout 120 "$OUT/t_preload_mode"
-env MALI_CRC=read-unsafe timeout 120 "$OUT/t_preload_mode"

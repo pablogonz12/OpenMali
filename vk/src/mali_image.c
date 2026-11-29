@@ -62,7 +62,7 @@ mali_binding_remove(struct mali_mem_binding *b)
 void
 mali_crc_kill_locked(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason)
 {
-   if (s && !mali_crc_read_unsafe() && !atomic_exchange(&s->dead, true) && getenv("MALI_PROF"))
+   if (s && !atomic_exchange(&s->dead, true) && getenv("MALI_PROF"))
       atomic_fetch_add(&crc_dead_counts[reason], 1);
 }
 
@@ -92,7 +92,7 @@ static void
 crc_init(void)
 {
    const char *e = getenv("MALI_CRC");
-   crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "write") == 0 || strcmp(e, "read-unsafe") == 0);
+   crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "write") == 0);
 }
 
 bool

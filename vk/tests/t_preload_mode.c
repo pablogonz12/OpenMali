@@ -65,19 +65,19 @@ int main(void)
    struct mali_frame f;
    unsetenv("MALI_BBOX32");
 
-   if (getenv("MALI_CRC") && (!strcmp(getenv("MALI_CRC"), "read-unsafe") || !strcmp(getenv("MALI_CRC"), "1"))) {
+   if (getenv("MALI_CRC") && !strcmp(getenv("MALI_CRC"), "1")) {
       struct mali_env env = {.arch = 11, .tile_log2 = 10};
       base(&f);
       f.area[0] = f.area[1] = 0; f.area[2] = f.width; f.area[3] = f.height;
       f.colour.crc_va = 0x1234567800ull;
       f.colour.crc_row_stride = 1024;
       memset(a, 0, sizeof a);
-      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "unsafe LOAD pack");
-      EXPECT((word(a, 12) & (15u << 28)) == (15u << 28), "unsafe CRC+ETE read/write");
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "CRC LOAD pack");
+      EXPECT((word(a, 12) & (15u << 28)) == (15u << 28), "CRC+ETE read/write");
       EXPECT(word(a, 34) == 0 && word(a, 35) == 0x40000000u, "LOAD clear colour");
       f.colour.clear = true;
       f.colour.clear_color[0] = 1.0f;
-      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "unsafe CLEAR pack");
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "CRC CLEAR pack");
       EXPECT(word(a, 34) == 0x0e0e0000u && word(a, 35) == 0x40000000u, "CLEAR hashed colour");
       struct mali_crc_snapshot s = {0};
       atomic_init(&s.dead, true);
