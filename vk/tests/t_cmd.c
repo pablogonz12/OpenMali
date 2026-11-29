@@ -718,6 +718,8 @@ test_crc_build_kill(const char *route)
          if (!strcmp(route, "mrt")) mali_crc_kill(&state, CRC_DEAD_MRT);
          if (!strcmp(route, "copy")) mali_crc_kill(&state, CRC_DEAD_COPY);
          if (!strcmp(route, "blit")) mali_crc_kill(&state, CRC_DEAD_BLIT);
+         if (!strcmp(route, "resolve")) mali_crc_kill(&state, CRC_DEAD_RESOLVE);
+         if (!strcmp(route, "clear")) mali_crc_kill(&state, CRC_DEAD_CLEAR);
       }
       f.area[2] = phase == 1 && !strcmp(route, "partial") ? W - 1 : W;
       f.pf_cand = phase == 1 && !strcmp(route, "intersect");
