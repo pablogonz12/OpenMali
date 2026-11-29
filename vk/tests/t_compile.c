@@ -496,6 +496,48 @@ test_wpos_center(void)
 }
 
 static void
+test_input_attachment_layer(void)
+{
+   printf("input attachment coordinates and fragment layer\n");
+   struct spv fs = load("input_attachment.frag.spv");
+   struct spv layer = load("fragment_layer.frag.spv");
+   if (!fs.w || !layer.w) { free(fs.w); free(layer.w); return; }
+   struct mali_lbinding binding = {MALI_DT_INPUT_ATTACHMENT, 1, 0, 1, 0, MALI_NO_IMM_SAMPLER};
+   struct mali_compile_layout layout = {0};
+   layout.nsets = 1;
+   layout.set[0] = (struct mali_lset){1, 1, 0, &binding};
+   for (unsigned arch = 10; arch <= 13; arch++) {
+      if (arch == 12) continue;
+      for (unsigned which = 0; which < 2; which++) {
+         pid_t pid = fork();
+         if (pid == 0) {
+            const struct spv *s = which ? &layer : &fs;
+            struct mali_compile_opts o = {.arch = arch, .stage = MALI_STAGE_FRAGMENT,
+               .spirv = s->w, .spirv_words = s->n, .layout = &layout, .cache_dir = ""};
+            struct mali_compiled c;
+            char err[256] = "";
+            int r = mali_compile(&o, &c, err, sizeof err);
+            if (!r) {
+               /* Frame argument low half is preloaded in r62. */
+               r = !(c.preload & (UINT64_C(1) << 62)) ||
+                   (!which && !c.fs_reads_frag_coord);
+               mali_compiled_free(&c);
+            }
+            _exit(r ? 1 : 0);
+         }
+         int status = 0;
+         CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+               WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "v%u %s uses framebuffer frame argument%s (status %d)",
+               arch, which ? "gl_Layer" : "input attachment",
+               which ? "" : " and fragment coordinates", status);
+      }
+   }
+   free(fs.w);
+   free(layer.w);
+}
+
+static void
 test_ycbcr(void)
 {
    printf("ycbcr lowering\n");
@@ -750,6 +792,7 @@ main(int argc, char **argv)
    t_xfb_key();
    test_ycbcr();
    test_wpos_center();
+   test_input_attachment_layer();
    test_subgroup();
    test_spec();
    test_errors();
