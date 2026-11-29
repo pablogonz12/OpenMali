@@ -35,7 +35,7 @@ struct mali_cmd_profile {
 static inline void
 mali_profile_preload(struct mali_cmd_profile *p, const struct mali_frame *f, uint64_t area)
 {
-   if (!f->has_colour || f->colour.clear || f->colour.dont_care)
+   if (!f->has_colour || f->colour.clear || f->colour.dont_care || f->profile_colour_dontcare)
       return;
    enum mali_pf_mode mode = mali_preload_mode(f);
    p->preload_modes[mode]++;

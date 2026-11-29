@@ -272,6 +272,7 @@ struct mali_frame {
    struct mali_att colour_x[3];           /* RT1..RT3: own va/row_stride/rt format and load/store flags. The hardware path rejects ncolour > 1 */
    bool compute;                          /* a single compute dispatch instead of a render pass: disp is used */
    bool profile_meta;                     /* a compute frame materialized by the meta path */
+   bool profile_colour_dontcare;          /* original DONT_CARE/NONE; does not affect rendering */
    struct mali_dispatch disp;
    struct mali_op *ops;                   /* M13: an ops frame (events/timestamps/availability, mali_event.h): malloc'd, owned by the frame */
    unsigned nops;

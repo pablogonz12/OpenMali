@@ -1277,6 +1277,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    f->colour.rt = t.rt;
    f->colour.row_stride = t.row_stride;
    f->colour.clear = ca->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   f->profile_colour_dontcare = !f->colour.clear && !is_load_op(ca->loadOp);
    f->colour.store = ca->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
    if (f->colour.clear)
       memcpy(f->colour.clear_color, ca->clearValue.color.float32, sizeof f->colour.clear_color);
@@ -1945,7 +1946,7 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          uint64_t area = (uint64_t)w * h, fb = (uint64_t)fr.width * fr.height;
          mali_profile_preload(p, &fr, area);
          unsigned load = !fr.has_colour ? MALI_PIXEL_NONE : fr.colour.clear ? MALI_PIXEL_CLEAR :
-                         fr.colour.dont_care ? MALI_PIXEL_DONTCARE : MALI_PIXEL_LOAD;
+                         (fr.colour.dont_care || fr.profile_colour_dontcare) ? MALI_PIXEL_DONTCARE : MALI_PIXEL_LOAD;
          struct mali_pixel_bucket bucket = {.fw = fr.width, .fh = fr.height, .rw = w, .rh = h,
             .samples = fr.samples > 1 ? fr.samples : 1, .load = load, .count = 1, .px = area};
          mali_pixel_hist_add(&p->pixel_hist, &bucket);
@@ -1955,8 +1956,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          p->pixel_msaa += fr.samples > 1;
          if (fr.has_colour) {
             p->pixel_clear += fr.colour.clear;
-            p->pixel_dontcare += !fr.colour.clear && fr.colour.dont_care;
-            p->pixel_load += !fr.colour.clear && !fr.colour.dont_care;
+            p->pixel_dontcare += load == MALI_PIXEL_DONTCARE;
+            p->pixel_load += load == MALI_PIXEL_LOAD;
          }
          if (area > (uint64_t)p->pixel_big_w * p->pixel_big_h) {
             p->pixel_big_w = w; p->pixel_big_h = h;
