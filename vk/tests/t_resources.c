@@ -17,6 +17,8 @@
 #include "mali_pipeline_layout.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
+#include "genxml/v10_pack.h"
+#include "lib/pan_encoder.h"
 
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
@@ -425,6 +427,30 @@ static int
 test_attr_instance(void)
 {
    uint32_t a[8];
+   /* Compare the entire descriptor against Mesa's generated v10 packer and
+    * divisor helper, including the POT and NPOT cases used by CTS. */
+   static const uint32_t divisors[] = {1, 2, 4, 8, 3, 5, 7, 20, 1000, 65535, 0xfffffff};
+   for (unsigned i = 0; i < sizeof(divisors) / sizeof(divisors[0]); i++) {
+      uint32_t d = divisors[i];
+      struct MALI_ATTRIBUTE m = {
+         MALI_ATTRIBUTE_header,
+         .attribute_type = MALI_ATTRIBUTE_TYPE_1D,
+         .frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE,
+         .format = 0x123, .buffer_index = 18, .offset = 16, .stride = 8,
+      };
+      if (d > 1 && !(d & (d - 1))) {
+         m.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
+         m.divisor_r = __builtin_ctz(d);
+      } else if (d > 1) {
+         m.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
+         m.divisor_d = pan_compute_npot_divisor(d, &m.divisor_r, &m.divisor_e);
+      }
+      struct mali_attribute_packed expected;
+      MALI_ATTRIBUTE_pack(&expected, &m);
+      kb_draw_attr_1d(a, 0x123, 0, 18, 16, 8);
+      kb_draw_attr_instance(a, d);
+      CHECK(!memcmp(a, &expected, sizeof(a)), "Mesa descriptor divisor %u", d);
+   }
    kb_draw_attr_1d(a, 0x123, 0, 18, 16, 8);
    kb_draw_attr_instance(a, 1);
    CHECK(((a[0] >> 4) & 0xf) == 1 && !(a[0] & (1u << 8)) && ((a[1] >> 6) & 3) == 1 && a[5] == 0 && a[2] == 16 && a[3] == 18 && a[4] == 8,
