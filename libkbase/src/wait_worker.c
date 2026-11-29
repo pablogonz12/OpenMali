@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "kbase_wait_worker.h"
 #include <errno.h>
 #include <fcntl.h>

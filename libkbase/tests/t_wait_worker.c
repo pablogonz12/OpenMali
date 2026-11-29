@@ -17,6 +17,11 @@ static int release(void *data, uint64_t target)
 	return 0;
 }
 static void lost(void *data) { struct state *s = data; atomic_store(&s->lost, 1); }
+static int release_failure(void *data, uint64_t target)
+{
+	(void)data; (void)target;
+	return -1;
+}
 static int until(atomic_int *value, int expected)
 {
 	struct timespec nap = {0, 1000000};
@@ -51,6 +56,22 @@ int main(void)
 	if (a < 0 || kb_wait_worker_submit(w, a, 9)) return 1;
 	close(a);
 	kb_wait_worker_destroy(w);
-	puts("ordered wait worker: delayed success, ordered error and cancellation passed");
+	atomic_store(&s.releases, 0);
+	atomic_store(&s.lost, 0);
+	if (kb_wait_worker_create(&w, release, lost, &s)) return 1;
+	a = eventfd(1, EFD_CLOEXEC);
+	if (a < 0 || kb_wait_worker_submit(w, a, 11)) return 1;
+	close(a); /* worker owns its own reference */
+	if (until(&s.releases, 1) || atomic_load(&s.target) != 11 ||
+	    atomic_load(&s.lost)) return 1;
+	kb_wait_worker_destroy(w);
+	atomic_store(&s.lost, 0);
+	if (kb_wait_worker_create(&w, release_failure, lost, &s)) return 1;
+	a = eventfd(1, EFD_CLOEXEC);
+	if (a < 0 || kb_wait_worker_submit(w, a, 12)) return 1;
+	close(a);
+	if (until(&s.lost, 1)) return 1;
+	kb_wait_worker_destroy(w);
+	puts("ordered wait worker: ready and delayed success, ordered error, release failure and cancellation passed");
 	return 0;
 }
