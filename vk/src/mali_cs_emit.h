@@ -168,6 +168,7 @@ struct mali_draw {
    unsigned ndyn;                         /* dynamic buffer descriptors (offset applied), written to driver-set entries MALI_DYN_BUF_START + i of VS and FS */
    uint32_t dyn_desc[MALI_MAX_DYN][8];
    bool indexed;                          /* vkCmdDrawIndexed: index_va/index_size/first_index/vertex_offset used (count = indexCount) */
+   bool index_null;                       /* explicitly bound null index buffer: every index is zero */
    uint64_t index_va;                     /* bound index buffer VA with offset applied */
    const uint8_t *index_cpu;              /* CPU view of index_va (NULL without a mapping); read at frame build for polygonMode LINE */
    uint32_t index_bytes;                  /* bytes from index_va to the buffer end */
@@ -199,6 +200,7 @@ struct mali_rec {
    const struct mali_bpush *push;
    const struct mali_bdyn *dyn;
    bool indexed;
+   bool index_null;
    uint64_t index_va;
    const uint8_t *index_cpu;
    uint32_t index_bytes;
@@ -321,6 +323,7 @@ int mali_frame_submit(const struct mali_hw *hw, const struct mali_frame *f);
 
 /* polygonMode LINE (mode 1: 6 indices per triangle) / POINT (mode 2: 3) from the assembled triangles of a list (8) / strip (10) / fan (12); see mali_cs_emit.c. out: 6 * n entries. */
 size_t mali_poly_assemble(unsigned mode, unsigned prim, const uint32_t *restart, const uint32_t *v, uint32_t n, uint32_t *out);
+int mali_poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw *o);
 
 /* mali_render.c: the tile the FBD declares (log2 of its area) and the FBD Bound Min/Max box (the render area rounded
  * outward to whole tiles, MALI_BBOX32 = 1: 32 px, 2: the whole attachment). */
