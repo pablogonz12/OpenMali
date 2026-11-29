@@ -95,7 +95,9 @@ mali_blend_eq(const struct mali_blend_eq_in *fx, uint32_t *eq, unsigned *cm)
    uint32_t ec = c.a | (c.na << 3) | (c.b << 4) | (c.nb << 7) | (c.c << 8) | (c.ic << 11);
    uint32_t ea = a.a | (a.na << 3) | (a.b << 4) | (a.nb << 7) | (a.c << 8) | (a.ic << 11);
    *eq = ec | (ea << 12);
-   *cm = bconst_bits(fx->src_c) | bconst_bits(fx->dst_c) | bconst_bits(fx->src_a) | bconst_bits(fx->dst_a);
+   /* In the alpha equation CONSTANT_COLOR selects its alpha component, just
+    * like CONSTANT_ALPHA; only the RGB equation can consume RGB constants. */
+   *cm = bconst_bits(fx->src_c) | bconst_bits(fx->dst_c) |
+         (bconst_bits(fx->src_a) ? 8u : 0u) | (bconst_bits(fx->dst_a) ? 8u : 0u);
    return 0;
 }
-
