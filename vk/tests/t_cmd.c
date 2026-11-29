@@ -1073,8 +1073,19 @@ ls_pass(VkCommandPool pool, const struct ls_case *c)
    }
    /* the frame still completes: build and submit through the fake backend */
    unsigned before = F.nsubmit;
+   struct mali_cmd_profile profile = {0};
+   mali_cmd_profile = &profile;
    r = mali_cmd_submit(vc);
+   mali_cmd_profile = NULL;
    CHECK(r == VK_SUCCESS && F.nsubmit == before + 1, "%s: submit %d frames +%u", c->name, r, F.nsubmit - before);
+   if (c->col) {
+      bool load = c->lcol == VK_ATTACHMENT_LOAD_OP_LOAD;
+      bool clear = c->lcol == VK_ATTACHMENT_LOAD_OP_CLEAR;
+      CHECK(profile.pixel_load == load && profile.pixel_clear == clear &&
+            profile.pixel_dontcare == (!load && !clear) &&
+            (profile.preload_px_intersect + profile.preload_px_always) == (load ? W * H : 0),
+            "%s: colour load category and preload pixels", c->name);
+   }
    return f;
 }
 
@@ -1130,6 +1141,37 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
 
 int main(int argc, char **argv)
 {
+   struct mali_cmd_profile pp = {0};
+   struct mali_frame pf = {.has_colour = true, .pf_cand = true, .ndraws = 2, .samples = 1};
+   pf.colour.va = pf.pf_src_va = 42;
+   const char *original_env = getenv("MALI_PRELOAD_INTERSECT");
+   char *saved_env = original_env ? strdup(original_env) : NULL;
+   CHECK(!original_env || saved_env, "save preload switch");
+   unsetenv("MALI_PRELOAD_INTERSECT");
+   mali_profile_preload(&pp, &pf, 4096);
+   pf.has_st = true;
+   mali_profile_preload(&pp, &pf, 262144);
+   setenv("MALI_PRELOAD_INTERSECT", "1", 1);
+   mali_profile_preload(&pp, &pf, 262144);
+   if (saved_env) {
+      setenv("MALI_PRELOAD_INTERSECT", saved_env, 1);
+      CHECK(getenv("MALI_PRELOAD_INTERSECT") && !strcmp(getenv("MALI_PRELOAD_INTERSECT"), saved_env),
+            "restore caller preload switch");
+      free(saved_env);
+   } else {
+      unsetenv("MALI_PRELOAD_INTERSECT");
+      CHECK(!getenv("MALI_PRELOAD_INTERSECT"), "restore absent preload switch");
+   }
+   CHECK(pp.preload_modes[MALI_PF_INTERSECT] == 1 && pp.preload_modes[MALI_PF_ALWAYS_ZS_ATTACHMENT] == 2 &&
+         pp.preload_px_intersect == 4096 && pp.preload_px_always == 524288,
+         "preload profile eligibility independent of switch");
+   struct mali_pixel_hist hist = {0};
+   for (unsigned i = 1; i <= 65; i++) {
+      struct mali_pixel_bucket b = {.fw = i, .fh = 1, .rw = i, .rh = 1,
+                                    .samples = 1, .load = MALI_PIXEL_CLEAR, .count = 1, .px = i};
+      mali_pixel_hist_add(&hist, &b);
+   }
+   CHECK(hist.other_count == 1 && hist.other_px == 65, "pixel histogram overflow");
    struct mali_frame cpu_read_frames[2] = {0};
    struct mali_cmd_buffer cpu_read_cmd = {.frames = cpu_read_frames, .nframes = 2};
    CHECK(!mali_cmd_has_cpu_reads(&cpu_read_cmd), "GPU-only indexed records need no CPU drain");
@@ -1266,8 +1308,27 @@ int main(int argc, char **argv)
       record_scene(cb, &k_scenes[scene - 1], vbh);
       r = EndCommandBuffer(cb);
       CHECK(r == VK_SUCCESS, "EndCommandBuffer %d", r);
+      struct mali_cmd_profile pixel_prof = {0};
+      mali_cmd_profile = &pixel_prof;
       r = mali_cmd_submit(vcmd);
+      mali_cmd_profile = NULL;
       CHECK(r == VK_SUCCESS, "mali_cmd_submit %d", r);
+      CHECK(pixel_prof.pixel_passes == 1 && pixel_prof.pixel_area == W * H && pixel_prof.pixel_fb == W * H &&
+            pixel_prof.pixel_clear == 1 && pixel_prof.pixel_load == 0 && pixel_prof.pixel_msaa == 0,
+            "pixel profile: passes %llu area %llu fb %llu clear %llu load %llu",
+            (unsigned long long)pixel_prof.pixel_passes, (unsigned long long)pixel_prof.pixel_area,
+            (unsigned long long)pixel_prof.pixel_fb, (unsigned long long)pixel_prof.pixel_clear,
+            (unsigned long long)pixel_prof.pixel_load);
+      unsigned buckets = 0;
+      for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
+         if (pixel_prof.pixel_hist.b[i].count) {
+            const struct mali_pixel_bucket *b = &pixel_prof.pixel_hist.b[i];
+            CHECK(b->fw == W && b->fh == H && b->rw == W && b->rh == H &&
+                  b->load == MALI_PIXEL_CLEAR && b->samples == 1 && b->count == 1 && b->px == W * H,
+                  "pixel histogram recorded frame");
+            buckets++;
+         }
+      CHECK(buckets == 1, "one pixel histogram bucket");
       CHECK(F.nsubmit == 1, "frames submitted %u", F.nsubmit);
       printf("{\"test\":\"t_cmd%d\",\"scene\":%d,\"frames\":%u,\"pass\":%s}\n", ARCH, scene, F.nsubmit, g_fail ? "false" : "true");
    }

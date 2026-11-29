@@ -1277,6 +1277,7 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    f->colour.rt = t.rt;
    f->colour.row_stride = t.row_stride;
    f->colour.clear = ca->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   f->profile_colour_dontcare = !f->colour.clear && !is_load_op(ca->loadOp);
    f->colour.store = ca->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
    if (f->colour.clear)
       memcpy(f->colour.clear_color, ca->clearValue.color.float32, sizeof f->colour.clear_color);
@@ -1449,6 +1450,12 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       d.dirty = MALI_D_ALL;
       for (int i = 0; i < 4; i++) d.sc[i] = f->area[i];
       d.vp[0] = (float)f->area[0]; d.vp[1] = (float)f->area[1]; d.vp[2] = (float)f->area[2]; d.vp[3] = (float)f->area[3]; d.vp[5] = 1.0f;
+      if (pi == 0) {
+         /* the colour preload is draws[0]: mali_frame_build may run it as pre-frame shader 0 instead (mali_preload_mode) */
+         f->pf_cand = f->ndraws == 0;
+         f->pf_src_va = pre[pi].src->va[0];
+         f->pf_zs_load = pre[1].on;
+      }
       if (mali_frame_add_draw(f, &d))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
@@ -1928,6 +1935,36 @@ mali_cmd_submit(struct vk_command_buffer *vk)
           * nothing to nothing would memcpy() to a NULL destination; there is nothing for submit_multi() to do. */
          free(cs);
          continue;
+      }
+      /* One RUN_FRAGMENT is emitted for each successful graphics frame.
+       * These dimensions are the raw fragment bbox in emit_fragment, not the
+       * tile-aligned FBD bounds. Compute meta jobs are deliberately excluded. */
+      if (mali_cmd_profile && !fr.compute && !fr.nops) {
+         struct mali_cmd_profile *p = mali_cmd_profile;
+         unsigned w = fr.area[2] > 1 ? fr.area[2] : 1;
+         unsigned h = fr.area[3] > 1 ? fr.area[3] : 1;
+         uint64_t area = (uint64_t)w * h, fb = (uint64_t)fr.width * fr.height;
+         mali_profile_preload(p, &fr, area);
+         unsigned load = !fr.has_colour ? MALI_PIXEL_NONE : fr.colour.clear ? MALI_PIXEL_CLEAR :
+                         (fr.colour.dont_care || fr.profile_colour_dontcare) ? MALI_PIXEL_DONTCARE : MALI_PIXEL_LOAD;
+         struct mali_pixel_bucket bucket = {.fw = fr.width, .fh = fr.height, .rw = w, .rh = h,
+            .samples = fr.samples > 1 ? fr.samples : 1, .load = load, .count = 1, .px = area};
+         mali_pixel_hist_add(&p->pixel_hist, &bucket);
+         p->pixel_passes++;
+         p->pixel_area += area;
+         p->pixel_fb += fb;
+         p->pixel_msaa += fr.samples > 1;
+         if (fr.has_colour) {
+            p->pixel_clear += fr.colour.clear;
+            p->pixel_dontcare += load == MALI_PIXEL_DONTCARE;
+            p->pixel_load += load == MALI_PIXEL_LOAD;
+         }
+         if (area > (uint64_t)p->pixel_big_w * p->pixel_big_h) {
+            p->pixel_big_w = w; p->pixel_big_h = h;
+         }
+         if (fb > (uint64_t)p->pixel_fb_w * p->pixel_fb_h) {
+            p->pixel_fb_w = fr.width; p->pixel_fb_h = fr.height;
+         }
       }
       if (nall + n > capall) {
          capall = (nall + n) * 2;

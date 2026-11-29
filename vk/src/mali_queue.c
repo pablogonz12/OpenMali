@@ -4,6 +4,8 @@
  * called from the runtime's submit thread, one submission at a time. */
 #include "mali_queue.h"
 #include "mali_fprof.h"
+#include "mali_pixel_hist.h"
+#include "mali_cs_emit.h"
 #include <pthread.h>
 #include <time.h>
 static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -11,6 +13,16 @@ static double prof_acc[6]; static unsigned prof_n;
 static pthread_once_t queue_prof_once = PTHREAD_ONCE_INIT;
 static bool queue_prof;
 static void queue_prof_init(void) { queue_prof = getenv("MALI_PROF") != NULL; }
+/* Process-wide, rather than thread-local: different submit threads belong to
+ * one process and must contribute to the same pixel budget. */
+static pthread_mutex_t pixels_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+   uint64_t submits, passes, area, fb, loads, clears, dontcare, msaa;
+   unsigned big_w, big_h, fb_w, fb_h;
+   double start_ms;
+   struct mali_pixel_hist hist;
+   uint64_t preload_modes[MALI_PF_NMODES], preload_px_intersect, preload_px_always;
+} pixels;
 
 #include <errno.h>
 #include <fcntl.h>
@@ -861,6 +873,73 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       return vk_queue_set_lost(vq, "queue signal import failed: %d", res); /* GPU work is in flight, its fence is lost */
    if (queue_prof) {
       double p3 = prof_now();
+      pthread_mutex_lock(&pixels_lock);
+      if (!pixels.submits) pixels.start_ms = p0;
+      pixels.submits++;
+      pixels.passes += build_prof.pixel_passes;
+      pixels.area += build_prof.pixel_area;
+      pixels.fb += build_prof.pixel_fb;
+      pixels.loads += build_prof.pixel_load;
+      pixels.clears += build_prof.pixel_clear;
+      pixels.dontcare += build_prof.pixel_dontcare;
+      pixels.msaa += build_prof.pixel_msaa;
+      for (unsigned i = 0; i < MALI_PF_NMODES; i++)
+         pixels.preload_modes[i] += build_prof.preload_modes[i];
+      pixels.preload_px_intersect += build_prof.preload_px_intersect;
+      pixels.preload_px_always += build_prof.preload_px_always;
+      for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
+         if (build_prof.pixel_hist.b[i].count)
+            mali_pixel_hist_add(&pixels.hist, &build_prof.pixel_hist.b[i]);
+      pixels.hist.other_count += build_prof.pixel_hist.other_count;
+      pixels.hist.other_px += build_prof.pixel_hist.other_px;
+      if ((uint64_t)build_prof.pixel_big_w * build_prof.pixel_big_h > (uint64_t)pixels.big_w * pixels.big_h) {
+         pixels.big_w = build_prof.pixel_big_w; pixels.big_h = build_prof.pixel_big_h;
+      }
+      if ((uint64_t)build_prof.pixel_fb_w * build_prof.pixel_fb_h > (uint64_t)pixels.fb_w * pixels.fb_h) {
+         pixels.fb_w = build_prof.pixel_fb_w; pixels.fb_h = build_prof.pixel_fb_h;
+      }
+      if (pixels.submits % 200 == 0) {
+         double count = (double)pixels.submits, sec = (p3 - pixels.start_ms) / 1000.0;
+         uint64_t always = 0;
+         for (unsigned i = 0; i < MALI_PF_NMODES; i++)
+            if (i != MALI_PF_INTERSECT) always += pixels.preload_modes[i];
+         fprintf(stderr, "PROF/pixels_partial submits=%llu passes=%.2f px_render_area=%.2f px_fb=%.2f load_passes=%.2f clear_passes=%.2f dontcare_passes=%.2f msaa_passes=%.2f totals=%llu,%llu,%llu,%llu,%llu,%llu,%llu biggest=%ux%u largest_fb=%ux%u wall_s=%.3f px_per_s=%.2f bbox=raw preload_intersect=%.2f preload_always=%.2f zs_attachment=%.2f zs_load=%.2f clean_tile=%.2f msaa=%.2f resolve=%.2f src=%.2f empty=%.2f no_candidate=%.2f px_load_intersect=%.2f px_load_always=%.2f eligibility=would_be\n",
+                 (unsigned long long)pixels.submits, pixels.passes/count, pixels.area/count, pixels.fb/count,
+                 pixels.loads/count, pixels.clears/count, pixels.dontcare/count, pixels.msaa/count,
+                 (unsigned long long)pixels.passes, (unsigned long long)pixels.area, (unsigned long long)pixels.fb,
+                 (unsigned long long)pixels.loads, (unsigned long long)pixels.clears,
+                 (unsigned long long)pixels.dontcare, (unsigned long long)pixels.msaa,
+                 pixels.big_w, pixels.big_h, pixels.fb_w, pixels.fb_h, sec, sec > 0 ? pixels.area/sec : 0.0,
+                 pixels.preload_modes[MALI_PF_INTERSECT]/count, always/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_ZS_ATTACHMENT]/count, pixels.preload_modes[MALI_PF_ALWAYS_ZS_LOAD]/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_CLEAN_TILE]/count, pixels.preload_modes[MALI_PF_ALWAYS_MSAA]/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_RESOLVE]/count, pixels.preload_modes[MALI_PF_ALWAYS_SRC]/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_EMPTY]/count, pixels.preload_modes[MALI_PF_NONE]/count,
+                 pixels.preload_px_intersect/count, pixels.preload_px_always/count);
+      }
+      if (pixels.submits == 200 || pixels.submits % 1000 == 0) {
+         bool used[MALI_PIXEL_BUCKETS] = {0};
+         static const char *names[] = {"none", "load", "clear", "dontcare"};
+         fprintf(stderr, "PROF/pixels_top submits=%llu", (unsigned long long)pixels.submits);
+         for (unsigned rank = 0; rank < 8; rank++) {
+            int best = -1;
+            for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
+               if (!used[i] && pixels.hist.b[i].count &&
+                   (best < 0 || pixels.hist.b[i].count > pixels.hist.b[best].count))
+                  best = (int)i;
+            if (best < 0) break;
+            used[best] = true;
+            const struct mali_pixel_bucket *b = &pixels.hist.b[best];
+            fprintf(stderr, " [%ux%u,%ux%u,%s,%u count=%llu per_submit=%.3f px_share=%.2f%%]",
+                    b->fw, b->fh, b->rw, b->rh, names[b->load], b->samples,
+                    (unsigned long long)b->count, (double)b->count/pixels.submits,
+                    pixels.area ? 100.0 * b->px/pixels.area : 0.0);
+         }
+         fprintf(stderr, " other_count=%llu other_px_share=%.2f%% bbox=raw\n",
+                 (unsigned long long)pixels.hist.other_count,
+                 pixels.area ? 100.0 * pixels.hist.other_px/pixels.area : 0.0);
+      }
+      pthread_mutex_unlock(&pixels_lock);
       prof_acc[0] += p1 - p0; prof_acc[1] += p2 - p1; prof_acc[2] += p3 - p2;
       prof_acc[3] += ph - p1; prof_acc[4] += p2 - ph;
       if (++prof_n % 200 == 0) {
