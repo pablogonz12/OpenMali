@@ -2,6 +2,7 @@
 /* Real backend over libkbase (driver/libkbase): probe GPU id/arch/cores from kbase_props and own
  * one kernel context plus one CSF queue per VkDevice. */
 #include "mali_backend.h"
+#include "mali_crc.h"
 #include "mali_ring_wait.h"
 
 #include <errno.h>
@@ -652,9 +653,12 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
    for (;;) {
       if (pthread_mutex_trylock(&k->wait_lock) == 0) {
          struct kb_event ev;
-         while (kb_event_read(k->ctx, &ev, 0) > 0)
+         while (kb_event_read(k->ctx, &ev, 0) > 0) {
+            if (ev.group >= 0)
+               mali_crc_fault();
             if (ev.fatal || getenv("MALI_PIPE_DBG"))
                fprintf(stderr, "mali_vk: %sevent: %s\n", ev.fatal ? "FATAL " : "", ev.text);
+         }
          pthread_mutex_unlock(&k->wait_lock);
       }
       bool faulted = kb_queue_faulted(&k->queue);
@@ -793,6 +797,14 @@ static uint64_t memprof_now(void)
    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
 }
 _Thread_local struct mali_wait_prof mali_wait_prof;
+static void
+crc_observe_event(const struct kb_event *ev, void *user)
+{
+   (void)user;
+   if (ev->group >= 0)
+      mali_crc_fault();
+}
+
 static int
 kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
 {
@@ -838,7 +850,9 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       int slice = left > 20 ? 20 : (int)left;
       pthread_mutex_lock(&k->wait_lock);
       uint64_t start = memprof_enabled ? memprof_now() : 0;
-      int r = kb_fence_wait(k->ctx, fence_fd, slice);
+      int r = kb_fence_wait_observe(k->ctx, fence_fd, slice, crc_observe_event, NULL);
+      if (r == -EIO)
+         mali_crc_fault();
       if (memprof_enabled) {
          mali_wait_prof.kb_calls++;
          mali_wait_prof.kb_ns += memprof_now() - start;
@@ -870,11 +884,17 @@ static bool
 kbase_device_lost(struct mali_kdev *k)
 {
    bool l = k->lost || (k->queue_live && kb_queue_faulted(&k->queue));
+   /* A terminated group executes nothing: frames packed before notification cannot run. */
+   if (l)
+      mali_crc_fault();
    if (l && getenv("MALI_PIPE_DBG")) {
       struct kb_event ev;
       fprintf(stderr, "mali_vk: device lost (lost=%d faulted=%d)\n", (int)k->lost, (int)(k->queue_live && kb_queue_faulted(&k->queue)));
-      while (kb_event_read(k->ctx, &ev, 0) > 0)
+      while (kb_event_read(k->ctx, &ev, 0) > 0) {
+         if (ev.group >= 0)
+            mali_crc_fault();
          fprintf(stderr, "mali_vk: event: %s\n", ev.text);
+      }
    }
    return l;
 }
@@ -1041,9 +1061,12 @@ kbase_wait_counter(struct mali_kdev *k, const volatile uint64_t *c, uint64_t tar
       }
       if (pthread_mutex_trylock(&k->wait_lock) == 0) {
          struct kb_event ev;
-         while (kb_event_read(k->ctx, &ev, 0) > 0)
+         while (kb_event_read(k->ctx, &ev, 0) > 0) {
+            if (ev.group >= 0)
+               mali_crc_fault();
             if (ev.fatal)
                fprintf(stderr, "mali_vk: %s\n", ev.text);
+         }
          pthread_mutex_unlock(&k->wait_lock);
       }
       if (k->lost || kb_queue_faulted(&k->queue)) {

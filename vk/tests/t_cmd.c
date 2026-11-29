@@ -22,6 +22,7 @@
 
 #include "mali_cmd.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_query_core.h"
@@ -174,6 +175,15 @@ static uint32_t g_viewport_expected[2];
 static uint32_t *g_tctx;
 static uint8_t *g_fbd;
 static int g_after_smp;
+static bool g_crc_fault_after_decision;
+void mali_test_crc_after_decision(void);
+void mali_test_crc_after_decision(void)
+{
+   if (g_crc_fault_after_decision) {
+      g_crc_fault_after_decision = false;
+      mali_crc_fault();
+   }
+}
 static void *hw_alloc(void *u, size_t n, size_t al, uint64_t *va)
 {
    void *p = kb_arena_alloc(&((struct fx *)u)->ar, n, al, va);
@@ -239,8 +249,31 @@ static int res_pipeline(VkPipeline p, struct mali_gfx_state *o)
    return 0;
 }
 static VkImageView g_resolve_test_view;
+static struct mali_crc_state *g_resolve_crc;
+static struct mali_image *g_crc_image;
+static struct mali_image *g_crc_msaa_image;
+static VkImageView g_crc_msaa_view, g_crc_resolve_view;
 static int res_view(VkImageView v, struct mali_cmd_target *o)
 {
+   if (v && v == g_crc_msaa_view) {
+      *o = (struct mali_cmd_target){.va = g_crc_msaa_image->va, .row_stride = W * 4,
+         .width = W, .height = H, .samples = 4, .surface_stride = W * H * 4};
+      return 0;
+   }
+   if (v && v == g_crc_resolve_view)
+      return res_view((VkImageView)(uintptr_t)1, o);
+   if ((uintptr_t)v == 12) {
+      *o = (struct mali_cmd_target){.va = F.rt.gpu_va, .row_stride = W * 4,
+         .width = W, .height = H, .samples = 1};
+      return 0;
+   }
+   if ((uintptr_t)v == 10 || (uintptr_t)v == 11) {
+      bool dst = (uintptr_t)v == 11;
+      *o = (struct mali_cmd_target){.va = F.rt.gpu_va, .row_stride = W * 4,
+         .width = W, .height = H, .samples = dst ? 1 : 4,
+         .crc_state = dst ? g_resolve_crc : NULL};
+      return 0;
+   }
    /* --loadstore attachment handles: 1 = RGBA8 colour, 2 = D32F depth, 3 = D32F + S8 (depth and stencil, separate plane VAs),
     * 4 = D24X8 (LOAD is unsupported but NONE is not). Handle 2 is also the D32 depth-only view of --extra logicOp-retained. */
    if ((uintptr_t)v == 5) { /* 4x colour: 64 x 32 */
@@ -268,6 +301,13 @@ static int res_view(VkImageView v, struct mali_cmd_target *o)
    }
    if ((uintptr_t)v == 1 || (g_resolve_test_view && v == g_resolve_test_view)) {
       *o = (struct mali_cmd_target){.va = F.rt.gpu_va, .row_stride = W * 4, .width = W, .height = H, .rt = NULL};
+      if ((uintptr_t)v == 1 && g_crc_image) {
+         o->va = g_crc_image->va;
+         o->samples = 1;
+         o->crc_va = g_crc_image->crc_bo.gpu_va;
+         o->crc_row_stride = g_crc_image->crc_row_stride;
+         o->crc_state = g_crc_image->crc_state;
+      }
       return 0;
    }
    if ((uintptr_t)v == 2 || (uintptr_t)v == 3 || (uintptr_t)v == 4) {
@@ -280,7 +320,11 @@ static int res_view(VkImageView v, struct mali_cmd_target *o)
    }
    return -1;
 }
-static int res_image(VkImage i, struct mali_cmd_target *o) { return res_view((VkImageView)i, o); }
+static int res_image(VkImage i, struct mali_cmd_target *o) {
+   if (g_crc_image && i == mali_image_to_handle(g_crc_image))
+      return res_view((VkImageView)(uintptr_t)1, o);
+   return res_view((VkImageView)i, o);
+}
 static int res_shader(const struct vk_shader *s, const struct mali_compiled **c, uint64_t *va) { return -1; }
 /* M15 write tracking: the fill/update case below needs a stand-in for the VkDeviceMemory behind a handle (the
  * mark path only compares pointers); NULL everywhere else, which is what the other cases rely on. */
@@ -352,6 +396,24 @@ test_resolve_mismatched_view(VkCommandPool pool)
    DFN(EndCommandBuffer);
    CHECK(EndCommandBuffer(cb) == VK_SUCCESS && m->nframes == 1,
          "mismatched resolve must skip without recording a copy");
+   struct mali_crc_state snap = {0};
+   pthread_mutex_init(&snap.lock, NULL);
+   atomic_init(&snap.dead, false);
+   dst.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   dst.crc_state = &snap;
+   vc = new_cmd(pool, &cb);
+   mali_CmdBeginRendering(cb, &ri);
+   CHECK(atomic_load(&snap.dead), "resolve destination CRC must die at recording");
+   atomic_store(&snap.dead, false);
+   g_resolve_crc = &snap;
+   ca.imageView = (VkImageView)(uintptr_t)10;
+   ca.resolveImageView = (VkImageView)(uintptr_t)11;
+   ca.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   vc = new_cmd(pool, &cb);
+   mali_CmdBeginRendering(cb, &ri);
+   CHECK(atomic_load(&snap.dead), "inline MSAA resolve destination CRC must die at recording");
+   g_resolve_crc = NULL;
+   pthread_mutex_destroy(&snap.lock);
    g_resolve_test_view = VK_NULL_HANDLE;
 }
 
@@ -371,6 +433,7 @@ static VkRenderingInfo rendering_info(VkRenderingAttachmentInfo *ca, bool clear)
 }
 
 static bool g_ops_in_pass;
+static bool g_crc_clear_in_pass;
 static uint64_t g_occ_va;   /* --m13: occlusion counter address set after BeginRendering (mali_cmd_set_occlusion) */
 
 static void record_scene(VkCommandBuffer cb, const struct scene *sc, VkBuffer vbuf)
@@ -385,6 +448,11 @@ static void record_scene(VkCommandBuffer cb, const struct scene *sc, VkBuffer vb
    VkRenderingAttachmentInfo ca;
    VkRenderingInfo ri = rendering_info(&ca, true);
    mali_CmdBeginRendering(cb, &ri);
+   if (g_crc_clear_in_pass) {
+      VkClearAttachment a = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+      VkClearRect rect = {.rect = {{0, 0}, {W, H}}, .layerCount = 1};
+      mali_CmdClearAttachments(cb, 1, &a, 1, &rect);
+   }
    if (g_occ_va)
       mali_cmd_set_occlusion(mali_cmd_buffer_from_vk(vk_command_buffer_from_handle(cb)), g_occ_va, MALI_OCC_MODE_COUNTER);
    CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)1);
@@ -411,6 +479,161 @@ static void record_scene(VkCommandBuffer cb, const struct scene *sc, VkBuffer vb
       mali_cmd_push_ops(mali_cmd_buffer_from_vk(vk_command_buffer_from_handle(cb)), &e, 1);
    }
    mali_CmdEndRendering(cb);
+}
+
+/* An actual bound, eligible image, with the existing fake view resolver and
+ * command submission fixture. Run each case in a fresh process for counters. */
+static void
+test_crc_wiring(VkCommandPool pool, const char *route)
+{
+   DFN(CreateImage); DFN(GetImageMemoryRequirements); DFN(AllocateMemory);
+   DFN(BindImageMemory); DFN(DestroyImage); DFN(FreeMemory); DFN(EndCommandBuffer);
+   VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+   VkImage image = VK_NULL_HANDLE;
+   CHECK(CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS, "wiring image");
+   if (!image) return;
+   VkMemoryRequirements req;
+   GetImageMemoryRequirements(dev, image, &req);
+   VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size, .memoryTypeIndex = 0};
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   CHECK(AllocateMemory(dev, &ai, NULL, &mem) == VK_SUCCESS, "wiring memory");
+   if (!mem) { DestroyImage(dev, image, NULL); return; }
+   CHECK(BindImageMemory(dev, image, mem, 0) == VK_SUCCESS, "wiring bind");
+   g_crc_image = mali_image_from_handle(image);
+   CHECK(g_crc_image->crc_have, "wiring eligible CRC image");
+   bool transfer = !strcmp(route, "copy_image") || !strcmp(route, "copy_buffer") ||
+                   !strcmp(route, "blit") || !strcmp(route, "resolve") || !strcmp(route, "resolve_attachment");
+   VkImage src = VK_NULL_HANDLE;
+   VkDeviceMemory src_mem = VK_NULL_HANDLE;
+   if (transfer && strcmp(route, "copy_buffer")) {
+      ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      if (!strncmp(route, "resolve", 7)) ci.samples = VK_SAMPLE_COUNT_4_BIT;
+      CHECK(CreateImage(dev, &ci, NULL, &src) == VK_SUCCESS, "source image");
+      if (!src) goto cleanup;
+      GetImageMemoryRequirements(dev, src, &req);
+      ai.allocationSize = req.size;
+      CHECK(AllocateMemory(dev, &ai, NULL, &src_mem) == VK_SUCCESS, "source memory");
+      if (!src_mem) goto cleanup;
+      CHECK(BindImageMemory(dev, src, src_mem, 0) == VK_SUCCESS, "source bind");
+   }
+   struct vk_buffer *vb = make_buffer(F.vb.gpu_va, sizeof k_pos);
+   vb->usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   VkCommandBuffer cb;
+   struct vk_command_buffer *vc = new_cmd(pool, &cb);
+   g_crc_clear_in_pass = !strcmp(route, "clear_attachments");
+   record_scene(cb, &k_scenes[0], vk_buffer_to_handle(vb));
+   g_crc_clear_in_pass = false;
+   CHECK(EndCommandBuffer(cb) == VK_SUCCESS, "wiring full pass end");
+   for (unsigned i = 0; i < 2; i++) {
+      if (i && (transfer || !strcmp(route, "mrt") || !strcmp(route, "clear"))) {
+         VkCommandBuffer route_cb;
+         struct vk_command_buffer *route_vc = new_cmd(pool, &route_cb);
+         if (!strcmp(route, "mrt")) {
+            VkRenderingAttachmentInfo a[2];
+            VkRenderingInfo ri = rendering_info(&a[0], true);
+            a[1] = a[0];
+            a[1].imageView = (VkImageView)(uintptr_t)12;
+            ri.colorAttachmentCount = 2;
+            mali_CmdBeginRendering(route_cb, &ri);
+            mali_CmdEndRendering(route_cb);
+         } else if (!strcmp(route, "clear")) {
+            VkClearColorValue color = {0};
+            VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            mali_CmdClearColorImage(route_cb, image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+         } else if (!strcmp(route, "resolve_attachment")) {
+            struct mali_image_view msaa = {0}, dst = {0};
+            msaa.vk.base.type = dst.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+            msaa.vk.image = &mali_image_from_handle(src)->vk;
+            g_crc_msaa_image = mali_image_from_handle(src);
+            dst.vk.image = &g_crc_image->vk;
+            msaa.vk.view_format = dst.vk.view_format = VK_FORMAT_R8G8B8A8_UNORM;
+            g_crc_msaa_view = mali_image_view_to_handle(&msaa);
+            g_crc_resolve_view = mali_image_view_to_handle(&dst);
+            VkRenderingAttachmentInfo a;
+            VkRenderingInfo ri = rendering_info(&a, true);
+            a.imageView = g_crc_msaa_view;
+            a.resolveImageView = g_crc_resolve_view;
+            a.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            mali_CmdBeginRendering(route_cb, &ri);
+            CHECK(atomic_load(&g_crc_image->crc_state->dead), "MSAA resolve killed at BeginRendering");
+            mali_CmdEndRendering(route_cb);
+            g_crc_msaa_view = g_crc_resolve_view = VK_NULL_HANDLE;
+            g_crc_msaa_image = NULL;
+         } else {
+            VkImageSubresourceLayers sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            if (!strcmp(route, "copy_image")) {
+               DFN(CmdCopyImage);
+               VkImageCopy r = {.srcSubresource = sub,
+                  .dstSubresource = sub, .extent = {1, 1, 1}};
+               CmdCopyImage(route_cb, src, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            } else if (!strcmp(route, "copy_buffer")) {
+               DFN(CmdCopyBufferToImage);
+               VkBufferImageCopy r = {.imageSubresource = sub, .imageExtent = {1, 1, 1}};
+               CmdCopyBufferToImage(route_cb, vk_buffer_to_handle(vb), image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            } else if (!strcmp(route, "blit")) {
+               VkImageBlit2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2, .srcSubresource = sub,
+                  .dstSubresource = sub, .srcOffsets = {{0, 0, 0}, {1, 1, 1}},
+                  .dstOffsets = {{0, 0, 0}, {1, 1, 1}}};
+               VkBlitImageInfo2 info = {.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2, .srcImage = src,
+                  .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImage = image, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                  .regionCount = 1, .pRegions = &r, .filter = VK_FILTER_NEAREST};
+               mali_CmdBlitImage2(route_cb, &info);
+            } else {
+               VkImageResolve2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2, .srcSubresource = sub,
+                  .dstSubresource = sub, .extent = {1, 1, 1}};
+               VkResolveImageInfo2 info = {.sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2, .srcImage = src,
+                  .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImage = image, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                  .regionCount = 1, .pRegions = &r};
+               mali_CmdResolveImage2(route_cb, &info);
+            }
+         }
+         CHECK(EndCommandBuffer(route_cb) == VK_SUCCESS, "route end");
+         CHECK(mali_cmd_submit(route_vc) == VK_SUCCESS, "route submit");
+         vc = new_cmd(pool, &cb);
+         record_scene(cb, &k_scenes[0], vk_buffer_to_handle(vb));
+         CHECK(EndCommandBuffer(cb) == VK_SUCCESS, "post-route full pass end");
+      }
+      g_fbd = NULL;
+      CHECK(mali_cmd_submit(vc) == VK_SUCCESS && g_fbd, "wiring submit %u", i);
+      if (g_fbd) {
+         uint32_t flags; memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         uint32_t expected = i && (transfer || !strcmp(route, "mrt") || !strcmp(route, "clear")) ? 0 : (3u << 30);
+         CHECK((flags & (3u << 30)) == expected, "%s flags %u", route, i);
+      }
+   }
+   FILE *log = tmpfile(); int saved = dup(STDERR_FILENO);
+   CHECK(log && saved >= 0, "wiring counter capture");
+   if (log && saved >= 0) {
+      fflush(stderr); dup2(fileno(log), STDERR_FILENO); mali_crc_dead_print();
+      fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+      rewind(log); char line[1024] = {0}; if (!fgets(line, sizeof line, log)) line[0] = '\0';
+      CHECK(strstr(line, !strcmp(route, "mrt") ? "dead_by_mrt=1" : "dead_by_mrt=0"), "wiring counter %s", line);
+      CHECK(strstr(line, !strcmp(route, "clear") ? "dead_by_clear=1" : "dead_by_clear=0"), "wiring counter %s", line);
+      if (transfer) {
+         const char *key = !strncmp(route, "copy_", 5) ? "dead_by_copy=1" :
+                           !strcmp(route, "blit") ? "dead_by_blit=1" : "dead_by_resolve=1";
+         CHECK(strstr(line, key), "transfer CRC counter %s", line);
+      }
+      if (!transfer && strcmp(route, "mrt") && strcmp(route, "clear")) {
+         for (const char *p = line; (p = strstr(p, "dead_by_")); p++) {
+            const char *eq = strchr(p, '=');
+            CHECK(eq && strtoull(eq + 1, NULL, 10) == 0, "positive CRC counter %s", line);
+         }
+      }
+      fclose(log);
+   }
+   vk_buffer_finish(vb);
+   free(vb);
+cleanup:
+   g_crc_image = NULL;
+   if (src) DestroyImage(dev, src, NULL);
+   if (src_mem) FreeMemory(dev, src_mem, NULL);
+   DestroyImage(dev, image, NULL);
+   FreeMemory(dev, mem, NULL);
 }
 
 struct gate_read_submit {
@@ -621,6 +844,181 @@ static struct mali_hw make_hw(void)
                               .heap_chunk_size = F.heap.chunk_size, .geo_cpu = F.geo.cpu, .geo_va = F.geo.gpu_va,
                               .sync_va = F.sync.gpu_va};
    return hw;
+}
+
+static void
+test_crc_geometry_fault(bool during_pack)
+{
+   struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                          .has_colour = true, .samples = 1};
+   struct mali_crc_state snap = {0};
+   pthread_mutex_init(&snap.lock, NULL);
+   atomic_init(&snap.dead, false);
+   f.colour.va = F.rt.gpu_va;
+   f.colour.row_stride = W * 4;
+   f.colour.store = true;
+   f.colour.crc_va = 0x1234567800ull;
+   f.colour.crc_row_stride = 128;
+   f.colour.crc_state = &snap;
+   struct mali_draw draw = {0};
+   draw.gfx.vs = &g_vs;
+   draw.gfx.fs = &g_fs;
+   draw.count = 3;
+   CHECK(!mali_frame_add_draw(&f, &draw), "CRC geometry draw");
+   CHECK(f.ndraws == 1, "CRC test has geometry");
+   struct mali_hw hw = make_hw();
+   g_crc_fault_after_decision = during_pack;
+   for (unsigned i = 0; i < 2; i++) {
+      if (i && !during_pack) mali_crc_fault();
+      hw_job_begin(&F);
+      g_fbd = NULL;
+      uint64_t *cs = NULL;
+      unsigned n = 0;
+      int rc = mali_frame_build(&hw, &f, &cs, &n);
+      CHECK(!rc && g_fbd, "CRC geometry frame build %u rc=%d", i, rc);
+      if (g_fbd) {
+         uint32_t flags;
+         memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (i ? 0u : (3u << 30)),
+               "CRC geometry flags before/after fault %u", i);
+      }
+      bool found = false;
+      uint64_t ptr = 0;
+      for (unsigned j = 0; j < n; j++) {
+         if ((cs[j] >> 56) == KB_CS_OP_MOVE48 && ((cs[j] >> 48) & 255) == 40) {
+            found = true;
+            ptr = cs[j];
+         }
+      }
+      CHECK(found, "CRC extension pointer present frame %u", i);
+      CHECK(!!(ptr & 2u) == !i, "CRC extension pointer frame %u", i);
+      free(cs);
+   }
+   CHECK(!g_crc_fault_after_decision, "fault hook fired");
+   if (during_pack) {
+      FILE *log = tmpfile(); int saved = dup(STDERR_FILENO);
+      CHECK(log && saved >= 0, "CRC profile capture");
+      if (log && saved >= 0) {
+         fflush(stderr); dup2(fileno(log), STDERR_FILENO); mali_crc_prof_print();
+         fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+         rewind(log); char line[1024] = {0};
+         if (!fgets(line, sizeof line, log)) line[0] = '\0';
+         CHECK(strstr(line, "passes=2 crc_write=1"), "profile uses captured decision: %s", line);
+         fclose(log);
+      }
+   }
+   CHECK(atomic_load(&snap.dead), "fault kills image at build");
+   mali_frame_finish(&f);
+   pthread_mutex_destroy(&snap.lock);
+}
+
+static void
+test_crc_build_kill(const char *route)
+{
+   struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                          .has_colour = true, .samples = 1};
+   struct mali_crc_state state = {0};
+   pthread_mutex_init(&state.lock, NULL);
+   atomic_init(&state.dead, false);
+   f.colour.va = F.rt.gpu_va;
+   f.colour.row_stride = W * 4;
+   f.colour.store = true;
+   f.colour.crc_va = 0x1234567800ull;
+   f.colour.crc_row_stride = 128;
+   f.colour.crc_state = &state;
+   struct mali_draw draw = {0};
+   draw.gfx.vs = &g_vs; draw.gfx.fs = &g_fs; draw.count = 3;
+   CHECK(!mali_frame_add_draw(&f, &draw) && !mali_frame_add_draw(&f, &draw), "CRC route geometry");
+   struct mali_hw hw = make_hw();
+   for (unsigned phase = 0; phase < 3; phase++) {
+      /* The command paths need Vulkan image/command-buffer fixtures absent
+       * from this frame-builder harness. Exercise their common kill hook
+       * directly; this does not test command-to-hook wiring. */
+      if (phase == 1) {
+         if (!strcmp(route, "mrt")) mali_crc_kill(&state, CRC_DEAD_MRT);
+         if (!strcmp(route, "copy")) mali_crc_kill(&state, CRC_DEAD_COPY);
+         if (!strcmp(route, "blit")) mali_crc_kill(&state, CRC_DEAD_BLIT);
+         if (!strcmp(route, "resolve")) mali_crc_kill(&state, CRC_DEAD_RESOLVE);
+         if (!strcmp(route, "clear")) mali_crc_kill(&state, CRC_DEAD_CLEAR);
+      }
+      f.area[2] = phase == 1 && !strcmp(route, "partial") ? W - 1 : W;
+      f.pf_cand = phase == 1 && !strcmp(route, "intersect");
+      f.pf_src_va = f.colour.va;
+      hw_job_begin(&F); g_fbd = NULL;
+      uint64_t *cs = NULL; unsigned n = 0;
+      int rc = mali_frame_build(&hw, &f, &cs, &n);
+      CHECK(!rc && g_fbd, "%s phase %u build rc=%d", route, phase, rc);
+      if (g_fbd) {
+         uint32_t flags; memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (phase == 0 ? (3u << 30) : 0),
+               "%s phase %u CRC flags", route, phase);
+      }
+      free(cs);
+   }
+   CHECK(atomic_load(&state.dead), "%s permanently kills CRC", route);
+   FILE *log = tmpfile();
+   int saved = dup(STDERR_FILENO);
+   CHECK(log && saved >= 0, "CRC counter capture");
+   if (log && saved >= 0) {
+      fflush(stderr); dup2(fileno(log), STDERR_FILENO);
+      mali_crc_dead_print();
+      fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+      rewind(log); char line[1024] = {0}; if (!fgets(line, sizeof line, log)) line[0] = '\0';
+      char expected[64]; snprintf(expected, sizeof expected, "dead_by_%s=1", route);
+      CHECK(strstr(line, expected), "%s counter: %s", route, line);
+      fclose(log);
+   }
+   mali_frame_finish(&f);
+   pthread_mutex_destroy(&state.lock);
+}
+
+static void
+test_crc_default_stream(VkCommandPool pool)
+{
+   if (mali_crc_on()) return;
+   VkCommandBuffer cb;
+   struct vk_command_buffer *vc = new_cmd(pool, &cb);
+   VkRenderingAttachmentInfo ca;
+   VkRenderingInfo ri = rendering_info(&ca, true);
+   ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   mali_CmdBeginRendering(cb, &ri);
+   mali_CmdEndRendering(cb);
+   struct mali_cmd_buffer *m = mali_cmd_buffer_from_vk(vc);
+   CHECK(m->nframes == 1, "CRC default test frame");
+   struct mali_frame f = m->frames[0];
+   struct mali_crc_state state = {0};
+   pthread_mutex_init(&state.lock, NULL);
+   atomic_init(&state.dead, false);
+   f.colour.crc_va = 0x1234567800ull;
+   f.colour.crc_row_stride = 128;
+   f.colour.crc_state = &state;
+   struct mali_hw hw = make_hw();
+   uint8_t first[KB_FB_DESC_SIZE_ZS];
+   uint64_t ptr[2] = {0, 0};
+   struct kb_arena saved = F.ar;
+   for (unsigned k = 0; k < 2; k++) {
+      if (k) { f.colour.crc_va = 0; f.colour.crc_row_stride = 0; f.colour.crc_state = NULL; }
+      F.ar.off = 0;
+      hw_job_begin(&F);
+      g_fbd = NULL;
+      uint64_t *cs = NULL;
+      unsigned n = 0;
+      CHECK(!mali_frame_build(&hw, &f, &cs, &n) && g_fbd, "CRC default build %u", k);
+      if (g_fbd) {
+         uint32_t flags;
+         memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (k ? 0u : (1u << 31)), "CRC metadata flags %u", k);
+         if (!k) memcpy(first, g_fbd, sizeof first);
+         else CHECK(memcmp(first, g_fbd, sizeof first), "CRC metadata changes emitted FBD");
+      }
+      for (unsigned i = 0; i < n; i++)
+         if ((cs[i] >> 56) == KB_CS_OP_MOVE48 && ((cs[i] >> 48) & 255) == 40)
+            ptr[k] = cs[i] & 0xffffffffffffull;
+      free(cs);
+   }
+   F.ar = saved;
+   CHECK(ptr[0] && ptr[1] && (ptr[0] & 2u) && !(ptr[1] & 2u), "CRC metadata FBD_POINTER extension");
+   pthread_mutex_destroy(&state.lock);
 }
 
 /* Clear words of the RAW (non-blendable) render targets: the packed pixel replicated like pan_pack_raw (mali_render.c raw_special_words) */
@@ -1249,7 +1647,26 @@ int main(int argc, char **argv)
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    VkCommandPool pool;
    CHECK(CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "CreateCommandPool");
+   if (getenv("MALI_CRC_FAULT_TEST")) {
+      test_crc_geometry_fault(false);
+      return g_fail != 0;
+   }
+   if (getenv("MALI_CRC_RACE_TEST")) {
+      test_crc_geometry_fault(true);
+      return g_fail != 0;
+   }
+   const char *wiring = getenv("MALI_CRC_WIRING_ROUTE");
+   if (wiring) {
+      test_crc_wiring(pool, wiring);
+      return g_fail != 0;
+   }
+   const char *crc_route = getenv("MALI_CRC_BUILD_ROUTE");
+   if (crc_route) {
+      test_crc_build_kill(crc_route);
+      return g_fail != 0;
+   }
    if (extra) {
+      test_crc_default_stream(pool);
       test_resolve_mismatched_view(pool);
       test_stencil_store_recording(pool);
    }

@@ -29,6 +29,62 @@
 #include "mali_cs_emit.h"
 #include "mali_event.h"
 #include "mali_blend.h"
+#include "mali_crc.h"
+
+#ifdef MALI_CRC_TEST_HOOK
+extern void mali_test_crc_after_decision(void);
+#endif
+static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool crc_prof_enabled;
+static uint64_t crc_prof_counts[6];
+static uint64_t crc_prof_reads, crc_prof_noncrc;
+
+__attribute__((constructor))
+static void
+crc_prof_init(void)
+{
+   crc_prof_enabled = getenv("MALI_PROF") != NULL;
+}
+
+static void
+crc_prof_note(const struct mali_frame *f, bool intersect, bool crc_active)
+{
+   if (!f->has_colour)
+      return;
+   unsigned reason;
+   if (crc_active)
+      reason = 1;
+   else if (!f->colour.crc_va)
+      reason = 2;
+   else if (intersect)
+      reason = 3;
+   else if (f->area[0] != 0 || f->area[1] != 0 || f->area[2] < 0 || f->area[3] < 0 ||
+            (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height)
+      reason = 4;
+   else
+      reason = 5;
+   pthread_mutex_lock(&crc_prof_lock);
+   crc_prof_counts[0]++;
+   crc_prof_counts[reason]++;
+   if (reason == 1 && mali_crc_read_enabled())
+      crc_prof_reads++;
+   if (reason != 1 && f->colour.crc_va)
+      crc_prof_noncrc++;
+   pthread_mutex_unlock(&crc_prof_lock);
+}
+
+void
+mali_crc_prof_print(void)
+{
+   pthread_mutex_lock(&crc_prof_lock);
+   fprintf(stderr, "PROF/crc passes=%llu crc_write=%llu no_bo=%llu intersect=%llu partial_area=%llu other=%llu crc_read=%llu noncrc_pass_on_crc_image=%llu\n",
+           (unsigned long long)crc_prof_counts[0], (unsigned long long)crc_prof_counts[1],
+           (unsigned long long)crc_prof_counts[2], (unsigned long long)crc_prof_counts[3],
+           (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5],
+           (unsigned long long)crc_prof_reads, (unsigned long long)crc_prof_noncrc);
+   pthread_mutex_unlock(&crc_prof_lock);
+   mali_crc_dead_print();
+}
 
 /* FAU block size in bytes: the qword count given to the hardware, rounded up to 64 B (V13-NEXT2.md). */
 #define FAU_BYTES(words32) (((((size_t)(words32) + 1) / 2) * 8 + 63) & ~(size_t)63)
@@ -827,7 +883,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
 
 static void
 emit_fragment(struct cs *c, const struct mali_env *env, const struct mali_frame *f, const struct regs *R, uint64_t va_fbd,
-              uint64_t va_tctx, bool geometry)
+              uint64_t va_tctx, bool geometry, bool crc_active)
 {
    unsigned slot = env->slot;
    int x0 = f->area[0] < 0 ? 0 : f->area[0], y0 = f->area[1] < 0 ? 0 : f->area[1];
@@ -835,7 +891,7 @@ emit_fragment(struct cs *c, const struct mali_env *env, const struct mali_frame 
 
    E(c, kb_cs_req_res(KB_CS_RES_FRAGMENT));
    E(c, kb_cs_set_state_imm32(KB_CS_SB_SEL_ENDPOINT, slot));
-   M48(c, 40, kb_fb_pointer_ex(va_fbd, 1, f->has_zs || f->has_st));
+   M48(c, 40, kb_fb_pointer_ex(va_fbd, 1, f->has_zs || f->has_st || crc_active));
    M32(c, 42, kb_fb_bbox_min(x0, y0));
    M32(c, 43, kb_fb_bbox_max(x1, y1));
    if (geometry)
@@ -1179,6 +1235,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    const enum mali_pf_mode pfm = mali_preload_mode(f);
    mali_preload_mode_note(pfm);
    const unsigned d0 = pfm == MALI_PF_INTERSECT && mali_preload_intersect_on() ? 1u : 0u;
+   bool crc_active = false;
    uint64_t va_pfd = 0;
    bool geometry = f->ndraws > d0;
 
@@ -1212,7 +1269,35 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    }
    if (d0 && (rc = build_frame_shader(hw, env, f, tsd, &tls_have, va_tsd, &va_pfd)))
       goto out;
-   if ((rc = mali_render_pack_fbd_pf(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd)))
+   /* Frames build in mali_cmd_submit during queue submission, not recording.
+    * This device exposes one queue; Vulkan requires external synchronization
+    * of concurrent submissions to that queue. Secondary replay and reused
+    * command buffers still rebuild their FBD on each submit. A concurrent
+    * record-time killer serializes against packing on this image mutex; the
+    * captured pointer bit matches the packed descriptor. Binding-range
+    * tracking kills CRC when an overlapping image or buffer is bound. */
+   struct mali_crc_state *s = f->colour.crc_state;
+   if (s) pthread_mutex_lock(&s->lock);
+   /* kbase r48p0 handle_oom_event (mali_kbase_csf.c:1894-1943) uses
+    * incremental rendering only with BASE_CSF_TILER_OOM_EXCEPTION_FLAG;
+    * queue.c:47-58 zeroes csi_handlers and never sets it. On -EBUSY the
+    * firmware waits for fragment jobs; other failures terminate the group
+    * and report TILER_HEAP_OOM (mali_kbase_csf.c:1950-1964, 2056-2071).
+    * Nothing later submitted to that group executes, and the failed pass's
+    * fragment job wrote neither pixels nor checksums. We create the group
+    * once and never recreate it. Re-check this for other kbase releases. */
+   crc_active = mali_frame_crc_write(f, d0 != 0);
+   if (s && !crc_active) {
+      bool partial = f->area[0] || f->area[1] || f->area[2] < 0 || f->area[3] < 0 ||
+                     (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height;
+      mali_crc_kill_locked(s, d0 ? CRC_DEAD_INTERSECT : partial ? CRC_DEAD_PARTIAL : CRC_DEAD_OTHER);
+   }
+#ifdef MALI_CRC_TEST_HOOK
+   mali_test_crc_after_decision();
+#endif
+   rc = mali_render_pack_fbd_pf_crc(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd, crc_active);
+   if (s) pthread_mutex_unlock(&s->lock);
+   if (rc)
       goto out;
 
    /* head: flush stale descriptor lines, WAIT for it (async), then registers */
@@ -1299,7 +1384,9 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       E(&c, kb_cs_wait(1u << env->slot));
       E(&c, kb_cs_heap_operation(KB_CS_HEAP_VT_COMPLETED));
    }
-   emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry);
+   emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, crc_active);
+   if (crc_prof_enabled)
+      crc_prof_note(f, d0 != 0, crc_active);
    if (geometry && !getenv("MALI_NOTF")) {
       M32(&c, R->flush_id, 0);
       E(&c, kb_cs_flush_cache2(1, 1, 0, R->flush_id));

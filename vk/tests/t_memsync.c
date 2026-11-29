@@ -22,13 +22,25 @@
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <errno.h>
 #include "mali_backend.h"
+#include "mali_crc.h"
+#include "internal.h"
+#include "kbase_uapi.h"
 
 extern const struct mali_backend_ops mali_backend_kbase;
 extern unsigned kb_fake_memsync_count(uint64_t va);
 /* fake kernel: write into the BO's shadow (the fake "GPU cache"). The CPU mapping stays stale until a MEM_SYNC
  * type 2 (device->CPU) copies it back, so a skipped sync is observable as stale data. */
 extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t len);
+
+static struct kb_ctx *injected_ctx;
+int __real_kb_fence_wait_observe(struct kb_ctx *, int, int, void (*)(const struct kb_event *, void *), void *);
+int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
+                                 void (*observe)(const struct kb_event *, void *), void *user)
+{
+   return __real_kb_fence_wait_observe(injected_ctx ? injected_ctx : ctx, fd, timeout, observe, user);
+}
 
 static int fails;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -408,6 +420,21 @@ int main(void)
                 "only blocking waits sync imports");
          close(event);
       }
+   }
+   {
+      int p[2], fence = eventfd(0, EFD_CLOEXEC);
+      if (pipe(p) != 0 || fence < 0) { printf("FAIL  OOM injection descriptors\n"); return 1; }
+      struct kb_ctx fake = {.fd = p[0]};
+      struct base_csf_notification n = {.type = BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR};
+      n.payload.csg_error.handle = 7;
+      n.payload.csg_error.error.error_type = BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM;
+      EXPECT(write(p[1], &n, sizeof n) == sizeof n, "write OOM notification");
+      injected_ctx = &fake;
+      EXPECT(!atomic_load(&mali_crc_off), "CRC initially enabled");
+      EXPECT(b->fence_wait(k, fence, 10) == -EIO, "fatal OOM fails the fence wait");
+      EXPECT(atomic_load(&mali_crc_off), "fatal OOM disables process-wide CRC");
+      injected_ctx = NULL;
+      close(p[0]); close(p[1]); close(fence);
    }
    b->device_destroy(k);
    printf("{\"test\":\"t_memsync\",\"pass\":%s}\n", fails ? "false" : "true");

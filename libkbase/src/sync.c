@@ -132,7 +132,8 @@ static int64_t now_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
+int kb_fence_wait_observe(struct kb_ctx *ctx, int sync_fd, int timeout_ms,
+			  void (*observe)(const struct kb_event *, void *), void *user)
 {
 	int64_t end = now_ms() + timeout_ms;
 	for (;;) {
@@ -151,6 +152,8 @@ int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
 		if (pf[1].revents & POLLIN) {
 			struct kb_event ev;
 			int e = kb_event_read(ctx, &ev, 0);
+			if (e > 0 && observe)
+				observe(&ev, user);
 			if (e > 0 && ev.fatal)
 				return -EIO;
 			continue;
@@ -158,4 +161,9 @@ int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
 		if (r == 0)
 			return -ETIMEDOUT;
 	}
+}
+
+int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
+{
+	return kb_fence_wait_observe(ctx, sync_fd, timeout_ms, NULL, NULL);
 }

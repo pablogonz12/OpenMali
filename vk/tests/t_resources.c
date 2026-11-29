@@ -7,14 +7,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "kbase_draw.h"
 #include "mali_image.h"
+#include "mali_crc.h"
+#include "mali_cs_emit.h"
+#include "kbase_fb.h"
 #include "mali_pipeline_layout.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
 
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
+VKAPI_ATTR void VKAPI_CALL mali_CmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
 
 static int g_fail;
 
@@ -119,6 +124,130 @@ run(void)
    CHECK(p_AllocateMemory(dev, &mai, NULL, &mem) == VK_SUCCESS, "memory");
    CHECK(p_BindBufferMemory(dev, buf, mem, 0) == VK_SUCCESS, "bind buffer");
    CHECK(p_BindImageMemory(dev, img, mem, img_off) == VK_SUCCESS, "bind image");
+   {
+      VkImage crc_image;
+      VkImageCreateInfo crc_ci = ici2;
+      crc_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      VkMemoryAllocateInfo cmai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 16384, .memoryTypeIndex = 0};
+      VkDeviceMemory cmem;
+      CHECK(p_AllocateMemory(dev, &cmai, NULL, &cmem) == VK_SUCCESS, "CRC memory");
+      unsigned before = mali_fake_live_bos(md->kdev);
+      CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "CRC image");
+      CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind CRC image");
+      struct mali_image *crc_img = mali_image_from_handle(crc_image);
+      const char *crc_env = getenv("MALI_CRC");
+      bool expected = crc_env && !strcmp(crc_env, "1") && (arch == 10 || arch == 11);
+      CHECK(crc_img->crc_have == expected, "CRC allocation switch");
+      CHECK(mali_fake_live_bos(md->kdev) == before + (unsigned)expected, "CRC BO count after bind");
+      if (expected)
+         CHECK(crc_img->crc_bo.cpu && crc_img->crc_bo.size >= 192 && crc_img->crc_row_stride == 64,
+               "CRC BO layout");
+      if (expected && !strcmp(crc_env, "1")) {
+         struct mali_env env = {.arch = arch, .tile_log2 = 10};
+         struct mali_frame frame = {.width = 8, .height = 8, .area = {0, 0, 8, 8},
+                                    .has_colour = true, .samples = 1};
+         frame.colour.va = crc_img->va;
+         frame.colour.row_stride = 32;
+         frame.colour.store = true;
+         frame.colour.crc_va = crc_img->crc_bo.gpu_va;
+         frame.colour.crc_row_stride = crc_img->crc_row_stride;
+         frame.colour.crc_state = crc_img->crc_state;
+         uint8_t fbd[KB_FB_DESC_SIZE_ZS];
+         uint32_t flags;
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC before barrier pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "CRC before barrier");
+         VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = crc_image};
+         VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                 .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+         mali_CmdPipelineBarrier2(VK_NULL_HANDLE, &dep);
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC after barrier pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "CRC survives UNDEFINED barrier");
+      }
+      p_DestroyImage(dev, crc_image, NULL);
+      CHECK(mali_fake_live_bos(md->kdev) == before, "CRC BO released with image");
+       VkExternalMemoryImageCreateInfo external = {
+          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+          .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+       };
+       for (unsigned k = 0; k < 11; k++) {
+         VkImageCreateInfo bad = crc_ci;
+         if (k == 0) bad.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+         if (k == 1) bad.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+         if (k == 2) bad.tiling = VK_IMAGE_TILING_LINEAR;
+         if (k == 3) bad.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+          if (k == 4) bad.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+          if (k == 5) bad.samples = VK_SAMPLE_COUNT_4_BIT;
+          if (k == 6) bad.arrayLayers = 2;
+          if (k == 7) bad.mipLevels = 2;
+          if (k == 8) bad.pNext = &external;
+          if (k == 9) bad.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+          if (k == 10) bad.format = VK_FORMAT_R8_UNORM;
+         CHECK(p_CreateImage(dev, &bad, NULL, &crc_image) == VK_SUCCESS, "ineligible image %u", k);
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind ineligible %u", k);
+         CHECK(!mali_image_from_handle(crc_image)->crc_have, "CRC ineligible %u", k);
+         p_DestroyImage(dev, crc_image, NULL);
+      }
+      CHECK(mali_fake_live_bos(md->kdev) == before, "ineligible images leaked BO");
+      if (expected) {
+         VkBuffer alias;
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "alias buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind buffer first");
+         CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after buffer");
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind overlapping image");
+         CHECK(!mali_image_from_handle(crc_image)->crc_have, "prior overlapping buffer disables CRC");
+          p_DestroyImage(dev, crc_image, NULL);
+          p_DestroyBuffer(dev, alias, NULL);
+          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "prior disjoint buffer");
+          CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind prior disjoint buffer");
+          CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after disjoint buffer");
+          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image disjoint");
+          CHECK(mali_image_from_handle(crc_image)->crc_have, "prior disjoint buffer retains CRC");
+          p_DestroyImage(dev, crc_image, NULL);
+          p_DestroyBuffer(dev, alias, NULL);
+         CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image before buffer");
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image first");
+         CHECK(mali_image_from_handle(crc_image)->crc_have, "unaliased image gets CRC");
+         struct mali_image *aliased = mali_image_from_handle(crc_image);
+         struct mali_env env = {.arch = arch, .tile_log2 = 10};
+         struct mali_frame frame = {.width = 8, .height = 8, .area = {0, 0, 8, 8},
+                                    .has_colour = true, .samples = 1};
+         frame.colour.va = aliased->va; frame.colour.row_stride = 32; frame.colour.store = true;
+         frame.colour.crc_va = aliased->crc_bo.gpu_va;
+         frame.colour.crc_row_stride = aliased->crc_row_stride; frame.colour.crc_state = aliased->crc_state;
+         uint8_t fbd[KB_FB_DESC_SIZE_ZS]; uint32_t flags;
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias baseline pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "alias baseline CRC read/write");
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "later alias buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind disjoint buffer");
+         CHECK(!atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "disjoint buffer keeps CRC");
+         p_DestroyBuffer(dev, alias, NULL);
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "overlap buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind later overlap");
+         CHECK(atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "later buffer kills CRC");
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias post-write pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK(!(flags & (3u << 30)), "alias disables subsequent CRC read/write");
+         if (getenv("MALI_PROF")) {
+            FILE *counter = tmpfile(); int saved = dup(STDERR_FILENO);
+            CHECK(counter && saved >= 0, "alias counter capture");
+            if (counter && saved >= 0) {
+               fflush(stderr); dup2(fileno(counter), STDERR_FILENO); mali_crc_dead_print();
+               fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+               rewind(counter); char line[1024] = {0}; if (!fgets(line, sizeof line, counter)) line[0] = '\0';
+               CHECK(strstr(line, "dead_by_alias=1"), "one alias death: %s", line);
+               fclose(counter);
+            }
+         }
+         p_DestroyBuffer(dev, alias, NULL);
+         p_DestroyImage(dev, crc_image, NULL);
+      }
+      p_FreeMemory(dev, cmem, NULL);
+   }
    struct mali_memory *mm = mali_memory_from_handle(mem);
    struct mali_buffer *mb = mali_buffer_from_handle(buf);
    CHECK(mb->vk.device_address == mm->bo.gpu_va, "buffer va");

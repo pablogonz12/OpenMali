@@ -31,8 +31,8 @@ CXX=$(cut -d' ' -f1 <<<"$LDLINE")
 
 ICD="mali_instance mali_physical_device mali_device mali_memory mali_dmabuf mali_sync mali_queue mali_fprof mali_backend_fake mali_backend_kbase
  mali_format mali_image mali_buffer mali_sampler mali_descriptor mali_descriptor_lower mali_pipeline_layout mali_compile mali_gs mali_resources mali_soft"
-M8="mali_cs_emit mali_blend mali_render mali_cmd mali_pipeline mali_wsi mali_meta mali_bc mali_meta_vk mali_query mali_query_core mali_event mali_event_vk"
-W="-Werror -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -I$GEN -I$V/src -I$KB/include"
+M8="mali_cs_emit mali_blend mali_render mali_crc_fault mali_cmd mali_pipeline mali_wsi mali_meta mali_bc mali_meta_vk mali_query mali_query_core mali_event mali_event_vk"
+W="-DMALI_CRC_TEST_HOOK -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -O2 -Werror -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -I$GEN -I$V/src -I$KB/include"
 # Objects are rebuilt when a source/header is newer (the compile line is long; a full rebuild takes ~20 s on 4 cores).
 newer() { [ ! -f "$1" ] || [ -n "$(find "$2" "$V"/src/*.h -newer "$1" -print -quit)" ]; }
 pids=()
@@ -79,6 +79,14 @@ if stale "$OUT/ref_uniform11"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/r
 if stale "$OUT/ref_uniform13"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/ref_uniform13" "$KB/tests/t_uniform_v13.c" $KSRC "$KB/src/draw_v13.c" -lm & fi
 wait
 cd "$D/.."
+timeout -k 5 120 env MALI_CRC=1 MALI_CRC_FAULT_TEST=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_CRC_RACE_TEST=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+for route in partial intersect mrt copy blit resolve clear; do
+   timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_PRELOAD_INTERSECT=1 MALI_CRC_BUILD_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+done
+for route in mrt clear clear_attachments resubmit copy_image copy_buffer blit resolve resolve_attachment; do
+   timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_CRC_WIRING_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+done
 timeout -k 5 120 env KB_FAKE_ARCH=10 "$OUT/t_cmd10" --loadstore >/dev/null
 timeout -k 5 20 env MALI_ASYNC_EXT_WAIT=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --gate-read
 # The 5 s budget covers record + submit + decode + diff (everything after the build).

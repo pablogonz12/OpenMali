@@ -10,9 +10,12 @@
 #include <string.h>
 
 #include "mali_cs_emit.h"
+#include "mali_crc.h"
 #include "kbase_fb.h"
 
 static int fails;
+/* This standalone test does not link the ICD's mali_image.c constructor. */
+bool mali_crc_enabled;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } \
                             else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -58,11 +61,109 @@ word(const uint8_t *d, unsigned i)
 
 int main(void)
 {
+   const char *crc_mode = getenv("MALI_CRC");
+   mali_crc_enabled = crc_mode && !strcmp(crc_mode, "1");
+   bool cached_crc = mali_crc_enabled;
+   setenv("MALI_CRC", cached_crc ? "0" : "1", 1);
+   EXPECT(mali_crc_read_enabled() == cached_crc, "CRC read mode is cached");
+   if (cached_crc) setenv("MALI_CRC", "1", 1);
+   else unsetenv("MALI_CRC");
    static const unsigned archs[] = { 10, 11, 13 };
    const uint64_t dcds = 0x5f00020040ull;
    uint8_t a[KB_FB_DESC_SIZE_ZS], b[KB_FB_DESC_SIZE_ZS];
    struct mali_frame f;
    unsetenv("MALI_BBOX32");
+
+   if (getenv("MALI_CRC") && !strcmp(getenv("MALI_CRC"), "1")) {
+      struct mali_env env = {.arch = 11, .tile_log2 = 10};
+      base(&f);
+      f.area[0] = f.area[1] = 0; f.area[2] = f.width; f.area[3] = f.height;
+      f.colour.crc_va = 0x1234567800ull;
+      f.colour.crc_row_stride = 1024;
+      memset(a, 0, sizeof a);
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "CRC LOAD pack");
+      EXPECT((word(a, 12) & (15u << 28)) == (15u << 28), "CRC+ETE read/write");
+      EXPECT(word(a, 34) == 0 && word(a, 35) == 0x40000000u, "LOAD clear colour");
+      f.colour.clear = true;
+      f.colour.clear_color[0] = 1.0f;
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0), "CRC CLEAR pack");
+      EXPECT(word(a, 34) == 0x0e0e0000u && word(a, 35) == 0x40000000u, "CLEAR hashed colour");
+      struct mali_crc_state s = {0};
+      atomic_init(&s.dead, true);
+      f.colour.crc_state = &s;
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0) && !(word(a, 12) & (3u << 30)),
+             "dead image disables CRC read and write");
+      printf(fails ? "FAILED\n" : "PASS\n");
+      return fails != 0;
+   }
+
+   for (unsigned arch = 10; arch <= 11; arch++) {
+      struct mali_env env = {.arch = arch, .tile_log2 = 10};
+      base(&f);
+      f.area[0] = f.area[1] = 0;
+      f.area[2] = f.width;
+      f.area[3] = f.height;
+      f.colour.crc_va = 0x1234567800ull;
+      f.colour.crc_row_stride = 1024;
+      for (unsigned clear = 0; clear < 2; clear++) {
+         f.colour.clear = clear;
+         memset(a, 0, sizeof a);
+         EXPECT(!mali_render_pack_fbd_pf(&env, &f, a, 0, 0, 0), "v%u CRC pack clear=%u", arch, clear);
+         EXPECT((word(a, 12) & (3u << 30)) == (1u << 31) &&
+                (word(a, 12) & (1u << 21)) && word(a, 33) == 1024 &&
+                word(a, 36) == 0x34567800 && word(a, 37) == 0x12,
+                "v%u write only CRC fields clear=%u", arch, clear);
+         EXPECT(kb_fb_pointer_ex(0x100000, 1, mali_frame_crc_write(&f, false)) ==
+                kb_fb_pointer_ex(0x100000, 1, 1), "v%u CRC pointer extension", arch);
+      }
+      for (unsigned reject = 0; reject < 3; reject++) {
+         struct mali_frame q = f;
+         uint64_t pf = 0;
+         if (reject == 0) q.area[2]--;
+         if (reject == 1) pf = dcds;
+         if (reject == 2) q.samples = 4;
+         memset(a, 0, sizeof a);
+         EXPECT(!mali_render_pack_fbd_pf(&env, &q, a, 0, 0, pf) &&
+                !(word(a, 12) & (3u << 30)) &&
+                !mali_frame_crc_write(&q, pf != 0),
+                "v%u CRC rejected case %u", arch, reject);
+         EXPECT(kb_fb_pointer_ex(0x100000, 1, mali_frame_crc_write(&q, pf != 0)) ==
+                kb_fb_pointer_ex(0x100000, 1, 0), "v%u rejected pointer %u", arch, reject);
+      }
+      f.colour.crc_va = 0;
+      memset(a, 0xa5, sizeof a);
+      memset(b, 0xa5, sizeof b);
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0) &&
+             !mali_render_pack_fbd_pf(&env, &f, b, 0, 0, 0) &&
+             !memcmp(a, b, sizeof a), "v%u CRC absent baseline bytes", arch);
+   }
+
+   /* CRC packing groundwork only: no driver path enables these fields. The
+    * independent expected words below follow Mesa genxml v10/v11/v13 CRC and
+    * Framebuffer Parameters; no hardware behaviour is asserted. */
+   for (unsigned ai = 0; ai < 3; ai++) {
+      struct kb_fb_params p = {.width = 512, .height = 512, .row_stride = 2048,
+                               .rt_gpu_va = 0x100000, .arch = archs[ai]};
+      uint8_t baseline[KB_FB_DESC_SIZE_ZS], disabled[KB_FB_DESC_SIZE_ZS], crc[KB_FB_DESC_SIZE_ZS];
+      memset(baseline, 0xa5, sizeof baseline);
+      memset(disabled, 0xa5, sizeof disabled);
+      EXPECT(!kb_fb_pack(baseline, &p), "v%u CRC disabled baseline", archs[ai]);
+      p.crc_gpu_va = 0x1234567800ull;
+      p.crc_row_stride = 256;
+      EXPECT(!kb_fb_pack(disabled, &p) && !memcmp(baseline, disabled, sizeof baseline),
+             "v%u CRC disabled byte identical with inert CRC metadata", archs[ai]);
+      p.crc_write = 1;
+      EXPECT(!kb_fb_pack(crc, &p), "v%u CRC write-only pack", archs[ai]);
+      EXPECT(word(crc, 12) == (word(baseline, 12) | (1u << 21) | (1u << 31)) &&
+             word(crc, 33) == 256 && word(crc, 36) == 0x34567800u &&
+             word(crc, 37) == 0x12u && word(crc, 32) == 0 && word(crc, 34) == 0 && word(crc, 35) == 0,
+             "v%u CRC write-only XML words", archs[ai]);
+      p.crc_read = 1;
+      EXPECT(!kb_fb_pack(crc, &p) && (word(crc, 12) & (3u << 30)) == (3u << 30),
+             "v%u CRC read/write XML flags", archs[ai]);
+      p.crc_gpu_va++;
+      EXPECT(kb_fb_pack(crc, &p) != 0, "v%u reject unaligned CRC address", archs[ai]);
+   }
 
    for (unsigned ai = 0; ai < 3; ai++) {
       struct mali_env env = {.arch = archs[ai], .tile_log2 = archs[ai] == 13 ? 12 : 10};

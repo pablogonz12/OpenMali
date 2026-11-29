@@ -11,11 +11,12 @@ CC=$(sed -E 's# -MD -MQ [^ ]+ -MF [^ ]+##; s# -o [^ ]+ -c [^ ]+$##; s# -I[^ ]*sr
 FLAGS="-fsanitize=thread -O1 -g -ffunction-sections -fdata-sections -Wno-unused-parameter -I$V/out/native/gen -I$V/src -I$KB/include -I$KB/src"
 eval "$CC $FLAGS -c $V/tests/t_import_race.c -o $OUT/t_import_race.o"
 eval "$CC $FLAGS -c $V/src/mali_buffer.c -o $OUT/t_import_race_buffer.o"
+eval "$CC $FLAGS -c $V/src/mali_image.c -o $OUT/t_import_race_image.o"
 cc -std=gnu11 -D_GNU_SOURCE -fsanitize=thread -O1 -g -I"$KB/include" -I"$KB/src" \
    -Dopen=__wrap_open -Dclose=__wrap_close -Dioctl=__wrap_ioctl -Dmmap=__wrap_mmap -Dmunmap=__wrap_munmap \
    -c "$KB/src/backend_fake.c" -o "$OUT/t_import_race_fake.o"
 cc -std=gnu11 -D_GNU_SOURCE -fsanitize=thread -O1 -g -ffunction-sections -fdata-sections -I"$V/src" -I"$KB/include" -I"$KB/src" \
    -Wl,--gc-sections,--wrap=open,--wrap=close,--wrap=ioctl,--wrap=mmap,--wrap=munmap \
-   -o "$OUT/t_import_race" "$OUT/t_import_race.o" "$OUT/t_import_race_buffer.o" "$V/src/mali_backend_kbase.c" \
-   "$KB/src/ctx.c" "$KB/src/bo.c" "$KB/src/queue.c" "$KB/src/sync.c" "$KB/src/heap.c" "$KB/src/draw.c" "$KB/src/draw_v13.c" "$KB/src/fb.c" "$OUT/t_import_race_fake.o" -lpthread
+   -o "$OUT/t_import_race" "$OUT/t_import_race.o" "$OUT/t_import_race_buffer.o" "$OUT/t_import_race_image.o" "$V/src/mali_backend_kbase.c" "$V/src/mali_crc_fault.c" \
+   "$KB/src/ctx.c" "$KB/src/bo.c" "$KB/src/queue.c" "$KB/src/sync.c" "$KB/src/heap.c" "$KB/src/draw.c" "$KB/src/draw_v13.c" "$KB/src/fb.c" "$OUT/t_import_race_fake.o" -lpthread -lm
 KB_FAKE_ARCH=11 timeout 120 "$OUT/t_import_race"

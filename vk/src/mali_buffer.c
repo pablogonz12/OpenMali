@@ -46,6 +46,7 @@ mali_DestroyBuffer(VkDevice _dev, VkBuffer h, const VkAllocationCallbacks *alloc
    VK_FROM_HANDLE(mali_device, dev, _dev);
    VK_FROM_HANDLE(mali_buffer, b, h);
    if (!b) return;
+   if (b->binding.mem) mali_binding_remove(&b->binding);
    vk_buffer_destroy(&dev->vk, alloc, &b->vk);
 }
 
@@ -84,6 +85,12 @@ mali_BindBufferMemory2(VkDevice _dev, uint32_t n, const VkBindBufferMemoryInfo *
           mali_device_pdev(dev)->backend->bo_host_touch(dev->kdev, &mem->bo))
          return vk_device_set_lost(&dev->vk, "failed to drain indirect buffer dependency");
       buf->mem = mem;
+      if (mem->binding_tracking) {
+         mali_binding_remove(&buf->binding);
+         pthread_mutex_lock(&mem->binding_lock);
+         mali_binding_add_locked(mem, &buf->binding, b[i].memoryOffset, align_up(buf->vk.size, MALI_BUF_ALIGN), NULL);
+         pthread_mutex_unlock(&mem->binding_lock);
+      }
       buf->mem_off = b[i].memoryOffset;
       buf->vk.device_address = mem->bo.gpu_va + b[i].memoryOffset;
    }
