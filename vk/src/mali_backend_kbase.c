@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "kbase.h"
+#include "kbase_wait_worker.h"
 #include "kbase_cs.h"
 #include "kbase_uapi.h"
 
@@ -43,6 +44,8 @@ struct mali_kdev {
    unsigned long submits;
    unsigned long fault_at;      /* MALI_FAULT_INJECT=n: the n-th submit carries an invalid instruction */
    atomic_bool lost;
+   struct kb_kcpu_release_queue gate_release;
+   struct kb_wait_worker *gate_worker;
    unsigned dbg;                /* MALI_SUBMIT_DBG bit mask (DBG_*) */
 
    /* M9: every BO handed out by bo_alloc (MEM_SYNC list for COHERENT_LOCAL on arch 13) */
@@ -189,6 +192,8 @@ kbase_device_destroy(struct mali_kdev *k)
 {
    if (!k)
       return;
+   kb_wait_worker_destroy(k->gate_worker);
+   kb_kcpu_release_destroy(&k->gate_release);
    for (unsigned i = 0; i < k->npool; i++) {   /* no other thread uses the device any more */
       size_t sz = k->pool[i].bo->size;
       kb_bo_free(k->pool[i].bo);
@@ -451,6 +456,7 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
    struct kb_bo *bo = b->priv;
    int drain_fd = -1, r = 0;
    bool needs_invalidate = false;
+   uint64_t drain_gate = 0;
    /* Admission and the reader transition serialize in submit_lock -> bo_lock
     * order. Mark the reader before releasing submit_lock, so no later gate
     * can slip in after the drain fence. Never hold either lock while waiting. */
@@ -470,9 +476,20 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
    pthread_mutex_unlock(&k->bo_lock);
    if (bo->imported) {
       uint64_t gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
-      if (__atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE) > gate)
+      drain_gate = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
+      if (drain_gate > gate)
          r = kb_kcpu_fence_signal(k->ctx, &drain_fd);
       pthread_mutex_unlock(&k->submit_lock);
+      if (!r && drain_fd >= 0 && k->gate_worker) {
+         r = kb_wait_worker_wait_published(k->gate_worker, drain_gate, -1);
+         while (!r && __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE),
+                                      __ATOMIC_ACQUIRE) < drain_gate) {
+            if (k->lost || kb_queue_faulted(&k->queue))
+               r = -EIO;
+            else
+               usleep(1000);
+         }
+      }
       if (!r && drain_fd >= 0) {
          r = kbase_fence_wait(k, drain_fd, -1);
          close(drain_fd);
@@ -739,17 +756,24 @@ out:
    return r;
 }
 
-/* MALI_ASYNC_EXT_WAIT (mali_queue.c): gate the queue on a foreign fence instead of blocking the submitting thread.
- * One monotonic u64 gate counter per device, next to the completion counter. Per gate:
- *   KCPU queue (in order):  FENCE_WAIT(foreign fence);  gate += 1
- *   command stream:         SYNC_WAIT64 until gate > gate_target (the value before this gate)
- * The KCPU queue is FIFO, so the counter passes n only after the n-th foreign fence (and all earlier ones) signalled;
- * the ring is one in-order stream, so every later submission runs behind the wait. No object is reused, so there is
- * nothing to recycle at retire. UNVERIFIED: whether an errored foreign fence causes kbase to execute the following
- * CQS operation and propagate its error. Until confirmed, this path has no proven no-hang/error behavior. A fence
- * that never signals blocks the queue exactly as the CPU wait (UINT64_MAX) blocked the caller.
- * Failure before the gate is armed leaves at most a stray FENCE_WAIT in the KCPU queue (it only delays later KCPU
- * commands until that fence signals, which the caller's fallback CPU wait waits for anyway). */
+static int
+gate_release(void *data, uint64_t target)
+{
+   struct mali_kdev *k = data;
+   if (k->lost)
+      return -EIO;
+   return kb_kcpu_release_set64(&k->gate_release, k->cqs.gpu_va + KB_CQS_STRIDE, target, false);
+}
+
+static void
+gate_lost(void *data)
+{
+   struct mali_kdev *k = data;
+   k->lost = true;
+}
+
+/* submit_lock serializes CS publication and worker registration. Once a CS
+ * gate may be visible, any failure loses the device instead of falling back. */
 static int
 kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
 {
@@ -765,6 +789,16 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
       r = -EBUSY;
       goto out;
    }
+   if (!k->gate_worker) {
+      r = kb_kcpu_release_create(k->ctx, &k->gate_release);
+      if (r)
+         goto out;
+      r = kb_wait_worker_create(&k->gate_worker, gate_release, gate_lost, k);
+      if (r) {
+         kb_kcpu_release_destroy(&k->gate_release);
+         goto out;
+      }
+   }
    const uint64_t gate_va = k->cqs.gpu_va + KB_CQS_STRIDE;
    struct kb_cs_buf b = {.n = 0};
    kb_cs_emit(&b, kb_cs_move48(68, gate_va));
@@ -772,17 +806,14 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
    kb_cs_emit(&b, kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER));
    if ((r = wait_ring_space(k, ((size_t)b.n * 8 + 63) & ~(size_t)63)))
       goto out;
-   if ((r = kb_kcpu_fence_wait(k->ctx, fence_fd)))
-      goto out;
-   if ((r = kb_kcpu_cqs_set64(k->ctx, gate_va, 1, true)))
-      goto out;
-   /* CS_INSERT is published before the kick ioctl, so even a failed kick
-    * can leave this wait in the ring. On a live queue, provided KCPU executes
-    * the accepted add, the target and counter each advance once and the
-    * caller's CPU fallback waits for the same fence. Device loss and
-    * errored-fence KCPU behavior are not established by this argument. */
-   __atomic_add_fetch(&k->gate_target, 1, __ATOMIC_RELEASE);
+   uint64_t target = __atomic_add_fetch(&k->gate_target, 1, __ATOMIC_RELEASE);
    r = kb_queue_submit(&k->queue, b.ins, b.n, KB_KICK_IOCTL);
+   if (!r)
+      r = kb_wait_worker_submit(k->gate_worker, fence_fd, target);
+   if (r) {
+      k->lost = true;
+      r = -EIO;
+   }
 out:
    pthread_mutex_unlock(&k->submit_lock);
    return r;

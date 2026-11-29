@@ -72,6 +72,30 @@ static bool test_pending_counter(const struct mali_backend_ops *b, struct mali_k
    printf("{\"test\":\"pending_gate_frame_timeout\",\"pass\":%s}\n", pass ? "true" : "false");
    return pass;
 }
+static bool test_error_and_destroy(const struct mali_backend_ops *b, const struct mali_gpu_info *gi)
+{
+   struct mali_kdev *k = NULL;
+   int p[2];
+   if (pipe(p) || b->device_create(gi, &k)) return false;
+   close(p[1]); /* fake error-fence: POLLHUP */
+   if (b->submit_ext_gate(k, p[0])) return false;
+   close(p[0]);
+   bool lost = false;
+   for (int i = 0; i < 2000 && !(lost = b->device_lost(k)); i++)
+      usleep(1000);
+   int next = eventfd(0, EFD_CLOEXEC);
+   bool rejected = next >= 0 && b->submit_ext_gate(k, next) == -EIO;
+   if (next >= 0) close(next);
+   b->device_destroy(k);
+   if (b->device_create(gi, &k)) return false;
+   next = eventfd(0, EFD_CLOEXEC);
+   bool pending = next >= 0 && b->submit_ext_gate(k, next) == 0;
+   if (next >= 0) close(next);
+   b->device_destroy(k); /* must cancel and join without a fence signal */
+   printf("{\"test\":\"gate_error_and_destroy\",\"pass\":%s}\n",
+          lost && rejected && pending ? "true" : "false");
+   return lost && rejected && pending;
+}
 int main(void)
 {
    const struct mali_backend_ops *b = &mali_backend_kbase;
@@ -110,5 +134,5 @@ int main(void)
    b->bo_free(k, &source);
    b->device_destroy(k);
    printf("{\"test\":\"async_map_drain\",\"pass\":%s}\n", pass ? "true" : "false");
-   return pass ? 0 : 1;
+   return pass && test_error_and_destroy(b, &gi) ? 0 : 1;
 }

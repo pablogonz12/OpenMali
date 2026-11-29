@@ -205,6 +205,10 @@ mali_sync_export_sync_file(struct vk_device *vk, struct vk_sync *sync, int *sync
    int d = -1;
 
    pthread_mutex_lock(&dev->sync_lock);
+   if (vk_device_is_lost(vk) || mali_device_pdev(dev)->backend->device_lost(dev->kdev)) {
+      pthread_mutex_unlock(&dev->sync_lock);
+      return VK_ERROR_DEVICE_LOST;
+   }
    /* The signal operation may still be queued behind the runtime's submit thread: fd < 0 and not signalled means
     * "submitted but not yet handed to the driver" (a signal op that was never submitted is invalid usage, and the
     * driver cannot tell the two apart), not "already signalled". Exporting -1 then would let the compositor sample a
