@@ -46,7 +46,7 @@ static struct crc_te_extent *crc_te_extents;
 static void
 crc_te_sample(struct mali_crc_snapshot *s)
 {
-   if (!s)
+   if (!s || !s->profile)
       return;
    pthread_mutex_lock(&s->lock);
    if (!s->snapshot)
@@ -140,7 +140,7 @@ crc_prof_note(const struct mali_frame *f, bool intersect)
    pthread_mutex_lock(&crc_prof_lock);
    crc_prof_counts[0]++;
    crc_prof_counts[reason]++;
-   if (reason == 1 && mali_crc_read_unsafe())
+   if (reason == 1 && mali_crc_read_enabled())
       crc_prof_reads++;
    if (reason != 1 && f->colour.crc_va)
       crc_prof_noncrc++;
@@ -157,6 +157,7 @@ mali_crc_prof_print(void)
            (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5],
            (unsigned long long)crc_prof_reads, (unsigned long long)crc_prof_noncrc);
    pthread_mutex_unlock(&crc_prof_lock);
+   mali_crc_dead_print();
    pthread_mutex_lock(&crc_te_lock);
    struct crc_te_counts c = crc_te_total;
    fprintf(stderr, "PROF/crc_te compares=%llu tiles16=%llu same16=%llu zero16=%llu tiles32=%llu same32=%llu\n",
@@ -982,7 +983,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
 
 static void
 emit_fragment(struct cs *c, const struct mali_env *env, const struct mali_frame *f, const struct regs *R, uint64_t va_fbd,
-              uint64_t va_tctx, bool geometry, bool intersect_active)
+              uint64_t va_tctx, bool geometry, bool crc_active)
 {
    unsigned slot = env->slot;
    int x0 = f->area[0] < 0 ? 0 : f->area[0], y0 = f->area[1] < 0 ? 0 : f->area[1];
@@ -990,7 +991,7 @@ emit_fragment(struct cs *c, const struct mali_env *env, const struct mali_frame 
 
    E(c, kb_cs_req_res(KB_CS_RES_FRAGMENT));
    E(c, kb_cs_set_state_imm32(KB_CS_SB_SEL_ENDPOINT, slot));
-   M48(c, 40, kb_fb_pointer_ex(va_fbd, 1, f->has_zs || f->has_st || mali_frame_crc_write(f, intersect_active)));
+   M48(c, 40, kb_fb_pointer_ex(va_fbd, 1, f->has_zs || f->has_st || crc_active));
    M32(c, 42, kb_fb_bbox_min(x0, y0));
    M32(c, 43, kb_fb_bbox_max(x1, y1));
    if (geometry)
@@ -1334,6 +1335,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    const enum mali_pf_mode pfm = mali_preload_mode(f);
    mali_preload_mode_note(pfm);
    const unsigned d0 = pfm == MALI_PF_INTERSECT && mali_preload_intersect_on() ? 1u : 0u;
+   bool crc_active = false;
    uint64_t va_pfd = 0;
    bool geometry = f->ndraws > d0;
 
@@ -1367,7 +1369,19 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    }
    if (d0 && (rc = build_frame_shader(hw, env, f, tsd, &tls_have, va_tsd, &va_pfd)))
       goto out;
-   if ((rc = mali_render_pack_fbd_pf(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd)))
+   /* Frames are built during submit. A record-time killer and descriptor packing
+    * must not race; the captured pointer bit matches the packed descriptor. */
+   struct mali_crc_snapshot *s = f->colour.crc_snapshot;
+   if (s) pthread_mutex_lock(&s->lock);
+   if (s && !mali_frame_crc_write(f, d0 != 0)) {
+      bool partial = f->area[0] || f->area[1] || f->area[2] < 0 || f->area[3] < 0 ||
+                     (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height;
+      mali_crc_kill_locked(s, d0 ? CRC_DEAD_INTERSECT : partial ? CRC_DEAD_PARTIAL : CRC_DEAD_OTHER);
+   }
+   crc_active = mali_frame_crc_write(f, d0 != 0);
+   rc = mali_render_pack_fbd_pf(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd);
+   if (s) pthread_mutex_unlock(&s->lock);
+   if (rc)
       goto out;
 
    /* head: flush stale descriptor lines, WAIT for it (async), then registers */
@@ -1454,9 +1468,9 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       E(&c, kb_cs_wait(1u << env->slot));
       E(&c, kb_cs_heap_operation(KB_CS_HEAP_VT_COMPLETED));
    }
-   if (f->colour.crc_snapshot && mali_frame_crc_write(f, d0 != 0))
+   if (f->colour.crc_snapshot && crc_active)
       crc_te_sample(f->colour.crc_snapshot);
-   emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, d0 != 0);
+   emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, crc_active);
    if (crc_prof_enabled)
       crc_prof_note(f, d0 != 0);
    if (geometry && !getenv("MALI_NOTF")) {

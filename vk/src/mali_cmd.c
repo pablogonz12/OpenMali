@@ -18,6 +18,7 @@
 #include "mali_descriptor.h"
 #include "mali_meta_vk.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
 #include "vk_enum_to_str.h"
@@ -1194,6 +1195,13 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    }
    if (ncol > 1 || (ncol == 1 && c0 != 0))
       degrade(cmd, "several colour attachment slots (rendering the first non-null one)");
+   if (ri->colorAttachmentCount != 1) {
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         struct mali_cmd_target other = {0};
+         if (ri->pColorAttachments[i].imageView && !g_res.image_view(ri->pColorAttachments[i].imageView, &other))
+            mali_crc_kill(other.crc_snapshot, CRC_DEAD_MRT);
+      }
+   }
    f->colour_slot = no_col ? 0u : c0;   /* CmdClearAttachments must target this slot, and only this one */
    const VkRenderingAttachmentInfo *ca = no_col ? NULL : &ri->pColorAttachments[c0];
    bool load = false;

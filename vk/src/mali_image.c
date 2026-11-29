@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,12 +21,42 @@ static inline uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; 
 
 static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
 static bool crc_enabled;
+static atomic_uint_fast64_t crc_dead_counts[CRC_DEAD_COUNT];
+
+void
+mali_crc_kill_locked(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason)
+{
+   if (s && !mali_crc_read_unsafe() && !atomic_exchange(&s->dead, true) && getenv("MALI_PROF"))
+      atomic_fetch_add(&crc_dead_counts[reason], 1);
+}
+
+void
+mali_crc_kill(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason)
+{
+   if (!s) return;
+   pthread_mutex_lock(&s->lock);
+   mali_crc_kill_locked(s, reason);
+   pthread_mutex_unlock(&s->lock);
+}
+
+void
+mali_crc_dead_print(void)
+{
+   static const char *const names[CRC_DEAD_COUNT] = {
+      "intersect", "partial", "mrt", "subresource", "meta", "copy",
+      "blit", "resolve", "clear", "storage", "soft", "other"
+   };
+   fputs("PROF/crc", stderr);
+   for (unsigned i = 0; i < CRC_DEAD_COUNT; i++)
+      fprintf(stderr, " dead_by_%s=%llu", names[i], (unsigned long long)atomic_load(&crc_dead_counts[i]));
+   fputc('\n', stderr);
+}
 
 static void
 crc_init(void)
 {
    const char *e = getenv("MALI_CRC");
-   crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "read-unsafe") == 0);
+   crc_enabled = e && (strcmp(e, "1") == 0 || strcmp(e, "write") == 0 || strcmp(e, "read-unsafe") == 0);
 }
 
 bool
@@ -545,20 +576,26 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
          memset(img->crc_bo.cpu, 0, size);
          img->crc_row_stride = stride;
          img->crc_have = true;
-         const char *prof = getenv("MALI_PROF");
-         if (prof && strcmp(prof, "1") == 0) {
+         {
             struct mali_crc_snapshot *s = calloc(1, sizeof *s);
             if (s) {
                if (pthread_mutex_init(&s->lock, NULL) == 0) {
+                  atomic_init(&s->dead, false);
                   s->payload = (const uint8_t *)img->crc_bo.cpu + 64;
                   s->size = size - 64;
                   s->width = v->extent.width;
                   s->height = v->extent.height;
                   s->stride = stride;
+                  const char *prof = getenv("MALI_PROF");
+                  s->profile = prof && strcmp(prof, "1") == 0;
                   img->crc_snapshot = s;
                } else {
                   free(s);
                }
+            }
+            if (!img->crc_snapshot) {
+               mali_device_pdev(dev)->backend->bo_free(dev->kdev, &img->crc_bo);
+               img->crc_have = false;
             }
          }
       }

@@ -128,7 +128,7 @@ run(void)
       CHECK(p_BindImageMemory(dev, crc_image, mem, img_off) == VK_SUCCESS, "bind CRC image");
       struct mali_image *crc_img = mali_image_from_handle(crc_image);
       const char *crc_env = getenv("MALI_CRC");
-      bool expected = crc_env && (!strcmp(crc_env, "1") || !strcmp(crc_env, "read-unsafe")) && (arch == 10 || arch == 11);
+      bool expected = crc_env && (!strcmp(crc_env, "1") || !strcmp(crc_env, "write") || !strcmp(crc_env, "read-unsafe")) && (arch == 10 || arch == 11);
       CHECK(crc_img->crc_have == expected, "CRC allocation switch");
       CHECK(mali_fake_live_bos(md->kdev) == before + (unsigned)expected, "CRC BO count after bind");
       if (expected)

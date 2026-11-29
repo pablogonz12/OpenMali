@@ -319,7 +319,8 @@ mali_preload_mode_stats(unsigned *out)
 bool
 mali_frame_crc_write(const struct mali_frame *f, bool intersect_active)
 {
-   return f->colour.crc_va && !intersect_active && f->has_colour && f->colour.store &&
+   return f->colour.crc_va && (!f->colour.crc_snapshot || !atomic_load(&f->colour.crc_snapshot->dead)) &&
+          !intersect_active && f->has_colour && f->colour.store &&
           f->samples <= 1 && !f->colour.resolve_va && f->area[0] == 0 && f->area[1] == 0 &&
           f->area[2] >= 0 && f->area[3] >= 0 &&
           (unsigned)f->area[2] == f->width && (unsigned)f->area[3] == f->height;
@@ -414,7 +415,7 @@ mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, 
    p.arch = env->arch == 13 ? 13 : 0;
    if (mali_frame_crc_write(f, pf_dcds_va != 0)) {
       p.crc_write = 1;
-      p.crc_read = mali_crc_read_unsafe();
+      p.crc_read = mali_crc_read_enabled();
       if (p.crc_read) {
          uint64_t hash = 0;
          if (f->colour.clear) {
@@ -429,7 +430,7 @@ mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, 
       p.crc_gpu_va = f->colour.crc_va;
       p.crc_row_stride = f->colour.crc_row_stride;
    }
-   assert(!p.crc_read || mali_crc_read_unsafe());
+   assert(!p.crc_read || mali_crc_read_enabled());
    int rc = kb_fb_pack(out, &p);
    if (rc)
       return rc;

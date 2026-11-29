@@ -12,6 +12,7 @@
 #include "mali_cs_emit.h"
 #include "mali_entrypoints.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "vk_enum_to_str.h"
 #include "mali_msaa.h"
 #include "mali_gs.h"
@@ -862,6 +863,8 @@ res_image_view(VkImageView h, struct mali_cmd_target *out)
       out->crc_va = img->crc_bo.gpu_va + 64;
       out->crc_row_stride = img->crc_row_stride;
       out->crc_snapshot = img->crc_snapshot;
+   } else if (!r && img->crc_have && !out->is_zs) {
+      mali_crc_kill(img->crc_snapshot, CRC_DEAD_SUBRESOURCE);
    }
    /* VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: an SRGB view of a UNORM image (zink paints the window that way: notes/apilog.md,
     * vfmt=50 over ifmt=44) or the reverse renders with the VIEW's encoding, and target_of() above resolved the image's.
@@ -893,6 +896,7 @@ res_image(VkImage h, struct mali_cmd_target *out)
    struct mali_image *img = mali_image_from_handle(h);
    if (!img)
       return -EINVAL;
+   mali_crc_kill(img->crc_snapshot, CRC_DEAD_CLEAR); /* image resolver is used by out-of-pass clears */
    int r = target_of(img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, img->vk.image_type == VK_IMAGE_TYPE_3D, out);
    if (!r)
       out->multi = img->lay.d.levels != 1 || img->lay.d.layers != 1 || img->lay.d.type != VK_IMAGE_TYPE_2D || img->lay.d.samples != 1;
