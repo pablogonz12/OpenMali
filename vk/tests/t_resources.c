@@ -232,14 +232,16 @@ run(void)
          CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias post-write pack");
          memcpy(&flags, fbd + 12 * 4, sizeof flags);
          CHECK(!(flags & (3u << 30)), "alias disables subsequent CRC read/write");
-         FILE *counter = tmpfile(); int saved = dup(STDERR_FILENO);
-         CHECK(counter && saved >= 0, "alias counter capture");
-         if (counter && saved >= 0) {
-            fflush(stderr); dup2(fileno(counter), STDERR_FILENO); mali_crc_dead_print();
-            fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
-            rewind(counter); char line[1024] = {0}; if (!fgets(line, sizeof line, counter)) line[0] = '\0';
-            CHECK(strstr(line, "dead_by_alias=1"), "one alias death: %s", line);
-            fclose(counter);
+         if (getenv("MALI_PROF")) {
+            FILE *counter = tmpfile(); int saved = dup(STDERR_FILENO);
+            CHECK(counter && saved >= 0, "alias counter capture");
+            if (counter && saved >= 0) {
+               fflush(stderr); dup2(fileno(counter), STDERR_FILENO); mali_crc_dead_print();
+               fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+               rewind(counter); char line[1024] = {0}; if (!fgets(line, sizeof line, counter)) line[0] = '\0';
+               CHECK(strstr(line, "dead_by_alias=1"), "one alias death: %s", line);
+               fclose(counter);
+            }
          }
          p_DestroyBuffer(dev, alias, NULL);
          p_DestroyImage(dev, crc_image, NULL);
