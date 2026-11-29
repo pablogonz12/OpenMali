@@ -78,6 +78,7 @@ else
 fi
 for g in v11 v13; do run "vk_mem $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_mem" --direct "$OUT/libvulkan_mali.so"; done
 run "external submit wait" 0 -u MALI_ASYNC_EXT_WAIT MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extwait
+run "KCPU pending fence model" 0 "$V/../libkbase/check-kcpu-probe.sh"
 for g in v10 v13; do run "wsi dump names $g" 0 "$V/tests/xwsi-dump.sh" "$OUT" $g; done
 for g in v10 v13; do run "two conns $g" 0 "$V/tests/xwsi-two-conns.sh" "$OUT" $g; done
 for g in v10 v13; do run "threads $g" 0 "$V/tests/xwsi-threads.sh" "$OUT" $g; done
