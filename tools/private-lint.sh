@@ -17,6 +17,11 @@ if [ -f "$dev" ]; then
 fi
 chk() { # label, ERE
   local out; out=$(files | xargs -0 grep -IEn -- "$2" 2>/dev/null | grep -v '^tools/private-lint.sh:' | grep -v 'users\.noreply\.github\.com' | cut -d: -f1,2)
+  # Preserve the unmodified upstream font licence attribution; only exempt
+  # that exact public licence line from the email check, not other secrets.
+  if [ "$1" = "email address" ]; then
+    out=$(printf '%s\n' "$out" | grep -v '^third_party/libGPUCounters/docs/licenses/license-lato\.txt:1$')
+  fi
   [ -z "$out" ] || { hit "$1:"; echo "$out" | sed 's/^/  /'; }
 }
 chk "home path"        '/home/[A-Za-z][A-Za-z0-9_-]*/'
