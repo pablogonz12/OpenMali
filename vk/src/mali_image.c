@@ -511,6 +511,7 @@ mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationC
    if (is_bc) img->bc_lay = bc;
    img->lay = lay;
    img->arch = dev_arch(dev);
+   img->crc_preinitialized = ci->initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED;
    img->crc_wsi = vk_find_struct_const(ci->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
                   vk_find_struct_const(ci->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
    if (ci->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) img->vk.drm_format_mod = mali_wsi_modifier;   /* M14: linear only */
@@ -603,7 +604,11 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
       uint64_t size;
       bool fmt = v->format == VK_FORMAT_R8G8B8A8_UNORM || v->format == VK_FORMAT_R8G8B8A8_SRGB ||
                  v->format == VK_FORMAT_B8G8R8A8_UNORM || v->format == VK_FORMAT_B8G8R8A8_SRGB;
-      if (mali_crc_on() && !img->binding.aliased && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
+      /* Barriers do not touch image bytes, so even UNDEFINED transitions leave
+       * the checksum describing memory (or zero). Later writes use CRC or kill
+       * it. Alias ranges are tracked; external, WSI, linear and PREINITIALIZED
+       * images cannot qualify, excluding untracked host/external writes. */
+      if (mali_crc_on() && !img->crc_preinitialized && !img->binding.aliased && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
           v->samples == 1 && v->array_layers == 1 && v->mip_levels == 1 &&
           (v->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !v->external_handle_types &&
           !(v->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&

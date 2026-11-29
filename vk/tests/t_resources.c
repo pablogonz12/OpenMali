@@ -11,11 +11,14 @@
 #include "kbase_draw.h"
 #include "mali_image.h"
 #include "mali_crc.h"
+#include "mali_cs_emit.h"
+#include "kbase_fb.h"
 #include "mali_pipeline_layout.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
 
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
+VKAPI_ATTR void VKAPI_CALL mali_CmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
 
 static int g_fail;
 
@@ -138,14 +141,40 @@ run(void)
       if (expected)
          CHECK(crc_img->crc_bo.cpu && crc_img->crc_bo.size >= 192 && crc_img->crc_row_stride == 64,
                "CRC BO layout");
+      if (expected && !strcmp(crc_env, "1")) {
+         struct mali_env env = {.arch = arch, .tile_log2 = 10};
+         struct mali_frame frame = {.width = 8, .height = 8, .area = {0, 0, 8, 8},
+                                    .has_colour = true, .samples = 1};
+         frame.colour.va = crc_img->va;
+         frame.colour.row_stride = 32;
+         frame.colour.store = true;
+         frame.colour.crc_va = crc_img->crc_bo.gpu_va;
+         frame.colour.crc_row_stride = crc_img->crc_row_stride;
+         frame.colour.crc_snapshot = crc_img->crc_snapshot;
+         uint8_t fbd[KB_FB_DESC_SIZE_ZS];
+         uint32_t flags;
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC before barrier pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "CRC before barrier");
+         VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = crc_image};
+         VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                 .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+         mali_CmdPipelineBarrier2(VK_NULL_HANDLE, &dep);
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC after barrier pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "CRC survives UNDEFINED barrier");
+      }
       p_DestroyImage(dev, crc_image, NULL);
       CHECK(mali_fake_live_bos(md->kdev) == before, "CRC BO released with image");
-      for (unsigned k = 0; k < 4; k++) {
+      for (unsigned k = 0; k < 5; k++) {
          VkImageCreateInfo bad = crc_ci;
          if (k == 0) bad.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
          if (k == 1) bad.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
          if (k == 2) bad.tiling = VK_IMAGE_TILING_LINEAR;
          if (k == 3) bad.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+         if (k == 4) bad.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
          CHECK(p_CreateImage(dev, &bad, NULL, &crc_image) == VK_SUCCESS, "ineligible image %u", k);
          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind ineligible %u", k);
          CHECK(!mali_image_from_handle(crc_image)->crc_have, "CRC ineligible %u", k);

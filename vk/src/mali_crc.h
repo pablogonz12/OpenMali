@@ -40,7 +40,6 @@ enum mali_crc_dead_reason {
 void mali_crc_kill(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason);
 void mali_crc_kill_locked(struct mali_crc_snapshot *s, enum mali_crc_dead_reason reason);
 void mali_crc_dead_print(void);
-void mali_crc_barriers(const VkDependencyInfo *info);
 
 /* No runtime users: image ownership and external-memory provenance must be
  * established before this predicate can be used to enable CRC. */

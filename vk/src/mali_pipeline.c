@@ -719,26 +719,10 @@ mali_DestroyPipeline(VkDevice d, VkPipeline pipeline, const VkAllocationCallback
    }
 }
 
-void
-mali_crc_barriers(const VkDependencyInfo *info)
-{
-   if (!info || !mali_crc_on()) return;
-   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
-      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED || b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
-         struct mali_image *img = mali_image_from_handle(b->image);
-         if (img)
-            mali_crc_kill(img->crc_snapshot, CRC_DEAD_OTHER);
-      }
-   }
-}
-
-/* Every submission is serialised by the queue, but discard transitions must
- * conservatively kill CRC at record time, including secondary replays. */
+/* Every submission is serialised by the queue (a frame is built and retired before the next one), so barriers have nothing to do. */
 VKAPI_ATTR void VKAPI_CALL
 mali_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *info)
 {
-   mali_crc_barriers(info);
 }
 
 /* ---- resolvers for mali_cmd.c ---- */

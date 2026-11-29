@@ -120,6 +120,7 @@ struct mali_image {
    uint32_t crc_row_stride;
    bool crc_have;
    bool crc_wsi;
+   bool crc_preinitialized;
    struct mali_crc_snapshot *crc_snapshot;
    unsigned arch;
    /* R4-M7 BC emulation: `lay` describes the compressed region (planes taken from bc_lay.comp), views are built over sh_lay (decoded shadow) */
