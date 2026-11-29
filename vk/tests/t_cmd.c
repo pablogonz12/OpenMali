@@ -651,6 +651,48 @@ static struct mali_hw make_hw(void)
 }
 
 static void
+test_crc_geometry_fault(void)
+{
+   struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                          .has_colour = true, .samples = 1};
+   struct mali_crc_snapshot snap = {0};
+   pthread_mutex_init(&snap.lock, NULL);
+   atomic_init(&snap.dead, false);
+   f.colour.va = F.rt.gpu_va;
+   f.colour.row_stride = W * 4;
+   f.colour.store = true;
+   f.colour.crc_va = 0x1234567800ull;
+   f.colour.crc_row_stride = 128;
+   f.colour.crc_snapshot = &snap;
+   struct mali_draw draw = {0};
+   draw.gfx.vs = &g_vs;
+   draw.gfx.fs = &g_fs;
+   draw.count = 3;
+   CHECK(!mali_frame_add_draw(&f, &draw), "CRC geometry draw");
+   CHECK(f.ndraws == 1, "CRC test has geometry");
+   struct mali_hw hw = make_hw();
+   for (unsigned i = 0; i < 2; i++) {
+      if (i) mali_crc_fault();
+      hw_job_begin(&F);
+      g_fbd = NULL;
+      uint64_t *cs = NULL;
+      unsigned n = 0;
+      int rc = mali_frame_build(&hw, &f, &cs, &n);
+      CHECK(!rc && g_fbd, "CRC geometry frame build %u rc=%d", i, rc);
+      if (g_fbd) {
+         uint32_t flags;
+         memcpy(&flags, g_fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (i ? 0u : (3u << 30)),
+               "CRC geometry flags before/after fault %u", i);
+      }
+      free(cs);
+   }
+   CHECK(atomic_load(&snap.dead), "fault kills image at build");
+   mali_frame_finish(&f);
+   pthread_mutex_destroy(&snap.lock);
+}
+
+static void
 test_crc_default_stream(VkCommandPool pool)
 {
    if (mali_crc_on()) return;
@@ -1313,6 +1355,10 @@ int main(int argc, char **argv)
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    VkCommandPool pool;
    CHECK(CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "CreateCommandPool");
+   if (getenv("MALI_CRC_FAULT_TEST")) {
+      test_crc_geometry_fault();
+      return g_fail != 0;
+   }
    if (extra) {
       test_crc_default_stream(pool);
       test_resolve_mismatched_view(pool);
