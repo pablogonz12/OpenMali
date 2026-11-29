@@ -145,6 +145,25 @@ main(int argc, char **argv)
    if (argc > 1 && !strcmp(argv[1], "-v"))
       verbose = 1;
    int fail = 0, packed = 0, declined = 0;
+   /* CONSTANT_COLOR in the alpha equation consumes only constant alpha.
+    * Multiple RGB constants instead require a blend shader, even if their
+    * current values happen to be equal (blend constants may be dynamic). */
+   struct mali_blend_eq_in alpha_color = {.en = true, .src_c = 2, .dst_c = 2,
+                                          .src_a = 10, .dst_a = 10};
+   uint32_t test_eq;
+   unsigned mask;
+   if (mali_blend_eq(&alpha_color, &test_eq, &mask) || mask != 8 ||
+       mali_blend_constants_need_shader(mask)) {
+      puts("FAIL alpha CONSTANT_COLOR constant mask");
+      fail = 1;
+   }
+   struct mali_blend_eq_in rgb_color = {.en = true, .src_c = 10, .dst_c = 10,
+                                        .src_a = 1, .dst_a = 0};
+   if (mali_blend_eq(&rgb_color, &test_eq, &mask) || mask != 7 ||
+       !mali_blend_constants_need_shader(mask)) {
+      puts("FAIL RGB CONSTANT_COLOR requires shader");
+      fail = 1;
+   }
    for (unsigned op = 0; op < 3; op++)
       for (unsigned sf = 0; sf < 14; sf++)
          for (unsigned df = 0; df < 14; df++) {

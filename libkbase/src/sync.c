@@ -38,17 +38,60 @@ void kb_kcpu_destroy(struct kb_ctx *ctx)
 }
 
 /* kbase requires exactly one command per enqueue. */
-static int enqueue1(struct kb_ctx *ctx, struct base_kcpu_command *c)
+static int enqueue_id(struct kb_ctx *ctx, int id, struct base_kcpu_command *c)
 {
 	struct kbase_ioctl_kcpu_queue_enqueue e;
 	memset(&e, 0, sizeof e);
 	e.addr = (uint64_t)(uintptr_t)c;
 	e.nr_commands = 1;
-	e.id = (uint8_t)ctx->kcpu_id;
+	e.id = (uint8_t)id;
 	int r = kb_ioctl(ctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &e);
 	if (r)
 		kb_set_error("KCPU_QUEUE_ENQUEUE(type %u): %s", c->type, strerror(-r));
 	return r;
+}
+
+static int enqueue1(struct kb_ctx *ctx, struct base_kcpu_command *c)
+{
+	return enqueue_id(ctx, ctx->kcpu_id, c);
+}
+
+int kb_kcpu_release_create(struct kb_ctx *ctx, struct kb_kcpu_release_queue *queue)
+{
+	struct kbase_ioctl_kcpu_queue_new n = {0};
+	queue->ctx = NULL;
+	queue->id = -1;
+	int r = kb_ioctl(ctx, KBASE_IOCTL_KCPU_QUEUE_CREATE, &n);
+	if (!r) {
+		queue->ctx = ctx;
+		queue->id = n.id;
+	}
+	return r;
+}
+
+void kb_kcpu_release_destroy(struct kb_kcpu_release_queue *queue)
+{
+	if (!queue->ctx)
+		return;
+	struct kbase_ioctl_kcpu_queue_delete d = { .id = (uint8_t)queue->id };
+	kb_ioctl(queue->ctx, KBASE_IOCTL_KCPU_QUEUE_DELETE, &d);
+	queue->ctx = NULL;
+	queue->id = -1;
+}
+
+int kb_kcpu_release_set64(struct kb_kcpu_release_queue *queue, uint64_t addr, uint64_t val, bool add)
+{
+	if (!queue->ctx)
+		return -EINVAL;
+	struct base_cqs_set_operation_info s = {
+		.addr = addr, .val = val,
+		.operation = add ? BASEP_CQS_SET_OPERATION_ADD : BASEP_CQS_SET_OPERATION_SET,
+		.data_type = BASEP_CQS_DATA_TYPE_U64
+	};
+	struct base_kcpu_command c = { .type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION };
+	c.info.cqs_set_operation.objs = (uint64_t)(uintptr_t)&s;
+	c.info.cqs_set_operation.nr_objs = 1;
+	return enqueue_id(queue->ctx, queue->id, &c);
 }
 
 int kb_kcpu_cqs_wait_gt64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val)

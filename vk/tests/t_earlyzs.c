@@ -9,7 +9,8 @@ int main(void)
       unsigned kill, update;
    } cases[] = {
       {{0}, 0, 0},
-      {{.tests_always_pass = true}, 2, 2},
+      {{.tests_always_pass = true}, 2, 0},
+      {{.tests_always_pass = true, .discard = true, .zs_write_or_query = true}, 2, 3},
       {{.discard = true}, 0, 0},
       {{.discard = true, .zs_write_or_query = true}, 0, 3},
       {{.writes_coverage = true, .zs_write_or_query = true}, 0, 3},

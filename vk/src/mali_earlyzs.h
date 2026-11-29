@@ -19,7 +19,8 @@ mali_earlyzs_decide(struct mali_earlyzs_input i)
    if (i.early_tests)
       return (struct mali_earlyzs_result){ MALI_ZS_EARLY, MALI_ZS_EARLY };
    struct mali_earlyzs_result result;
-   result.kill = result.update = i.tests_always_pass ? MALI_ZS_WEAK : MALI_ZS_EARLY;
+   result.kill = i.tests_always_pass ? MALI_ZS_WEAK : MALI_ZS_EARLY;
+   result.update = MALI_ZS_EARLY;
    /* A fragment-written test value must be available before either action. */
    if (i.writes_zs)
       result.kill = result.update = MALI_ZS_LATE;

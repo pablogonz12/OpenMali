@@ -31,6 +31,8 @@
 #define KB_CS_OP_RUN_FRAGMENT 7
 #define KB_CS_OP_FINISH_FRAGMENT 11
 #define KB_CS_OP_ADD_IMM64  17
+#define KB_CS_OP_ADD_IMM32  16
+#define KB_CS_OP_BRANCH 22
 #define KB_CS_OP_STORE_MULTIPLE 21
 #define KB_CS_OP_SYNC_SET32 38
 #define KB_CS_OP_SYNC_ADD64 51
@@ -47,6 +49,33 @@ static inline uint64_t kb_cs_raw(unsigned op, uint64_t body) { return ((uint64_t
 static inline uint64_t kb_cs_nop(void) { return 0; }
 static inline uint64_t kb_cs_move48(unsigned dst, uint64_t imm) { return kb_cs_raw(KB_CS_OP_MOVE48, ((uint64_t)dst << 48) | (imm & 0xffffffffffffull)); }
 static inline uint64_t kb_cs_move32(unsigned dst, uint32_t imm) { return kb_cs_raw(KB_CS_OP_MOVE32, ((uint64_t)dst << 48) | imm); }
+static inline uint64_t kb_cs_add_imm32(unsigned dst, unsigned src, uint32_t imm)
+{ return kb_cs_raw(KB_CS_OP_ADD_IMM32, ((uint64_t)dst << 48) | ((uint64_t)src << 40) | imm); }
+static inline uint64_t kb_cs_branch(unsigned reg, unsigned cond, int16_t off)
+{ return kb_cs_raw(KB_CS_OP_BRANCH, ((uint64_t)reg << 40) | ((uint64_t)cond << 28) | (uint16_t)off); }
+
+/* dst = addend + src * multiplier modulo 2^32. dst and tmp are scratch,
+ * src is preserved. CSF v10 has only immediate arithmetic and signed branch. */
+static inline unsigned kb_cs_mul_imm32(uint64_t *out, unsigned dst, unsigned tmp, unsigned src,
+                                       uint32_t multiplier, uint32_t addend)
+{
+	unsigned n = 0;
+	out[n++] = kb_cs_move32(dst, addend);
+	out[n++] = kb_cs_add_imm32(tmp, src, 0);
+	/* Consume the sign bit before signed comparisons of lower bits. */
+	out[n++] = kb_cs_branch(tmp, 5, 2); /* GEQUAL: bit 31 clear */
+	out[n++] = kb_cs_add_imm32(dst, dst, multiplier << 31);
+	out[n++] = kb_cs_add_imm32(tmp, tmp, 0x80000000u);
+	for (int bit = 30; bit >= 0; bit--) {
+		uint32_t mask = 1u << bit;
+		out[n++] = kb_cs_add_imm32(tmp, tmp, 0u - mask);
+		out[n++] = kb_cs_branch(tmp, 5, 2); /* GEQUAL: bit was set */
+		out[n++] = kb_cs_add_imm32(tmp, tmp, mask);
+		out[n++] = kb_cs_branch(0, 6, 1); /* ALWAYS: skip add */
+		out[n++] = kb_cs_add_imm32(dst, dst, multiplier << bit);
+	}
+	return n;
+}
 static inline uint64_t kb_cs_wait(unsigned slot_mask) { return kb_cs_raw(KB_CS_OP_WAIT, (uint64_t)(slot_mask & 0xffff) << 16); }
 static inline uint64_t kb_cs_add_imm64(unsigned dst, unsigned src, int32_t imm)
 { return kb_cs_raw(KB_CS_OP_ADD_IMM64, ((uint64_t)dst << 48) | ((uint64_t)src << 40) | (uint32_t)imm); }

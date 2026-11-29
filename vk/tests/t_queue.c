@@ -998,8 +998,8 @@ test_wsiimg(void)
    return 1;
 }
 
-/* a failed submission must still signal what it was to signal (here: a timeline value), so that waiters see
- * DEVICE_LOST rather than sitting out their timeout */
+/* A failed submission must not report a dependent timeline signal as
+ * successful; the waiter must observe device loss rather than time out. */
 static int
 test_failsignal(void)
 {
@@ -1031,7 +1031,7 @@ test_failsignal(void)
                              .pValues = &last};
    double t0 = now_us();
    VkResult r = WaitSemaphoresKHR(dev, &wi, 8000000000ull);
-   CHECK(r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST, "wait on the last (failed) signal = %d after %.0f ms (TIMEOUT = never signalled)",
+   CHECK(r == VK_ERROR_DEVICE_LOST, "wait on the last (failed) signal = %d after %.0f ms (expected DEVICE_LOST, never success)",
          r, (now_us() - t0) / 1e3);
    DestroySemaphore(dev, t, NULL);
    printf("{\"test\":\"failsignal\",\"inject\":%d,\"wait\":%d,\"ok\":true}\n", n, r);
