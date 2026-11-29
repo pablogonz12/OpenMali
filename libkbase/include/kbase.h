@@ -208,6 +208,9 @@ int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd);                
 int kb_kcpu_fence_wait(struct kb_ctx *ctx, int sync_file_fd);
 /* Wait on a sync_file while servicing kbase notifications. 0 = signalled, -ETIMEDOUT, -EIO = group fault seen. */
 int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms);
+/* As above, observing each consumed notification without changing its fatal classification. */
+int kb_fence_wait_observe(struct kb_ctx *ctx, int sync_fd, int timeout_ms,
+			  void (*observe)(const struct kb_event *, void *), void *user);
 /* CQS objects are 16 bytes: u64 value at +0, u32 error at +8. They must live in KB_BO_CSF_EVENT memory. */
 #define KB_CQS_STRIDE 16
 

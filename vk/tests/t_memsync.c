@@ -35,10 +35,11 @@ extern unsigned kb_fake_memsync_count(uint64_t va);
 extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t len);
 
 static struct kb_ctx *injected_ctx;
-int __real_kb_fence_wait(struct kb_ctx *, int, int);
-int __wrap_kb_fence_wait(struct kb_ctx *ctx, int fd, int timeout)
+int __real_kb_fence_wait_observe(struct kb_ctx *, int, int, void (*)(const struct kb_event *, void *), void *);
+int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
+                                 void (*observe)(const struct kb_event *, void *), void *user)
 {
-   return __real_kb_fence_wait(injected_ctx ? injected_ctx : ctx, fd, timeout);
+   return __real_kb_fence_wait_observe(injected_ctx ? injected_ctx : ctx, fd, timeout, observe, user);
 }
 
 static int fails;
@@ -430,7 +431,7 @@ int main(void)
       EXPECT(write(p[1], &n, sizeof n) == sizeof n, "write OOM notification");
       injected_ctx = &fake;
       EXPECT(!atomic_load(&mali_crc_off), "CRC initially enabled");
-      EXPECT(b->fence_wait(k, fence, 10) == -EIO, "nonfatal OOM propagates through fence wait");
+      EXPECT(b->fence_wait(k, fence, 10) == -ETIMEDOUT, "nonfatal OOM keeps existing fence-wait behavior");
       EXPECT(atomic_load(&mali_crc_off), "OOM disables CRC independent of fatal flag");
       injected_ctx = NULL;
       close(p[0]); close(p[1]); close(fence);

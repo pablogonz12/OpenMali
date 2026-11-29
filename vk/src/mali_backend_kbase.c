@@ -797,6 +797,14 @@ static uint64_t memprof_now(void)
    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
 }
 _Thread_local struct mali_wait_prof mali_wait_prof;
+static void
+crc_observe_event(const struct kb_event *ev, void *user)
+{
+   (void)user;
+   if (ev->group >= 0)
+      mali_crc_fault();
+}
+
 static int
 kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
 {
@@ -842,7 +850,7 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       int slice = left > 20 ? 20 : (int)left;
       pthread_mutex_lock(&k->wait_lock);
       uint64_t start = memprof_enabled ? memprof_now() : 0;
-      int r = kb_fence_wait(k->ctx, fence_fd, slice);
+      int r = kb_fence_wait_observe(k->ctx, fence_fd, slice, crc_observe_event, NULL);
       if (r == -EIO)
          mali_crc_fault();
       if (memprof_enabled) {
