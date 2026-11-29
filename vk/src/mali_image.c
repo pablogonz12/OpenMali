@@ -306,8 +306,16 @@ mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_
    const unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx), h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
    const unsigned z0 = d->type == VK_IMAGE_TYPE_3D ? minify(d->extent.depth, v->base_level) : 1;
    unsigned swz = 0x688;   /* identity RGBA */
-   if (!v->storage)
-      swz = swz_sel(v->swizzle.r, 0) | (swz_sel(v->swizzle.g, 1) << 3) | (swz_sel(v->swizzle.b, 2) << 6) | (swz_sel(v->swizzle.a, 3) << 9);
+   if (!v->storage) {
+      unsigned sel[4] = { swz_sel(v->swizzle.r, 0), swz_sel(v->swizzle.g, 1),
+                          swz_sel(v->swizzle.b, 2), swz_sel(v->swizzle.a, 3) };
+      if (v->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         const unsigned expand[4] = { 0, 4, 4, 5 };
+         for (unsigned i = 0; i < 4; i++)
+            if (sel[i] < 4) sel[i] = expand[sel[i]];
+      }
+      swz = sel[0] | (sel[1] << 3) | (sel[2] << 6) | (sel[3] << 9);
+   }
    const bool interleave = d->tiled || vf.compressed;
    tex->w[0] = 2u | (dim << 4) | (hw << 10);
    tex->w[1] = (w0 - 1) | ((h0 - 1) << 16);
@@ -780,6 +788,15 @@ mali_DestroyImageView(VkDevice _dev, VkImageView h, const VkAllocationCallbacks 
    vk_image_view_destroy(&dev->vk, alloc, &v->vk);
 }
 
+void
+mali_input_attachment_desc(VkImageAspectFlags aspect, struct mali_hw_desc *desc)
+{
+   /* Keep the pre-expansion descriptor for depth/stencil input loads; sampled
+    * images still use the expanded descriptor. */
+   if (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+      desc->w[2] = (desc->w[2] & ~0xfffu) | 0x688u;
+}
+
 int
 mali_image_view_desc(VkImageView h, VkDescriptorType type, struct mali_hw_desc *out)
 {
@@ -787,6 +804,8 @@ mali_image_view_desc(VkImageView h, VkDescriptorType type, struct mali_hw_desc *
    if (!v) return -EINVAL;
    view_refresh(v);
    *out = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? v->storage : v->tex;
+   if (type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+      mali_input_attachment_desc(v->vd.aspect, out);
    return 0;
 }
 

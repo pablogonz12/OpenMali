@@ -180,6 +180,7 @@ void mali_image_set_mem_ops(const struct mali_desc_mem_ops *ops);
 /* Resolvers for the descriptor code (struct mali_desc_res_ops): install once with mali_desc_set_res_ops(&mali_res_ops). */
 extern const struct mali_desc_res_ops mali_res_ops;
 int mali_image_view_desc(VkImageView v, VkDescriptorType type, struct mali_hw_desc *out);
+void mali_input_attachment_desc(VkImageAspectFlags aspect, struct mali_hw_desc *desc);
 /* NV12 view: the two plane descriptors (luma, chroma) -> 2; any other view -> 0 and out is untouched. */
 int mali_image_view_planes(VkImageView v, struct mali_hw_desc out[2]);
 int mali_buffer_view_desc(VkBufferView v, struct mali_hw_desc *out);
