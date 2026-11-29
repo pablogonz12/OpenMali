@@ -1907,6 +1907,46 @@ int main(int argc, char **argv)
       r = EndCommandBuffer(c2);
       CHECK(r == VK_ERROR_FEATURE_NOT_PRESENT, "indexed end=%d", r);
 
+      /* Multi-draw preserves the API index even when an empty draw emits no record. */
+      {
+         struct vk_command_buffer *vc = new_cmd(pool, &c2);
+         struct mali_cmd_buffer *mc = mali_cmd_buffer_from_vk(vc);
+         VkRenderingAttachmentInfo ca;
+         VkRenderingInfo ri = rendering_info(&ca, true);
+         mali_CmdBeginRendering(c2, &ri);
+         mali_CmdBindPipeline(c2, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)1);
+         struct { VkMultiDrawInfoEXT d; uint32_t pad; } v[] = {
+            {{4, 3}, 0}, {{9, 0}, 0}, {{17, 6}, 0}
+         };
+         mali_CmdDrawMultiEXT(c2, 3, &v[0].d, 2, 7, sizeof v[0]);
+         CHECK(mc->cur.ndraws == 2, "multi draws %u", mc->cur.ndraws);
+         if (mc->cur.ndraws == 2) {
+            struct mali_rec *a = &mc->cur.draws[0], *b = &mc->cur.draws[1];
+            CHECK(a->first_vertex == 4 && a->count == 3 && a->draw_id == 0 &&
+                  b->first_vertex == 17 && b->count == 6 && b->draw_id == 2 &&
+                  b->instance_count == 2 && b->first_instance == 7, "multi draw fields");
+         }
+         mc->ib_va = F.vb.gpu_va;
+         mc->ib_size = 2;
+         struct { VkMultiDrawIndexedInfoEXT d; uint32_t pad; } ix[] = {
+            {{3, 5, -4}, 0}, {{12, 8, 9}, 0}
+         };
+         mali_CmdDrawMultiIndexedEXT(c2, 2, &ix[0].d, 3, 11, sizeof ix[0], NULL);
+         int32_t override = -13;
+         mali_CmdDrawMultiIndexedEXT(c2, 2, &ix[0].d, 4, 15, sizeof ix[0], &override);
+         CHECK(mc->cur.ndraws == 6, "indexed multi draws %u", mc->cur.ndraws);
+         if (mc->cur.ndraws == 6) {
+            struct mali_rec *a = &mc->cur.draws[2], *b = &mc->cur.draws[3], *c = &mc->cur.draws[5];
+            CHECK(a->indexed && a->first_index == 3 && a->count == 5 && (int32_t)a->first_vertex == -4 &&
+                  b->first_index == 12 && b->count == 8 && b->first_vertex == 9 && b->draw_id == 1 &&
+                  b->instance_count == 3 && b->first_instance == 11 &&
+                  (int32_t)c->first_vertex == -13 && c->draw_id == 1 &&
+                  c->instance_count == 4 && c->first_instance == 15, "indexed multi draw fields");
+         }
+         mali_CmdEndRendering(c2);
+         CHECK(EndCommandBuffer(c2) == VK_SUCCESS, "multi draw end");
+      }
+
       /* 2. clear-only frame: vkCmdClearColorImage -> geometry-less FBD + RUN_FRAGMENT, no IDVS */
       DFN(CmdClearColorImage);
       struct vk_command_buffer *v3 = new_cmd(pool, &c2);

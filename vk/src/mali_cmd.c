@@ -757,6 +757,36 @@ mali_CmdDrawIndexed(VkCommandBuffer h, uint32_t icount, uint32_t inst, uint32_t 
    mali_frame_note_rec(&cmd->cur, sl);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdDrawMultiEXT(VkCommandBuffer h, uint32_t n, const VkMultiDrawInfoEXT *info,
+                     uint32_t instances, uint32_t first_instance, uint32_t stride)
+{
+   CMD(h);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawInfoEXT *d = (const void *)((const uint8_t *)info + (size_t)i * stride);
+      unsigned before = cmd->cur.ndraws;
+      mali_CmdDraw(h, d->vertexCount, instances, d->firstVertex, first_instance);
+      if (cmd->cur.ndraws != before)
+         cmd->cur.draws[before].draw_id = i;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdDrawMultiIndexedEXT(VkCommandBuffer h, uint32_t n, const VkMultiDrawIndexedInfoEXT *info,
+                            uint32_t instances, uint32_t first_instance, uint32_t stride,
+                            const int32_t *vertex_offset)
+{
+   CMD(h);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawIndexedInfoEXT *d = (const void *)((const uint8_t *)info + (size_t)i * stride);
+      unsigned before = cmd->cur.ndraws;
+      mali_CmdDrawIndexed(h, d->indexCount, instances, d->firstIndex,
+                          vertex_offset ? *vertex_offset : d->vertexOffset, first_instance);
+      if (cmd->cur.ndraws != before)
+         cmd->cur.draws[before].draw_id = i;
+   }
+}
+
 /* Indirect draws: the command array is either read through the CPU mapping when the frame is submitted (frames are serialised,
  * so every earlier write to the buffer has retired) and expanded into plain draws (expand_indirect), or - the default - handed
  * to the command stream as one record per command and loaded into the IDVS registers at execution time (emit_draw_regs), which
