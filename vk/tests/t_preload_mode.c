@@ -64,6 +64,47 @@ int main(void)
    struct mali_frame f;
    unsetenv("MALI_BBOX32");
 
+   for (unsigned arch = 10; arch <= 11; arch++) {
+      struct mali_env env = {.arch = arch, .tile_log2 = 10};
+      base(&f);
+      f.area[0] = f.area[1] = 0;
+      f.area[2] = f.width;
+      f.area[3] = f.height;
+      f.colour.crc_va = 0x1234567800ull;
+      f.colour.crc_row_stride = 1024;
+      for (unsigned clear = 0; clear < 2; clear++) {
+         f.colour.clear = clear;
+         memset(a, 0, sizeof a);
+         EXPECT(!mali_render_pack_fbd_pf(&env, &f, a, 0, 0, 0), "v%u CRC pack clear=%u", arch, clear);
+         EXPECT((word(a, 12) & (3u << 30)) == (1u << 31) &&
+                (word(a, 12) & (1u << 21)) && word(a, 33) == 1024 &&
+                word(a, 36) == 0x34567800 && word(a, 37) == 0x12,
+                "v%u write only CRC fields clear=%u", arch, clear);
+         EXPECT(kb_fb_pointer_ex(0x100000, 1, mali_frame_crc_write(&f, false)) ==
+                kb_fb_pointer_ex(0x100000, 1, 1), "v%u CRC pointer extension", arch);
+      }
+      for (unsigned reject = 0; reject < 3; reject++) {
+         struct mali_frame q = f;
+         uint64_t pf = 0;
+         if (reject == 0) q.area[2]--;
+         if (reject == 1) pf = dcds;
+         if (reject == 2) q.samples = 4;
+         memset(a, 0, sizeof a);
+         EXPECT(!mali_render_pack_fbd_pf(&env, &q, a, 0, 0, pf) &&
+                !(word(a, 12) & (3u << 30)) &&
+                !mali_frame_crc_write(&q, pf != 0),
+                "v%u CRC rejected case %u", arch, reject);
+         EXPECT(kb_fb_pointer_ex(0x100000, 1, mali_frame_crc_write(&q, pf != 0)) ==
+                kb_fb_pointer_ex(0x100000, 1, 0), "v%u rejected pointer %u", arch, reject);
+      }
+      f.colour.crc_va = 0;
+      memset(a, 0xa5, sizeof a);
+      memset(b, 0xa5, sizeof b);
+      EXPECT(!mali_render_pack_fbd(&env, &f, a, 0, 0) &&
+             !mali_render_pack_fbd_pf(&env, &f, b, 0, 0, 0) &&
+             !memcmp(a, b, sizeof a), "v%u CRC absent baseline bytes", arch);
+   }
+
    /* CRC packing groundwork only: no driver path enables these fields. The
     * independent expected words below follow Mesa genxml v10/v11/v13 CRC and
     * Framebuffer Parameters; no hardware behaviour is asserted. */

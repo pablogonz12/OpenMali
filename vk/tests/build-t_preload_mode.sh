@@ -5,6 +5,10 @@
 set -e
 V=$(cd "$(dirname "$0")/.." && pwd); KB=$V/../libkbase; OUT=${OUT:-$V/out/native}; mkdir -p "$OUT"
 MESA=${MESA_SRC:-$V/../third_party/mesa}
+if grep -REn 'crc_read[[:space:]]*=[^=]' "$V/src" | grep -Ev 'p\.crc_read = 0;[[:space:]]*$'; then
+   echo "non-zero crc_read assignment in vk/src" >&2
+   exit 1
+fi
 cc -std=gnu11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I"$MESA/include" -I"$V/src" -I"$KB/include" \
    -o "$OUT/t_preload_mode" "$V/tests/t_preload_mode.c" "$V/src/mali_render.c" "$KB/src/fb.c" "$KB/src/draw.c" -lm -lpthread
 timeout 120 "$OUT/t_preload_mode"
