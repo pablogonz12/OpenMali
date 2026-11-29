@@ -113,6 +113,8 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
    const struct mali_backend_ops *be = mali_device_pdev(dev)->backend;
 
    for (;;) {
+      if (vk_device_is_lost(vk) || be->device_lost(dev->kdev))
+         return VK_ERROR_DEVICE_LOST;
       pthread_mutex_lock(&dev->sync_lock);
       if (s->signaled && s->fd < 0) {
          pthread_mutex_unlock(&dev->sync_lock);
@@ -128,16 +130,13 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
             pthread_mutex_unlock(&dev->sync_lock);
             return VK_TIMEOUT;
          }
-         if (abs_timeout_ns == UINT64_MAX) {
-            pthread_cond_wait(&dev->sync_cv, &dev->sync_lock);
-         } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + left;
-            ts.tv_sec = t / 1000000000ull;
-            ts.tv_nsec = t % 1000000000ull;
-            pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
-         }
+          struct timespec ts;
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          uint64_t slice = left > 100000000ull ? 100000000ull : left;
+          uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + slice;
+          ts.tv_sec = t / 1000000000ull;
+          ts.tv_nsec = t % 1000000000ull;
+          pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
          pthread_mutex_unlock(&dev->sync_lock);
          continue;
       }
@@ -155,11 +154,13 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
       }
 
       /* Slices of 100 ms so that a reset/move/destroy on another thread and a device loss are noticed. */
-      uint64_t ms = (left + 999999ull) / 1000000ull;   /* any positive remainder waits at least 1 ms: 0 would turn the wait into a poll */
+       uint64_t ms = left / 1000000ull + (left % 1000000ull != 0); /* round up without overflowing UINT64_MAX */
       int slice = ms > 100 ? 100 : (int)ms;
       int r = be->fence_wait(dev->kdev, fd, slice);
       close(fd);
-      if (r == 0)
+       if (r == 0 && (vk_device_is_lost(vk) || be->device_lost(dev->kdev)))
+          return VK_ERROR_DEVICE_LOST;
+       if (r == 0)
          return VK_SUCCESS;
       if (r == -EIO)
          return vk_device_set_lost(vk, "GPU fault while waiting on a fence");

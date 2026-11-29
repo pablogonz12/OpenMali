@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -41,7 +42,7 @@ struct mali_kdev {
    uint64_t gate_target;        /* foreign-fence gate (u64 at cqs + KB_CQS_STRIDE): value it reaches once every gate so far opened */
    unsigned long submits;
    unsigned long fault_at;      /* MALI_FAULT_INJECT=n: the n-th submit carries an invalid instruction */
-   bool lost;
+   atomic_bool lost;
    unsigned dbg;                /* MALI_SUBMIT_DBG bit mask (DBG_*) */
 
    /* M9: every BO handed out by bo_alloc (MEM_SYNC list for COHERENT_LOCAL on arch 13) */
@@ -126,6 +127,7 @@ kbase_device_create(const struct mali_gpu_info *gpu, struct mali_kdev **out)
    struct mali_kdev *k = calloc(1, sizeof(*k));
    if (!k)
       return -ENOMEM;
+   atomic_init(&k->lost, false);
 
    int r = kb_open(&k->ctx, NULL);
    if (r != 0) {
@@ -651,6 +653,8 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
 {
    struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
    for (;;) {
+      if (k->lost)
+         return -EIO;
       if (pthread_mutex_trylock(&k->wait_lock) == 0) {
          struct kb_event ev;
          while (kb_event_read(k->ctx, &ev, 0) > 0) {
@@ -808,6 +812,8 @@ crc_observe_event(const struct kb_event *ev, void *user)
 static int
 kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
 {
+   if (k->lost)
+      return -EIO;
    pthread_once(&memprof_once, memprof_init);
    if (memprof_enabled)
       mali_wait_prof.fence_calls++;
@@ -841,6 +847,8 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
    struct timespec t0;
    clock_gettime(CLOCK_MONOTONIC, &t0);
    for (;;) {
+      if (k->lost)
+         return -EIO;
       struct timespec t1;
       clock_gettime(CLOCK_MONOTONIC, &t1);
       long long el = (t1.tv_sec - t0.tv_sec) * 1000ll + (t1.tv_nsec - t0.tv_nsec) / 1000000;
@@ -859,6 +867,8 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       }
       pthread_mutex_unlock(&k->wait_lock);
       if (r == 0) {
+         if (k->lost)
+            return -EIO;
          start = memprof_enabled ? memprof_now() : 0;
          mem_sync_bos(k, 2, SYNC_FENCE); /* blocking wait: sync observable imports and native BOs */
          if (memprof_enabled)
