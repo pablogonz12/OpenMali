@@ -33,6 +33,45 @@ static void *reader(void *arg)
    pthread_mutex_unlock(&t->lock);
    return NULL;
 }
+
+struct counter_test {
+   const struct mali_backend_ops *be;
+   struct mali_kdev *dev;
+   volatile uint64_t counter;
+   pthread_mutex_t lock;
+   bool done;
+   int rc;
+};
+static void *counter_waiter(void *arg)
+{
+   struct counter_test *t = arg;
+   int r = t->be->wait_counter(t->dev, &t->counter, 1, 30);
+   pthread_mutex_lock(&t->lock);
+   t->rc = r;
+   t->done = true;
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+static bool test_pending_counter(const struct mali_backend_ops *b, struct mali_kdev *k)
+{
+   int fd = eventfd(0, EFD_CLOEXEC);
+   if (fd < 0 || b->submit_ext_gate(k, fd)) return false;
+   struct counter_test t = {.be = b, .dev = k, .lock = PTHREAD_MUTEX_INITIALIZER};
+   pthread_t thread;
+   if (pthread_create(&thread, NULL, counter_waiter, &t)) return false;
+   usleep(120000); /* Four times the frame wait budget, while the gate is held. */
+   pthread_mutex_lock(&t.lock);
+   bool early = t.done;
+   pthread_mutex_unlock(&t.lock);
+   uint64_t one = 1;
+   bool wrote = write(fd, &one, sizeof(one)) == sizeof(one);
+   pthread_join(thread, NULL);
+   close(fd);
+   pthread_mutex_destroy(&t.lock);
+   bool pass = !early && wrote && t.rc == -ETIMEDOUT;
+   printf("{\"test\":\"pending_gate_frame_timeout\",\"pass\":%s}\n", pass ? "true" : "false");
+   return pass;
+}
 int main(void)
 {
    const struct mali_backend_ops *b = &mali_backend_kbase;
@@ -40,6 +79,7 @@ int main(void)
    struct mali_kdev *k = NULL;
    struct mali_bo source, imp;
    if (b->device_create(&gi, &k) || b->bo_alloc(k, 65536, MALI_BO_EXPORT, &source)) return 1;
+   if (!test_pending_counter(b, k)) return 1;
    int dma = b->bo_export(k, &source), fence = eventfd(0, EFD_CLOEXEC);
    if (dma < 0 || fence < 0 || b->bo_import(k, dma, 65536, 0, &imp) || b->submit_ext_gate(k, fence))
       return 1;

@@ -467,7 +467,7 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
    pthread_mutex_unlock(&k->bo_lock);
    if (bo->imported) {
       uint64_t gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
-      if (k->gate_target > gate)
+      if (__atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE) > gate)
          r = kb_kcpu_fence_signal(k->ctx, &drain_fd);
       pthread_mutex_unlock(&k->submit_lock);
       if (!r && drain_fd >= 0) {
@@ -631,10 +631,25 @@ kbase_bo_export(struct mali_kdev *k, const struct mali_bo *bo)
  * with CS_INSERT - CS_EXTRACT == size the firmware raises CS_CONFIG_FAULT (status 0x40, sideband 0)
  * as soon as it looks at the queue (CMF, arch 11; R3-PLAN.md M4). A 4096-byte ring therefore holds
  * 63 empty submissions. */
+static uint64_t
+gate_budget_clock_ms(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static uint64_t
+gate_completed(struct mali_kdev *k)
+{
+   return __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
+}
+
 static int
 wait_ring_space(struct mali_kdev *k, size_t bytes)
 {
-   for (int i = 0;; i++) { /* ~10 s without a pending external gate */
+   struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
+   for (;;) {
       if (pthread_mutex_trylock(&k->wait_lock) == 0) {
          struct kb_event ev;
          while (kb_event_read(k->ctx, &ev, 0) > 0)
@@ -644,17 +659,12 @@ wait_ring_space(struct mali_kdev *k, size_t bytes)
       }
       bool faulted = kb_queue_faulted(&k->queue);
       bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
-      uint64_t gate = 0;
-      if (i >= 200000)
-         gate = __atomic_load_n((uint64_t *)((char *)k->cqs.cpu + KB_CQS_STRIDE), __ATOMIC_ACQUIRE);
-      int decision = mali_ring_wait_decide(faulted, space, i >= 200000, gate, k->gate_target);
+      uint64_t target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
+      uint64_t gate = gate_completed(k);
+      bool expired = mali_gate_budget_expired(&budget, gate_budget_clock_ms(), 10000, gate, target);
+      int decision = mali_ring_wait_decide(faulted, space, expired, gate, target);
       if (decision != -EAGAIN)
          return decision;
-      if (i >= 200000) {
-         /* A foreign producer can take arbitrarily long. Keep checking for
-          * faults while preserving backpressure rather than losing device. */
-         i = 0;
-      }
       usleep(50);
    }
 }
@@ -750,7 +760,7 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
    const uint64_t gate_va = k->cqs.gpu_va + KB_CQS_STRIDE;
    struct kb_cs_buf b = {.n = 0};
    kb_cs_emit(&b, kb_cs_move48(68, gate_va));
-   kb_cs_emit(&b, kb_cs_move48(70, k->gate_target));
+   kb_cs_emit(&b, kb_cs_move48(70, __atomic_load_n(&k->gate_target, __ATOMIC_RELAXED)));
    kb_cs_emit(&b, kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER));
    if ((r = wait_ring_space(k, ((size_t)b.n * 8 + 63) & ~(size_t)63)))
       goto out;
@@ -763,7 +773,7 @@ kbase_submit_ext_gate(struct mali_kdev *k, int fence_fd)
     * the accepted add, the target and counter each advance once and the
     * caller's CPU fallback waits for the same fence. Device loss and
     * errored-fence KCPU behavior are not established by this argument. */
-   k->gate_target++;
+   __atomic_add_fetch(&k->gate_target, 1, __ATOMIC_RELEASE);
    r = kb_queue_submit(&k->queue, b.ins, b.n, KB_KICK_IOCTL);
 out:
    pthread_mutex_unlock(&k->submit_lock);
@@ -1023,8 +1033,7 @@ out:
 static int
 kbase_wait_counter(struct mali_kdev *k, const volatile uint64_t *c, uint64_t target, int timeout_ms)
 {
-   struct timespec t0;
-   clock_gettime(CLOCK_MONOTONIC, &t0);
+   struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
    for (unsigned spin = 0;; spin++) {
       if (*c >= target) {
          mem_sync_all(k, 2);
@@ -1043,9 +1052,12 @@ kbase_wait_counter(struct mali_kdev *k, const volatile uint64_t *c, uint64_t tar
       }
       if (spin > 100)
          usleep(50);
-      struct timespec t1;
-      clock_gettime(CLOCK_MONOTONIC, &t1);
-      if (timeout_ms >= 0 && (t1.tv_sec - t0.tv_sec) * 1000ll + (t1.tv_nsec - t0.tv_nsec) / 1000000 > timeout_ms)
+      uint64_t gate_target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
+      uint64_t gate = gate_completed(k);
+      bool expired = timeout_ms == 0 ||
+         (timeout_ms > 0 && mali_gate_budget_expired(&budget, gate_budget_clock_ms(),
+                                                    (unsigned)timeout_ms, gate, gate_target));
+      if (expired)
          return *c >= target ? 0 : -ETIMEDOUT;
    }
 }
