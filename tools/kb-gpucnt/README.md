@@ -1,12 +1,21 @@
 # kb-gpucnt (experimental)
 
-Validated on a Mali-G615 phone: exit 0 and 289 samples per 58 s run.
+Validated on one Mali-G615 phone using binary SHA-256 prefix `f225d59d2bfe`:
+exit 0 and 289 samples in 58 s.
 GPU active, fragment, tiler, non-fragment, MCU, any-active, queue utilisations,
 IRQ, pixels, tiles, fragment jobs, primitives and bus-byte counters were present.
 Non-fragment, binning and main queue active counters were missing.
-New raster, ZS, FPK, shader-thread, transaction-elimination and bus-stall
-counters are queried where supported and reported in `CNT_MISSING` otherwise;
-their availability and values have not yet been checked on the phone.
+The new counters all returned plausible values on that device: raster fine
+quads 223 M/s, FPK-killed quads 2.1 M/s, early/late ZS ~25–57 k/s, fragment
+threads 867 M/s, unchanged tiles killed 104 k/s of 813 k tiles/s; bus read/write
+stall 15 M/325 M cycles/s, bus read/write 3.49 G/2.73 G bytes/s. Missing
+counters are listed in `CNT_MISSING`. The newer summary and counter-width guard
+have not yet been phone-validated.
+
+32-bit counter backends are rejected: no maximum increment rate is available
+to prove an acquisition interval cannot overflow. Other devices are unverified.
+`test-smoke-parser.py` tests a versioned parser snapshot, not the external live
+smoke harness.
 
 Do not use its clock-shaped output as GPU frequency: it uses GPU active cycles.
 Percent of wall time cannot be obtained from cycles and wall time alone without

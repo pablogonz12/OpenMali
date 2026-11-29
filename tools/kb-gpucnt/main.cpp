@@ -2,6 +2,7 @@
 // GPU-global sampler. Clock-shaped output uses MaliGPUActiveCy, not clock cycles.
 #include <hwcpipe/gpu.hpp>
 #include <hwcpipe/sampler.hpp>
+#include "summary.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -55,7 +56,6 @@ static bool number(const char *s, unsigned max, unsigned &out) {
  if(errno || *end || !n || n>max) return false;
  out=static_cast<unsigned>(n); return true;
 }
-static double rate(double n, double seconds) { return seconds>0 ? n/seconds : 0; }
 int main(int argc,char **argv) {
  unsigned secs=20, interval=500;
  for(int i=1;i<argc;++i) {
@@ -67,6 +67,17 @@ int main(int argc,char **argv) {
  }
  std::signal(SIGALRM,deadline); alarm(secs+5);
  auto gpu=hwcpipe::gpu(0); if(!gpu) return error("open /dev/mali0","GPU unavailable or permission denied");
+ // The API provides no max counter increment rate, so no interval is proven
+ // safe from overflow on 32-bit counters. Reject rather than report bad data.
+ auto handle = hwcpipe::device::handle::create(uint32_t{0});
+ if (!handle) return error("counter width", "cannot open device");
+ std::error_code width_ec;
+ auto instance = hwcpipe::device::instance::create(*handle, width_ec);
+ if (width_ec || !instance) return error("counter width", "cannot query device");
+ if (!supports_counter_width(instance->get_hwcnt_block_extents().values_type() ==
+                             hwcpipe::device::hwcnt::sample_values_type::uint64))
+  return error("counter width", "32-bit counters are unsupported: sampling may overflow");
+ instance.reset(); handle.reset();
  auto cfg=hwcpipe::sampler_config(gpu);
  std::printf("# clock_source=MaliGPUActiveCy (active cycles, not GPU clock)\nCNT_MISSING ");
  const char *sep="";
@@ -97,18 +108,9 @@ int main(int argc,char **argv) {
  }
  ec=sampler.stop_sampling(); if(ec) return error("stop",ec.message().c_str());
  double seconds=std::chrono::duration<double>(last-start).count();
- double pixels=0, tiles=0, gpu_active=counters[0].total;
- std::printf("CNT_SUMMARY wall_s=%.6f",seconds);
- for(const auto &c:counters) if(c.present) {
-  if(c.cycles) {
-   std::printf(" %s_cycles_per_s=%.3f",c.name,rate(c.total,seconds));
-   if(gpu_active>0) std::printf(" %s_pct_of_gpu_active=%.3f",c.name,100.0*c.total/gpu_active);
-   else std::printf(" %s_pct_of_gpu_active=unavailable",c.name);
-  }
-  if(c.id==MaliGPUPix) pixels=c.total;
-  if(c.id==MaliFragTile) tiles=c.total;
- }
- std::printf(" pixels_per_s=%.3f tiles_per_s=%.3f\n",rate(pixels,seconds),rate(tiles,seconds));
+ std::vector<SummaryCounter> totals;
+ for (const auto &c : counters) totals.push_back({c.name, c.cycles, c.present, c.total});
+ std::puts(summary(totals.data(), totals.size(), seconds).c_str());
  if(values.empty()) return error("summary","no samples");
  std::sort(values.begin(),values.end()); size_t n=values.size();
  double median=n%2?values[n/2]:(values[n/2-1]+values[n/2])/2;
