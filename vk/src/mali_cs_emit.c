@@ -1378,13 +1378,14 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
     * writes through overlapping aliases, which remain an OPEN GAP. */
    struct mali_crc_snapshot *s = f->colour.crc_snapshot;
    if (s) pthread_mutex_lock(&s->lock);
-   /* There is no userspace incremental-render / tiler-OOM recovery here.
-    * Fatal notifications mark the kbase queue lost (mali_backend_kbase.c
-    * device_lost), but firmware heap exhaustion behaviour before a fatal
-    * event is not established. Any tiler job can hit that path, so kill CRC
-    * before packing; geometry-free clears never start the tiler heap. */
-   if (s && geometry)
-      mali_crc_kill_locked(s, CRC_DEAD_OTHER);
+   /* kbase r48p0 handle_oom_event (mali_kbase_csf.c:1894-1943) uses
+    * incremental rendering only with BASE_CSF_TILER_OOM_EXCEPTION_FLAG;
+    * queue.c:47-58 zeroes csi_handlers and never sets it. On -EBUSY the
+    * firmware waits for fragment jobs; other failures terminate the group
+    * and report TILER_HEAP_OOM (mali_kbase_csf.c:1950-1964, 2056-2071).
+    * Nothing later submitted to that group executes, and the failed pass's
+    * fragment job wrote neither pixels nor checksums. We create the group
+    * once and never recreate it. Re-check this for other kbase releases. */
    if (s && !mali_frame_crc_write(f, d0 != 0)) {
       bool partial = f->area[0] || f->area[1] || f->area[2] < 0 || f->area[3] < 0 ||
                      (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height;
