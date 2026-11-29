@@ -59,8 +59,12 @@ OOM (`:1950-1964`). The failed fragment job did not write pixels or CRCs,
 and the terminated group executes no later jobs. This driver creates its
 group once and does not recreate it. **Re-check on other kbase releases.**
 The process-wide atomic fault switch disables future CRC packing on any
-observed group error or device loss; already-packed work on a terminated
-group cannot execute. The standalone fatal OOM classification is PR #430.
+observed group error or device loss. By design, it also disables CRC for
+other and future devices in the process. Each frame build snapshots its CRC
+decision once under the image lock and uses it for both the FBD and its
+pointer; a fault after that snapshot affects the next build. Already-packed
+work on a terminated group cannot execute. The standalone fatal OOM
+classification is PR #430.
 
 ## Hardware differential
 
