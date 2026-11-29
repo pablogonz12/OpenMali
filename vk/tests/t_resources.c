@@ -427,6 +427,19 @@ static int
 test_attr_instance(void)
 {
    uint32_t a[8];
+   static const uint32_t base_divisors[] = {0, 1, 4, 20};
+   for (unsigned i = 0; i < sizeof(base_divisors) / sizeof(base_divisors[0]); i++) {
+      uint32_t divisor = base_divisors[i];
+      kb_draw_attr_1d(a, 0x123, 0, 18, 16, 12);
+      kb_draw_attr_instance_base(a, divisor, 12, 3);
+      CHECK(a[2] == 52 && a[4] == (divisor ? 12u : 0u),
+            "direct firstInstance 3 divisor %u offset %u stride %u", divisor, a[2], a[4]);
+      for (uint32_t instance = 0; instance < 45; instance++) {
+         uint32_t hw = a[2] + (divisor ? instance / divisor * a[4] : 0);
+         uint32_t expected = 16 + (3 + (divisor ? instance / divisor : 0)) * 12;
+         CHECK(hw == expected, "direct instance %u divisor %u", instance, divisor);
+      }
+   }
    /* Compare the entire descriptor against Mesa's generated v10 packer and
     * divisor helper, including the POT and NPOT cases used by CTS. */
    static const uint32_t divisors[] = {1, 2, 4, 8, 3, 5, 7, 20, 1000, 65535, 0xfffffff};

@@ -450,7 +450,7 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
          const struct vk_vertex_binding_state *vb = &st.vi->bindings[a->binding];
          const bool inst = vb->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
          /* instance rate: HW has no zero divisor, panvk uses stride 0 (divisor 1). divisor > 1: 1D POT / NPOT divisor attribute */
-         const struct mali_attr cur = {f.hw, a->binding, a->offset, inst && vb->divisor == 0 ? 0 : vb->stride, inst, inst && vb->divisor == 0,
+         const struct mali_attr cur = {f.hw, a->binding, a->offset, vb->stride, inst, inst && vb->divisor == 0,
                                        inst && vb->divisor > 1 ? vb->divisor : 1, (int)a->format};
          /* sparse locations (dEQP vertex_input layout_skip): the shader reads attribute slot = location, so the skipped slots are filled with a copy
           * of this attribute (a valid binding; the shader never reads them) */
