@@ -181,10 +181,15 @@ test_num_workgroups(void)
       if (pid == 0) {
          struct mali_compile_opts o = {.arch = arch, .stage = MALI_STAGE_COMPUTE,
             .spirv = cs.w, .spirv_words = cs.n, .layout = &lay, .cache_dir = ""};
-         struct mali_compiled c;
-         char err[256] = "";
-         int ret = mali_compile(&o, &c, err, sizeof err);
-         if (!ret) mali_compiled_free(&c);
+          struct mali_compiled c;
+          char err[256] = "";
+          int ret = mali_compile(&o, &c, err, sizeof err);
+          if (!ret) {
+             /* The emitter relies on this flag and on three accessible words. */
+             if (!c.cs_num_workgroups || c.fau_count < 3 || c.fau_reserved < 4)
+                ret = 1;
+             mali_compiled_free(&c);
+          }
          _exit(ret ? 1 : 0);
       }
       int status = 0;
