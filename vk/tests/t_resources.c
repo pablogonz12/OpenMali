@@ -119,6 +119,24 @@ run(void)
    CHECK(p_AllocateMemory(dev, &mai, NULL, &mem) == VK_SUCCESS, "memory");
    CHECK(p_BindBufferMemory(dev, buf, mem, 0) == VK_SUCCESS, "bind buffer");
    CHECK(p_BindImageMemory(dev, img, mem, img_off) == VK_SUCCESS, "bind image");
+   {
+      VkImage crc_image;
+      VkImageCreateInfo crc_ci = ici2;
+      crc_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      unsigned before = mali_fake_live_bos(md->kdev);
+      CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "CRC image");
+      CHECK(p_BindImageMemory(dev, crc_image, mem, img_off) == VK_SUCCESS, "bind CRC image");
+      struct mali_image *crc_img = mali_image_from_handle(crc_image);
+      const char *crc_env = getenv("MALI_CRC");
+      bool expected = crc_env && !strcmp(crc_env, "1") && (arch == 10 || arch == 11);
+      CHECK(crc_img->crc_have == expected, "CRC allocation switch");
+      CHECK(mali_fake_live_bos(md->kdev) == before + (unsigned)expected, "CRC BO count after bind");
+      if (expected)
+         CHECK(crc_img->crc_bo.cpu && crc_img->crc_bo.size >= 192 && crc_img->crc_row_stride == 64,
+               "CRC BO layout");
+      p_DestroyImage(dev, crc_image, NULL);
+      CHECK(mali_fake_live_bos(md->kdev) == before, "CRC BO released with image");
+   }
    struct mali_memory *mm = mali_memory_from_handle(mem);
    struct mali_buffer *mb = mali_buffer_from_handle(buf);
    CHECK(mb->vk.device_address == mm->bo.gpu_va, "buffer va");
