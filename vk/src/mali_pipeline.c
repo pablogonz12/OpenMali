@@ -385,6 +385,8 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    g->push_base[1] = arch == 13 ? 24 : 0;   /* v13: FAU words 4,5 hold the blend descriptor */
    g->depth_func = VK_COMPARE_OP_ALWAYS;
    g->alpha_to_coverage = st.ms && st.ms->alpha_to_coverage_enable;
+   g->sample_mask_set = true;
+   g->sample_mask = st.ms ? st.ms->sample_mask : 0xffff;
    if (st.ds) {
       g->depth_test = st.ds->depth.test_enable;
       g->depth_write = st.ds->depth.write_enable;
