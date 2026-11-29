@@ -899,6 +899,7 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          pixels.fb_w = build_prof.pixel_fb_w; pixels.fb_h = build_prof.pixel_fb_h;
       }
       if (pixels.submits % 200 == 0) {
+         mali_crc_prof_print();
          double count = (double)pixels.submits, sec = (p3 - pixels.start_ms) / 1000.0;
          uint64_t always = 0;
          for (unsigned i = 0; i < MALI_PF_NMODES; i++)

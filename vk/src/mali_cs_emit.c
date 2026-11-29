@@ -30,6 +30,52 @@
 #include "mali_event.h"
 #include "mali_blend.h"
 
+static pthread_once_t crc_prof_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool crc_prof_enabled;
+static uint64_t crc_prof_counts[6];
+
+static void
+crc_prof_init(void)
+{
+   crc_prof_enabled = getenv("MALI_PROF") != NULL;
+}
+
+static void
+crc_prof_note(const struct mali_frame *f, bool intersect)
+{
+   pthread_once(&crc_prof_once, crc_prof_init);
+   if (!crc_prof_enabled || !f->has_colour)
+      return;
+   unsigned reason;
+   if (mali_frame_crc_write(f, intersect))
+      reason = 1;
+   else if (!f->colour.crc_va)
+      reason = 2;
+   else if (intersect)
+      reason = 3;
+   else if (f->area[0] != 0 || f->area[1] != 0 || f->area[2] < 0 || f->area[3] < 0 ||
+            (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height)
+      reason = 4;
+   else
+      reason = 5;
+   pthread_mutex_lock(&crc_prof_lock);
+   crc_prof_counts[0]++;
+   crc_prof_counts[reason]++;
+   pthread_mutex_unlock(&crc_prof_lock);
+}
+
+void
+mali_crc_prof_print(void)
+{
+   pthread_mutex_lock(&crc_prof_lock);
+   fprintf(stderr, "PROF/crc passes=%llu crc_write=%llu no_bo=%llu intersect=%llu partial_area=%llu other=%llu\n",
+           (unsigned long long)crc_prof_counts[0], (unsigned long long)crc_prof_counts[1],
+           (unsigned long long)crc_prof_counts[2], (unsigned long long)crc_prof_counts[3],
+           (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5]);
+   pthread_mutex_unlock(&crc_prof_lock);
+}
+
 /* FAU block size in bytes: the qword count given to the hardware, rounded up to 64 B (V13-NEXT2.md). */
 #define FAU_BYTES(words32) (((((size_t)(words32) + 1) / 2) * 8 + 63) & ~(size_t)63)
 
@@ -1300,6 +1346,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       E(&c, kb_cs_heap_operation(KB_CS_HEAP_VT_COMPLETED));
    }
    emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, d0 != 0);
+   crc_prof_note(f, d0 != 0);
    if (geometry && !getenv("MALI_NOTF")) {
       M32(&c, R->flush_id, 0);
       E(&c, kb_cs_flush_cache2(1, 1, 0, R->flush_id));
