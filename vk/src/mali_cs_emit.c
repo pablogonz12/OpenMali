@@ -1033,12 +1033,16 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       kb_draw_resource(srt + MALI_DYN_TABLE * (KB_RES_SIZE / 4), va_dyn, d->ndyn * KB_DESC_SET_STRIDE, 1);
    }
    kb_draw_fau_imm(fau, (const uint32_t(*)[2])cs->imm, cs->nimm);
+   if (cs->cs_num_workgroups && !d->indirect_va)
+      memcpy(fau, d->groups, sizeof d->groups);
    {
       size_t room = FAU_BYTES(cs->fau_count);
       unsigned n = cs->push_const_bytes > MALI_PUSH_MAX ? MALI_PUSH_MAX : cs->push_const_bytes;
+      unsigned base = cs->cs_num_workgroups ? 16 : 0;
+      room = room > base ? room - base : 0;
       if (n > room)
          n = (unsigned)room;
-      memcpy((uint8_t *)fau, d->push, n);
+      memcpy((uint8_t *)fau + base, d->push, n);
    }
 
    memset(&c, 0, sizeof c);
@@ -1066,6 +1070,11 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       M48(&c, CR_TMP, d->indirect_va);
       E(&c, kb_cs_load_multiple(CR_JOB_SIZE, CR_TMP, 0x7, 0));
       E(&c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      if (cs->cs_num_workgroups) {
+         M48(&c, CR_TMP, va_fau);
+         E(&c, kb_cs_store_multiple(CR_JOB_SIZE, CR_TMP, 0x7, 0));
+         E(&c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      }
    } else {
       M32(&c, CR_JOB_SIZE, d->groups[0]);
       M32(&c, CR_JOB_SIZE + 1, d->groups[1]);
