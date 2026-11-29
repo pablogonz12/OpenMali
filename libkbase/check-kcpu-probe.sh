@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc -ffunction-sections -fdata-sections \
+  -o out/t_event_oom tests/t_event_oom.c src/queue.c src/ctx.c -Wl,--gc-sections
+timeout -k 5 120 out/t_event_oom
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude -o out/kb-kcpu-probe-fake \
   tools/kb-kcpu-probe.c src/ctx.c src/bo.c src/queue.c src/sync.c src/fb.c src/heap.c src/draw.c src/backend_fake.c
 KB_FAKE_KCPU_READY_ONLY=1 timeout -k 5 120 out/kb-kcpu-probe-fake
