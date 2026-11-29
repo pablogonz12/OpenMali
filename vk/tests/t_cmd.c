@@ -240,8 +240,16 @@ static int res_pipeline(VkPipeline p, struct mali_gfx_state *o)
    return 0;
 }
 static VkImageView g_resolve_test_view;
+static struct mali_crc_snapshot *g_resolve_crc;
 static int res_view(VkImageView v, struct mali_cmd_target *o)
 {
+   if ((uintptr_t)v == 10 || (uintptr_t)v == 11) {
+      bool dst = (uintptr_t)v == 11;
+      *o = (struct mali_cmd_target){.va = F.rt.gpu_va, .row_stride = W * 4,
+         .width = W, .height = H, .samples = dst ? 1 : 4,
+         .crc_snapshot = dst ? g_resolve_crc : NULL};
+      return 0;
+   }
    /* --loadstore attachment handles: 1 = RGBA8 colour, 2 = D32F depth, 3 = D32F + S8 (depth and stencil, separate plane VAs),
     * 4 = D24X8 (LOAD is unsupported but NONE is not). Handle 2 is also the D32 depth-only view of --extra logicOp-retained. */
    if ((uintptr_t)v == 5) { /* 4x colour: 64 x 32 */
@@ -361,6 +369,15 @@ test_resolve_mismatched_view(VkCommandPool pool)
    vc = new_cmd(pool, &cb);
    mali_CmdBeginRendering(cb, &ri);
    CHECK(atomic_load(&snap.dead), "resolve destination CRC must die at recording");
+   atomic_store(&snap.dead, false);
+   g_resolve_crc = &snap;
+   ca.imageView = (VkImageView)(uintptr_t)10;
+   ca.resolveImageView = (VkImageView)(uintptr_t)11;
+   ca.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   vc = new_cmd(pool, &cb);
+   mali_CmdBeginRendering(cb, &ri);
+   CHECK(atomic_load(&snap.dead), "inline MSAA resolve destination CRC must die at recording");
+   g_resolve_crc = NULL;
    pthread_mutex_destroy(&snap.lock);
    g_resolve_test_view = VK_NULL_HANDLE;
 }
