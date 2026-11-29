@@ -26,6 +26,7 @@
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_query_core.h"
+#include "mali_queue.h"
 #include "mali_descriptor.h"
 #include "vk_buffer.h"
 #include "vk_command_buffer.h"
@@ -932,6 +933,42 @@ static struct mali_hw make_hw(void)
                               .heap_chunk_size = F.heap.chunk_size, .geo_cpu = F.geo.cpu, .geo_va = F.geo.gpu_va,
                               .sync_va = F.sync.gpu_va};
    return hw;
+}
+
+static void
+test_null_index_poly(void)
+{
+   struct mali_hw hw = make_hw();
+   for (unsigned mode = 1; mode <= 2; mode++) {
+      struct mali_draw d = {0}, out;
+      d.gfx.vs = &g_vs; d.gfx.fs = &g_fs;
+      d.gfx.poly_mode = mode; d.gfx.poly_prim = 8;
+      d.indexed = true; d.index_null = true; d.index_va = 4096;
+      d.index_size = 4; d.first_index = 7; d.count = 3; d.instance_count = 1;
+      struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
+                             .has_colour = true, .samples = 1};
+      f.colour.va = F.rt.gpu_va; f.colour.row_stride = W * 4;
+      CHECK(!mali_frame_add_draw(&f, &d), "null poly add");
+      hw_job_begin(&F);
+      uint64_t *cs = NULL; unsigned n = 0;
+      int rc = mali_frame_build(&hw, &f, &cs, &n);
+      CHECK(!rc, "null poly mode %u frame build rc=%d", mode, rc);
+      free(cs);
+      hw_job_begin(&F);
+      rc = mali_poly_lines(&hw, &d, &out);
+      CHECK(!rc && out.count == (mode == 1 ? 6u : 3u), "null poly mode %u rewrite rc=%d", mode, rc);
+      if (!rc) {
+         uint32_t *indices = (uint32_t *)((uint8_t *)F.ar.bo.cpu + (out.index_va - F.ar.bo.gpu_va));
+         for (unsigned i = 0; i < out.count; i++)
+            CHECK(indices[i] == 0, "null poly mode %u index %u = %u", mode, i, indices[i]);
+      }
+      d.index_null = false;
+      CHECK(mali_poly_lines(&hw, &d, &out) == -EINVAL, "unmapped non-null poly mode %u", mode);
+      uint32_t indices[] = {1, 2, 3};
+      d.index_cpu = (const uint8_t *)indices; d.index_bytes = sizeof indices;
+      CHECK(mali_poly_lines(&hw, &d, &out) == -EINVAL, "out of bounds non-null poly mode %u", mode);
+      mali_frame_finish(&f);
+   }
 }
 
 static void
@@ -1996,6 +2033,66 @@ int main(int argc, char **argv)
       r = EndCommandBuffer(c2);
       CHECK(r == VK_ERROR_FEATURE_NOT_PRESENT, "indexed end=%d", r);
 
+      /* Multi-draw preserves the API index even when an empty draw emits no record. */
+      {
+         struct vk_command_buffer *vc = new_cmd(pool, &c2);
+         struct mali_cmd_buffer *mc = mali_cmd_buffer_from_vk(vc);
+         VkRenderingAttachmentInfo ca;
+         VkRenderingInfo ri = rendering_info(&ca, true);
+         mali_CmdBeginRendering(c2, &ri);
+         mali_CmdBindPipeline(c2, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)1);
+         struct { VkMultiDrawInfoEXT d; uint32_t pad; } v[] = {
+            {{4, 3}, 0}, {{9, 0}, 0}, {{17, 6}, 0}
+         };
+         mali_CmdDrawMultiEXT(c2, 3, &v[0].d, 2, 7, sizeof v[0]);
+         CHECK(mc->cur.ndraws == 2, "multi draws %u", mc->cur.ndraws);
+         if (mc->cur.ndraws == 2) {
+            struct mali_rec *a = &mc->cur.draws[0], *b = &mc->cur.draws[1];
+            CHECK(a->first_vertex == 4 && a->count == 3 && a->draw_id == 0 &&
+                  b->first_vertex == 17 && b->count == 6 && b->draw_id == 2 &&
+                  b->instance_count == 2 && b->first_instance == 7, "multi draw fields");
+         }
+         mc->ib_va = F.vb.gpu_va;
+         mc->ib_size = 2;
+         struct { VkMultiDrawIndexedInfoEXT d; uint32_t pad; } ix[] = {
+            {{3, 5, -4}, 0}, {{12, 8, 9}, 0}
+         };
+         mali_CmdDrawMultiIndexedEXT(c2, 2, &ix[0].d, 3, 11, sizeof ix[0], NULL);
+         int32_t override = -13;
+         mali_CmdDrawMultiIndexedEXT(c2, 2, &ix[0].d, 4, 15, sizeof ix[0], &override);
+         CHECK(mc->cur.ndraws == 6, "indexed multi draws %u", mc->cur.ndraws);
+         if (mc->cur.ndraws == 6) {
+            struct mali_rec *a = &mc->cur.draws[2], *b = &mc->cur.draws[3], *c = &mc->cur.draws[5];
+            CHECK(a->indexed && a->first_index == 3 && a->count == 5 && (int32_t)a->first_vertex == -4 &&
+                  b->first_index == 12 && b->count == 8 && b->first_vertex == 9 && b->draw_id == 1 &&
+                  b->instance_count == 3 && b->first_instance == 11 &&
+                  (int32_t)c->first_vertex == -13 && c->draw_id == 1 &&
+                  c->instance_count == 4 && c->first_instance == 15, "indexed multi draw fields");
+         }
+         mali_CmdBindIndexBuffer(c2, VK_NULL_HANDLE, 0, VK_INDEX_TYPE_UINT32);
+         mali_CmdDrawIndexed(c2, 3, 1, 0, 2, 0);
+         CHECK(mc->cur.ndraws == 7 && mc->cur.draws[6].indexed && mc->cur.draws[6].index_null &&
+               mc->cur.draws[6].index_va != 0 && mc->cur.draws[6].index_bytes == 0 &&
+               mc->cur.draws[6].index_size == 4, "null index direct record");
+         uint32_t args[] = {3, 1, 0, 0, 0, 1};
+         struct mali_memory mem = {0};
+         mem.bo.cpu = args;
+         struct mali_buffer ib = {0};
+         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof args,
+                                  .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
+         vk_buffer_init(&mali_device_from_handle(dev)->vk, &ib.vk, &bi);
+         ib.vk.size = sizeof args;
+         ib.mem = &mem;
+         VkBuffer bh = mali_buffer_to_handle(&ib);
+         mali_CmdDrawIndexedIndirectCount(c2, bh, 0, bh, 20, 1, 20);
+         CHECK(mc->cur.ndraws == 8 && mc->cur.draws[7].indexed && mc->cur.draws[7].index_null &&
+               mc->cur.draws[7].index_va != 0 && mc->cur.draws[7].index_bytes == 0 &&
+               mc->cur.draws[7].index_size == 4 && mc->cur.draws[7].ind_count,
+               "null index indirect count record");
+         mali_CmdEndRendering(c2);
+         CHECK(EndCommandBuffer(c2) == VK_SUCCESS, "multi draw end");
+      }
+
       /* 2. clear-only frame: vkCmdClearColorImage -> geometry-less FBD + RUN_FRAGMENT, no IDVS */
       DFN(CmdClearColorImage);
       struct vk_command_buffer *v3 = new_cmd(pool, &c2);
@@ -2081,6 +2178,8 @@ int main(int argc, char **argv)
       mali_meta_set_dev(NULL);
       printf("{\"test\":\"t_cmd%d\",\"loadstore\":true,\"pass\":%s}\n", ARCH, g_fail ? "false" : "true");
    }
+   if (extra)
+      test_null_index_poly();
    DestroyCommandPool(dev, pool, NULL);
    kb_queue_destroy(&F.q);
    return g_fail ? 1 : 0;
