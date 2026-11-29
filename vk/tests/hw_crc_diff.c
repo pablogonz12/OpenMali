@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,8 @@
  X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdCopyImage) X(CmdBlitImage) X(CmdFillBuffer) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
  X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
  X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateGraphicsPipelines) X(DestroyPipeline) \
- X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdPushConstants) X(CmdDraw)
+ X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdPushConstants) X(CmdDraw) \
+ X(CmdClearAttachments) X(CmdExecuteCommands)
 #define DECL(n) static PFN_vk##n p##n;
 FNS(DECL)
 #undef DECL
@@ -45,7 +47,9 @@ static VkRenderPass rp[6];
 static VkFramebuffer fb[6];
 static VkPipeline pipeline[6];
 static VkPipelineLayout layout;
-static unsigned step, errors;
+static unsigned step, errors, groups;
+static const char *group = "setup";
+static bool host_target;
 
 static void
 vk_error(const char *expression, VkResult result)
@@ -65,7 +69,7 @@ vk_error(const char *expression, VkResult result)
 static void
 summary(void)
 {
-   printf("crc_diff done steps=%u errors=%u\n", step, errors);
+   printf("crc_diff done steps=%u errors=%u groups=%u\n", step, errors, groups);
 }
 
 static uint32_t
@@ -111,7 +115,8 @@ make_image(unsigned i)
       if (req.size < br.size) req.size = br.size;
       alias_size = BYTES;
    }
-   image_mem[i] = alloc_mem(req, 0);
+   image_mem[i] = alloc_mem(req, i == 0 && host_target ?
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : 0);
    OK(pBindImageMemory(dev, images[i], image_mem[i], 0));
    VkImageViewCreateInfo v = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i],
       .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -247,6 +252,11 @@ fresh_target(void)
    for (unsigned i=0;i<6;i++) make_framebuffer(i);
    OK(pResetCommandBuffer(cmd,0)); begin(cmd,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
    barrier(cmd,images[0],VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL);
+   barrier(cmd,images[1],VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   VkClearColorValue source = {.float32={0.875f,0.125f,0.75f,1}};
+   VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+   pCmdClearColorImage(cmd,images[1],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&source,1,&all);
+   barrier(cmd,images[1],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
    OK(pEndCommandBuffer(cmd)); submit(cmd);
 }
 
@@ -261,26 +271,29 @@ static void
 render(VkCommandBuffer c, unsigned mode, unsigned clear, int variant, int partial)
 {
    VkClearValue cv[2] = {{.color=colors[clear]},{.color=colors[clear]}};
-   VkRect2D area = partial ? (VkRect2D){{100,80},{640,400}} : (VkRect2D){{0,0},{W,H}};
+   VkRect2D area = partial ? (VkRect2D){{25,25},{950,550}} : (VkRect2D){{0,0},{W,H}};
    VkRenderPassBeginInfo b = {.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=rp[mode],
       .framebuffer=fb[mode],.renderArea=area,.clearValueCount=mode>=3 ? 2 : 1,.pClearValues=cv};
    pCmdBeginRenderPass(c,&b,VK_SUBPASS_CONTENTS_INLINE);
    if (variant >= 0) {
       pCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline[mode]);
       VkViewport v = {0,0,W,H,0,1}; pCmdSetViewport(c,0,1,&v);
-      if (mode == 2) {
-         VkRect2D full = {{0,0},{W,H}};
-         float background[8] = {0,0,1,1,0.125f,0.25f,0.5f,1};
-         pCmdSetScissor(c,0,1,&full);
-         pCmdPushConstants(c,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof background,background);
+      unsigned count = variant >= 2 ? 1 : 60;
+      for (unsigned i=0;i<count;i++) {
+         unsigned x=i%10, y=i/10;
+         VkRect2D r=variant==2 ? (VkRect2D){{30,30},{900,540}} :
+                    variant==3 ? (VkRect2D){{100,100},{20,20}} :
+                    (VkRect2D){{(int)(x*100),(int)(y*100)},{100,100}};
+         float pc[8]={0,0,1,1, ((x*3+y*5+1)%11)/10.0f,
+                      ((x*7+y*2+2)%13)/12.0f, ((x*5+y*3+3)%9)/8.0f,1};
+         if (variant>=2) { pc[4]=1; pc[5]=0; pc[6]=1; }
+         pCmdSetScissor(c,0,1,&r);
+         pCmdPushConstants(c,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof pc,pc);
          pCmdDraw(c,3,1,0,0);
       }
-      const VkRect2D rects[3] = {{{120,100},{260,180}},{{500,250},{300,200}},{{720,450},{20,20}}};
-      for (unsigned i=0;i<3;i++) {
-         VkRect2D r=rects[i];
-         if (partial && i==2) continue;
-         float pc[8]={0,0,1,1, i==0?1.0f:0.0f, i==1?1.0f:0.0f, i==2?1.0f:0.0f,1};
-         if (variant && i==2) { pc[4]=1; pc[6]=0; }
+      if (variant==1) {
+         VkRect2D r={{720,450},{20,20}};
+         float pc[8]={0,0,1,1,1,0,1,1};
          pCmdSetScissor(c,0,1,&r);
          pCmdPushConstants(c,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof pc,pc);
          pCmdDraw(c,3,1,0,0);
@@ -301,7 +314,7 @@ read_hash(const char *name)
    OK(pEndCommandBuffer(cmd)); submit(cmd);
    uint64_t h=UINT64_C(14695981039346656037);
    for (size_t i=0;i<BYTES;i++) { h^=((uint8_t *)rdmap)[i]; h*=UINT64_C(1099511628211); }
-   printf("step %02u %s fnv1a64=%016llx\n",++step,name,(unsigned long long)h); fflush(stdout);
+   printf("step %03u %s.%s fnv1a64=%016llx\n",++step,group,name,(unsigned long long)h); fflush(stdout);
 }
 
 static void
@@ -337,6 +350,96 @@ transfer(const char *name, unsigned kind)
    }
    barrier(cmd,images[0],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
    OK(pEndCommandBuffer(cmd)); submit(cmd); read_hash(name);
+}
+
+enum hazard {
+   PARTIAL, LOAD, COPY, UPLOAD, CLEAR_IMAGE, BLIT, MSAA, INLINE_MSAA, MRT,
+   FILL_ALIAS, CPU_ALIAS, CLEAR_ONLY, DONTCARE, CLEAR_ATTACHMENTS, REUSE,
+   SECONDARY, DISCARD
+};
+
+static void
+run_hazard(enum hazard h)
+{
+   if (h==PARTIAL) { pass("hazard",0,1,2,1); return; }
+   if (h==LOAD) { pass("hazard",1,0,2,0); return; }
+   if (h==COPY || h==UPLOAD || h==CLEAR_IMAGE || h==BLIT) {
+      transfer("hazard",h==COPY ? 0 : h==UPLOAD ? 2 : h==CLEAR_IMAGE ? 1 : 3); return;
+   }
+   if (h==MSAA || h==INLINE_MSAA || h==MRT) {
+      pass("hazard",h==MRT ? 3 : h==MSAA ? 4 : 5,1,2,0); return;
+   }
+   if (h==CLEAR_ONLY) { pass("hazard",0,1,-1,0); return; }
+   if (h==REUSE) {
+      OK(pResetCommandBuffer(reused,0)); begin(reused,0);
+      render(reused,0,1,2,0); OK(pEndCommandBuffer(reused));
+      submit(reused); read_hash("hazard_first");
+      submit(reused); read_hash("hazard_second");
+      return;
+   }
+   if (h==CPU_ALIAS || h==FILL_ALIAS) {
+      OK(pBindBufferMemory(dev,alias_buffer,image_mem[0],0));
+      if (h==CPU_ALIAS) {
+         void *p; OK(pMapMemory(dev,image_mem[0],0,alias_size,0,&p));
+         memset(p,0x9b,(size_t)alias_size); pUnmapMemory(dev,image_mem[0]);
+      }
+   }
+   OK(pResetCommandBuffer(cmd,0)); begin(cmd,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+   if (h==FILL_ALIAS || h==CPU_ALIAS) {
+      if (h==FILL_ALIAS) pCmdFillBuffer(cmd,alias_buffer,0,alias_size,0x3f82a511);
+      VkMemoryBarrier b = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask=h==FILL_ALIAS ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_HOST_WRITE_BIT,
+         .dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+      pCmdPipelineBarrier(cmd,h==FILL_ALIAS ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,1,&b,0,NULL,0,NULL);
+      /* Aliased image contents are undefined; only hash after a full redraw. */
+      render(cmd,0,0,0,0);
+   } else if (h==DONTCARE) {
+      /* Unwritten pixels are undefined until restored; never hash them. */
+      render(cmd,2,0,3,0);
+      render(cmd,0,0,0,0);
+   } else if (h==DISCARD) {
+      barrier(cmd,images[0],VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      barrier(cmd,images[0],VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
+      render(cmd,0,0,0,0);
+   } else if (h==CLEAR_ATTACHMENTS) {
+      VkClearValue cv={.color=colors[1]};
+      VkRenderPassBeginInfo bi={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=rp[0],.framebuffer=fb[0],
+         .renderArea={{0,0},{W,H}},.clearValueCount=1,.pClearValues=&cv};
+      pCmdBeginRenderPass(cmd,&bi,VK_SUBPASS_CONTENTS_INLINE);
+      VkClearAttachment a={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.colorAttachment=0,.clearValue={.color=colors[3]}};
+      VkClearRect r={.rect={{20,20},{960,560}},.baseArrayLayer=0,.layerCount=1};
+      pCmdClearAttachments(cmd,1,&a,1,&r); pCmdEndRenderPass(cmd);
+   } else if (h==SECONDARY) {
+      VkCommandBuffer sec;
+      VkCommandBufferAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_SECONDARY,.commandBufferCount=1};
+      OK(pAllocateCommandBuffers(dev,&ai,&sec));
+      VkCommandBufferInheritanceInfo inheritance={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+      VkCommandBufferBeginInfo bi={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,.pInheritanceInfo=&inheritance};
+      OK(pBeginCommandBuffer(sec,&bi));
+      VkImageCopy r={.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+                     .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.extent={W,H,1}};
+      pCmdCopyImage(sec,images[1],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,images[0],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&r);
+      OK(pEndCommandBuffer(sec));
+      barrier(cmd,images[1],VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      barrier(cmd,images[0],VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      pCmdExecuteCommands(cmd,1,&sec);
+      barrier(cmd,images[0],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
+      barrier(cmd,images[1],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
+   }
+   OK(pEndCommandBuffer(cmd)); submit(cmd); read_hash("hazard");
+}
+
+static void
+hazard_group(const char *name, enum hazard h)
+{
+   group=name; groups++; host_target=h==CPU_ALIAS; fresh_target();
+   pass("before1",0,0,0,0); pass("before2",0,0,0,0); pass("before3",0,0,0,0);
+   run_hazard(h);
+   pass("after1",0,0,0,0); pass("after2",0,0,0,0);
+   pass("change",0,0,1,0); pass("back",0,0,0,0);
 }
 
 int
@@ -389,56 +492,29 @@ main(void)
    pCmdClearColorImage(cmd,images[1],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&colors[3],1,&whole);
    barrier(cmd,images[1],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
    OK(pEndCommandBuffer(cmd)); submit(cmd);
-   for(unsigned cycle=0;cycle<3;cycle++) {
-      pass("full_base",0,0,0,0); pass("full_repeat",0,0,0,0);
-      pass("full_small_change",0,0,1,0); pass("full_back",0,0,0,0);
-      pass("load_partial_draw",1,0,1,0); pass("full_after_load",0,0,0,0);
-      pass("partial_area",0,1,1,1); pass("full_after_partial",0,0,0,0);
-      transfer("copy_image",0); pass("full_after_copy",0,0,0,0);
-      transfer("clear_image",1); pass("full_after_clear_image",0,0,0,0);
-      transfer("buffer_to_image",2); pass("full_after_upload",0,0,0,0);
-      pass("clear_only_same",0,0,-1,0); pass("clear_only_same_again",0,0,-1,0);
-      pass("clear_only_changed",0,1,-1,0);
-      pass("clear_changed_rect_base",0,1,0,0); pass("same_clear_rect_changed",0,1,1,0);
-      pass("changed_clear_same_rect",0,0,1,0);
-      pass("dontcare_full_redraw",2,0,0,0);
-   }
-   begin(reused,0); render(reused,0,0,0,0); OK(pEndCommandBuffer(reused));
-   submit(reused); read_hash("reused_first");
-   submit(reused); read_hash("reused_second");
-   fresh_target();
-   pass("before_blit",0,0,0,0);
-   transfer("blit_image",3);
-   pass("after_blit",0,0,0,0);
-   fresh_target();
-   pass("before_msaa_store",0,0,0,0);
-   pass("msaa_resolve_store",4,1,1,0);
-   pass("after_msaa_store",0,0,0,0);
-   fresh_target();
-   pass("before_msaa_inline",0,0,0,0);
-   pass("msaa_resolve_dontcare",5,1,1,0);
-   pass("after_msaa_inline",0,0,0,0);
-   fresh_target();
-   pass("before_mrt",0,0,0,0);
-   pass("mrt_two_targets",3,1,1,0);
-   pass("after_mrt",0,0,0,0);
-   fresh_target();
-   for (unsigned i=0;i<200;i++)
-      pass("long_identical",0,0,0,0);
-   pass("long_changed",0,0,1,0);
-   fresh_target();
-   pass("before_alias",0,0,0,0);
-   OK(pBindBufferMemory(dev,alias_buffer,image_mem[0],0));
-   OK(pResetCommandBuffer(cmd,0)); begin(cmd,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-   pCmdFillBuffer(cmd,alias_buffer,0,alias_size,0x3f82a511);
-   VkMemoryBarrier alias_barrier = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-      .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
-      .dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-   pCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                       0,1,&alias_barrier,0,NULL,0,NULL);
-   OK(pEndCommandBuffer(cmd)); submit(cmd);
-   /* Aliasing invalidates image contents: redraw before any image read. */
-   pass("after_alias_redraw",0,0,0,0);
+   group="control"; groups++; fresh_target();
+   for (unsigned i=0;i<6;i++) pass("same",0,0,0,0);
+   pass("change",0,0,1,0); pass("back",0,0,0,0);
+   group="long"; groups++; fresh_target();
+   for (unsigned i=0;i<200;i++) pass("same",0,0,0,0);
+   pass("change",0,0,1,0); pass("back",0,0,0,0);
+   hazard_group("partial",PARTIAL);
+   hazard_group("load",LOAD);
+   hazard_group("copy_image",COPY);
+   hazard_group("upload",UPLOAD);
+   hazard_group("clear_image",CLEAR_IMAGE);
+   hazard_group("blit",BLIT);
+   hazard_group("msaa",MSAA);
+   hazard_group("inline_msaa",INLINE_MSAA);
+   hazard_group("mrt",MRT);
+   hazard_group("alias_fill",FILL_ALIAS);
+   hazard_group("alias_cpu",CPU_ALIAS);
+   hazard_group("clear_only",CLEAR_ONLY);
+   hazard_group("dontcare",DONTCARE);
+   hazard_group("clear_attachments",CLEAR_ATTACHMENTS);
+   hazard_group("reused",REUSE);
+   hazard_group("secondary",SECONDARY);
+   hazard_group("discard",DISCARD);
    pDestroyCommandPool(dev,pool,NULL);
    for (unsigned i=0;i<6;i++) {
       pDestroyPipeline(dev,pipeline[i],NULL);
