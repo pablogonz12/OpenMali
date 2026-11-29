@@ -309,7 +309,8 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
          struct mali_fixed fx = {.blend_en = true, .src_c = f[0], .dst_c = f[1], .src_a = f[2], .dst_a = f[3],
                                  .op_c = a->color_blend_op, .op_a = a->alpha_blend_op};
          uint32_t eq; unsigned cm;
-         if (mali_blend_equation(&fx, &eq, &cm) || mali_blend_constants_need_shader(cm))
+         if (mali_blend_equation(&fx, &eq, &cm) ||
+             (p->fs.fs_blend0_type && mali_blend_constants_need_shader(cm)))
             has_blend = true;
       }
       if (has_blend) {

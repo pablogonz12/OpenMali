@@ -32,6 +32,7 @@ static float g_pcfs[4] = {0.75f, 0.25f, 0.5f, 1.0f};   /* MODE_PUSHFS fragment c
 static VkFormat g_texfmt, g_texvfmt;   /* MODE_TEX source image / view format (0 = R8G8B8A8_UNORM; differs = MUTABLE_FORMAT) */
 static const float *g_clear_f;   /* clear the colour attachment to these four floats (SNORM / UNORM16 / float RAW targets) */
 static int g_nofs;      /* pipeline without a fragment stage (depth/stencil-only draw, no rasterizer discard) */
+static int g_no_color_blend; /* FS has no colour output, but blend state names constant-colour factors */
 static int g_hostread;  /* record the colour-write -> HOST_READ dependency: the test reads the image through its mapping */
 static int g_sparse;    /* vertex attributes at locations 0 and 2 (layout_skip): the skipped slot 1 is filled by the driver */
 static int g_clearzs;   /* clearquad: the CmdClearAttachments after the draw also clears depth+stencil of the sub-rect */
@@ -251,6 +252,7 @@ scene_create(struct scene *s, int depth)
    s->mode = mode;
    s->depth = depth;
    const char *vsn = g_inst ? "inst_attr.vert.spv" : g_sparse ? "rot_sparse.vert.spv" : g_fx.on ? "fxz.vert.spv" : "rot.vert.spv", *fsn = "var.frag.spv";
+   if (g_no_color_blend) fsn = "no_color.frag.spv";
    if (g_fx.dual) fsn = "dual.frag.spv";
    if (mode == MODE_TEX) { vsn = "tex.vert.spv"; fsn = "tex.frag.spv"; }
    if (mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) fsn = "ubo.frag.spv";
@@ -581,6 +583,13 @@ scene_create(struct scene *s, int depth)
       rs.frontFace = g_st.cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
    }
    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
+   if (g_no_color_blend) {
+      cba.blendEnable = VK_TRUE;
+      cba.srcColorBlendFactor = cba.dstColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+      cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+      cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+      cba.colorBlendOp = cba.alphaBlendOp = VK_BLEND_OP_ADD;
+   }
    if (g_fx.on) {
       rs.cullMode = g_fx.dyn ? VK_CULL_MODE_NONE : g_fx.cull;
       rs.frontFace = (g_fx.cw != 0) != (g_fx.dyn != 0) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -3469,6 +3478,13 @@ main(int argc, char **argv)
    GetDeviceQueue(dev, 0, 0, &queue);
 
    int ok = 1;
+   if (g_only && CASE_ON("no_color_blend")) {
+      struct scene s = {.mode = MODE_TRI};
+      g_no_color_blend = 1;
+      ok &= scene_create(&s, 0);
+      g_no_color_blend = 0;
+      if (ok) scene_destroy(&s);
+   }
    if (CASE_ON("triangle") || CASE_ON("rot")) ok &= test_triangle();
    if (ok && g_only && CASE_ON("indirect_gpu")) ok &= test_indirect_gpu();
    if (ok && g_only && CASE_ON("blitreplay")) ok &= test_blitreplay();   /* --only only: it allocates two 800x600 images */
