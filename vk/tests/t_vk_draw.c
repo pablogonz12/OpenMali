@@ -3492,8 +3492,8 @@ main(int argc, char **argv)
       ok &= scene_create(&s, 0);
       if (ok) ok &= CreateFence(dev, &fi, NULL, &fence) == VK_SUCCESS;
       if (ok) ok &= scene_draw(&s, 1, rot, fence);
-      if (fence) DestroyFence(dev, fence, NULL);
       scene_destroy(&s);
+      if (fence) DestroyFence(dev, fence, NULL);
       g_no_color_blend = 0;
    }
    if (CASE_ON("triangle") || CASE_ON("rot")) ok &= test_triangle();
