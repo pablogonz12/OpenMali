@@ -337,6 +337,14 @@ int
 mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
                         uint64_t sample_locations_va, uint64_t pf_dcds_va)
 {
+   return mali_render_pack_fbd_pf_crc(env, f, out, tiler_ctx_va, sample_locations_va, pf_dcds_va,
+                                      mali_frame_crc_write(f, pf_dcds_va != 0));
+}
+
+int
+mali_render_pack_fbd_pf_crc(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
+                            uint64_t sample_locations_va, uint64_t pf_dcds_va, bool crc_active)
+{
    struct kb_fb_params p;
 
    if (!f->width || !f->height)
@@ -413,7 +421,7 @@ mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, 
       p.zs_no_clean_tile_write = 1;
    }
    p.arch = env->arch == 13 ? 13 : 0;
-   if (mali_frame_crc_write(f, pf_dcds_va != 0)) {
+   if (crc_active) {
       p.crc_write = 1;
       p.crc_read = mali_crc_read_enabled();
       if (p.crc_read) {

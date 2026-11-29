@@ -31,6 +31,9 @@
 #include "mali_blend.h"
 #include "mali_crc.h"
 
+#ifdef MALI_CRC_TEST_HOOK
+extern void mali_test_crc_after_decision(void);
+#endif
 static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool crc_prof_enabled;
 static uint64_t crc_prof_counts[6];
@@ -1283,13 +1286,16 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
     * Nothing later submitted to that group executes, and the failed pass's
     * fragment job wrote neither pixels nor checksums. We create the group
     * once and never recreate it. Re-check this for other kbase releases. */
-   if (s && !mali_frame_crc_write(f, d0 != 0)) {
+   crc_active = mali_frame_crc_write(f, d0 != 0);
+   if (s && !crc_active) {
       bool partial = f->area[0] || f->area[1] || f->area[2] < 0 || f->area[3] < 0 ||
                      (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height;
       mali_crc_kill_locked(s, d0 ? CRC_DEAD_INTERSECT : partial ? CRC_DEAD_PARTIAL : CRC_DEAD_OTHER);
    }
-   crc_active = mali_frame_crc_write(f, d0 != 0);
-   rc = mali_render_pack_fbd_pf(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd);
+#ifdef MALI_CRC_TEST_HOOK
+   mali_test_crc_after_decision();
+#endif
+   rc = mali_render_pack_fbd_pf_crc(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd, crc_active);
    if (s) pthread_mutex_unlock(&s->lock);
    if (rc)
       goto out;

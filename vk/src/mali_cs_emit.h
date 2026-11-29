@@ -348,6 +348,9 @@ void mali_preload_mode_stats(unsigned *out);
  * Write off; pf_dcds_va = 0 is mali_render_pack_fbd byte for byte. */
 int mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
                             uint64_t sample_locations_va, uint64_t pf_dcds_va);
+/* Frame builders supply their locked, once-per-build CRC decision. */
+int mali_render_pack_fbd_pf_crc(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
+                                uint64_t sample_locations_va, uint64_t pf_dcds_va, bool crc_active);
 /* Converts a 0..1 float to an 8-bit UNORM clear channel (round to nearest, clamped). */
 uint8_t mali_unorm8(float c);
 

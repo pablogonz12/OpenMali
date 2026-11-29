@@ -175,6 +175,15 @@ static uint32_t g_viewport_expected[2];
 static uint32_t *g_tctx;
 static uint8_t *g_fbd;
 static int g_after_smp;
+static bool g_crc_fault_after_decision;
+void mali_test_crc_after_decision(void);
+void mali_test_crc_after_decision(void)
+{
+   if (g_crc_fault_after_decision) {
+      g_crc_fault_after_decision = false;
+      mali_crc_fault();
+   }
+}
 static void *hw_alloc(void *u, size_t n, size_t al, uint64_t *va)
 {
    void *p = kb_arena_alloc(&((struct fx *)u)->ar, n, al, va);
@@ -838,7 +847,7 @@ static struct mali_hw make_hw(void)
 }
 
 static void
-test_crc_geometry_fault(void)
+test_crc_geometry_fault(bool during_pack)
 {
    struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H},
                           .has_colour = true, .samples = 1};
@@ -858,8 +867,9 @@ test_crc_geometry_fault(void)
    CHECK(!mali_frame_add_draw(&f, &draw), "CRC geometry draw");
    CHECK(f.ndraws == 1, "CRC test has geometry");
    struct mali_hw hw = make_hw();
+   g_crc_fault_after_decision = during_pack;
    for (unsigned i = 0; i < 2; i++) {
-      if (i) mali_crc_fault();
+      if (i && !during_pack) mali_crc_fault();
       hw_job_begin(&F);
       g_fbd = NULL;
       uint64_t *cs = NULL;
@@ -872,8 +882,19 @@ test_crc_geometry_fault(void)
          CHECK((flags & (3u << 30)) == (i ? 0u : (3u << 30)),
                "CRC geometry flags before/after fault %u", i);
       }
+      bool found = false;
+      uint64_t ptr = 0;
+      for (unsigned j = 0; j < n; j++) {
+         if ((cs[j] >> 56) == KB_CS_OP_MOVE48 && ((cs[j] >> 48) & 255) == 40) {
+            found = true;
+            ptr = cs[j];
+         }
+      }
+      CHECK(found, "CRC extension pointer present frame %u", i);
+      CHECK(!!(ptr & 2u) == !i, "CRC extension pointer frame %u", i);
       free(cs);
    }
+   CHECK(!g_crc_fault_after_decision, "fault hook fired");
    CHECK(atomic_load(&snap.dead), "fault kills image at build");
    mali_frame_finish(&f);
    pthread_mutex_destroy(&snap.lock);
@@ -1603,7 +1624,11 @@ int main(int argc, char **argv)
    VkCommandPool pool;
    CHECK(CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "CreateCommandPool");
    if (getenv("MALI_CRC_FAULT_TEST")) {
-      test_crc_geometry_fault();
+      test_crc_geometry_fault(false);
+      return g_fail != 0;
+   }
+   if (getenv("MALI_CRC_RACE_TEST")) {
+      test_crc_geometry_fault(true);
       return g_fail != 0;
    }
    const char *wiring = getenv("MALI_CRC_WIRING_ROUTE");

@@ -32,7 +32,7 @@ CXX=$(cut -d' ' -f1 <<<"$LDLINE")
 ICD="mali_instance mali_physical_device mali_device mali_memory mali_dmabuf mali_sync mali_queue mali_fprof mali_backend_fake mali_backend_kbase
  mali_format mali_image mali_buffer mali_sampler mali_descriptor mali_descriptor_lower mali_pipeline_layout mali_compile mali_gs mali_resources mali_soft"
 M8="mali_cs_emit mali_blend mali_render mali_crc_fault mali_cmd mali_pipeline mali_wsi mali_meta mali_bc mali_meta_vk mali_query mali_query_core mali_event mali_event_vk"
-W="-Werror -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -I$GEN -I$V/src -I$KB/include"
+W="-DMALI_CRC_TEST_HOOK -Werror -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -I$GEN -I$V/src -I$KB/include"
 # Objects are rebuilt when a source/header is newer (the compile line is long; a full rebuild takes ~20 s on 4 cores).
 newer() { [ ! -f "$1" ] || [ -n "$(find "$2" "$V"/src/*.h -newer "$1" -print -quit)" ]; }
 pids=()
@@ -80,6 +80,7 @@ if stale "$OUT/ref_uniform13"; then cc -std=gnu11 -O1 -I"$KB/include" -o "$OUT/r
 wait
 cd "$D/.."
 timeout -k 5 120 env MALI_CRC=1 MALI_CRC_FAULT_TEST=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+timeout -k 5 120 env MALI_CRC=1 MALI_CRC_RACE_TEST=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
 for route in partial intersect mrt copy blit resolve clear; do
    timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_PRELOAD_INTERSECT=1 MALI_CRC_BUILD_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
 done
