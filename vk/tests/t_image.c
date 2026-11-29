@@ -191,6 +191,13 @@ test_depth(unsigned arch)
                                       VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_IDENTITY };
    CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "d16 rgbi emit");
    CHECK(((tex.w[2] >> 9) & 7) == 5, "d16 gather alpha must select one");
+   uint32_t sampled_word = tex.w[2];
+   mali_input_attachment_desc(VK_IMAGE_ASPECT_DEPTH_BIT, &tex);
+   CHECK((tex.w[2] & 0xfff) == 0x688, "d16 input descriptor identity %03x", tex.w[2] & 0xfff);
+   CHECK((tex.w[2] & ~0xfffu) == (sampled_word & ~0xfffu), "input descriptor retained non-swizzle bits");
+   tex.w[2] = sampled_word;
+   mali_input_attachment_desc(VK_IMAGE_ASPECT_COLOR_BIT, &tex);
+   CHECK(tex.w[2] == sampled_word, "color input descriptor changed");
 }
 
 static void

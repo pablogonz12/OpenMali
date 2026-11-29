@@ -788,6 +788,15 @@ mali_DestroyImageView(VkDevice _dev, VkImageView h, const VkAllocationCallbacks 
    vk_image_view_destroy(&dev->vk, alloc, &v->vk);
 }
 
+void
+mali_input_attachment_desc(VkImageAspectFlags aspect, struct mali_hw_desc *desc)
+{
+   /* Keep the pre-expansion descriptor for depth/stencil input loads; sampled
+    * images still use the expanded descriptor. */
+   if (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+      desc->w[2] = (desc->w[2] & ~0xfffu) | 0x688u;
+}
+
 int
 mali_image_view_desc(VkImageView h, VkDescriptorType type, struct mali_hw_desc *out)
 {
@@ -795,6 +804,8 @@ mali_image_view_desc(VkImageView h, VkDescriptorType type, struct mali_hw_desc *
    if (!v) return -EINVAL;
    view_refresh(v);
    *out = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? v->storage : v->tex;
+   if (type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+      mali_input_attachment_desc(v->vd.aspect, out);
    return 0;
 }
 
