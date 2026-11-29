@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 static int g_fail, g_verbose;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -162,6 +163,36 @@ test_bda_frag(void)
       mali_compiled_free(&c);
    }
    free(fs.w);
+}
+
+static void
+test_num_workgroups(void)
+{
+   printf("compute gl_NumWorkGroups\n");
+   struct spv cs = load("num_workgroups.comp.spv");
+   if (!cs.w) return;
+   struct mali_lbinding sb = {MALI_DT_STORAGE_BUFFER, 1, 0, 1, 0, MALI_NO_IMM_SAMPLER};
+   struct mali_compile_layout lay = {0};
+   lay.nsets = 1;
+   lay.set[0] = (struct mali_lset){1, 1, 0, &sb};
+   for (unsigned a = 0; a < 3; a++) {
+      unsigned arch = a == 0 ? 10 : a == 1 ? 11 : 13;
+      pid_t pid = fork();
+      if (pid == 0) {
+         struct mali_compile_opts o = {.arch = arch, .stage = MALI_STAGE_COMPUTE,
+            .spirv = cs.w, .spirv_words = cs.n, .layout = &lay, .cache_dir = ""};
+         struct mali_compiled c;
+         char err[256] = "";
+         int ret = mali_compile(&o, &c, err, sizeof err);
+         if (!ret) mali_compiled_free(&c);
+         _exit(ret ? 1 : 0);
+      }
+      int status = 0;
+      CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+            WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "v%u gl_NumWorkGroups compile failed or aborted (status %d)", arch, status);
+   }
+   free(cs.w);
 }
 
 static void
@@ -687,6 +718,7 @@ main(int argc, char **argv)
    else printf("golden: skipped (stale, T_COMPILE_GOLDEN=1 to run)\n");
    test_pairing();
    test_compute();
+   test_num_workgroups();
    test_push256();
    test_private_init();
    test_bda_frag();
