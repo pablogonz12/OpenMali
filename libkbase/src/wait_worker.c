@@ -1,0 +1,116 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "kbase_wait_worker.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+enum { MAX_JOBS = 64 };
+struct job { int fd; uint64_t target; };
+struct kb_wait_worker {
+	pthread_mutex_t lock;
+	pthread_cond_t cv;
+	pthread_t thread;
+	int cancel;
+	bool stop, failed;
+	struct job jobs[MAX_JOBS];
+	unsigned head, count;
+	kb_wait_release_fn release;
+	kb_wait_lost_fn lost;
+	void *data;
+};
+
+static void *worker_main(void *arg)
+{
+	struct kb_wait_worker *w = arg;
+	for (;;) {
+		pthread_mutex_lock(&w->lock);
+		while (!w->stop && !w->count)
+			pthread_cond_wait(&w->cv, &w->lock);
+		if (w->stop) { pthread_mutex_unlock(&w->lock); break; }
+		struct job j = w->jobs[w->head];
+		w->head = (w->head + 1) % MAX_JOBS;
+		w->count--;
+		pthread_mutex_unlock(&w->lock);
+		struct pollfd pf[2] = {{j.fd, POLLIN, 0}, {w->cancel, POLLIN, 0}};
+		int r;
+		do { r = poll(pf, 2, -1); } while (r < 0 && errno == EINTR);
+		close(j.fd);
+		if (pf[1].revents) break;
+		bool failed = r <= 0 || (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+			      !(pf[0].revents & POLLIN);
+		if (!failed) failed = w->release(w->data, j.target) != 0;
+		if (failed) {
+			pthread_mutex_lock(&w->lock);
+			w->failed = true;
+			pthread_mutex_unlock(&w->lock);
+			w->lost(w->data);
+			break;
+		}
+	}
+	return NULL;
+}
+
+int kb_wait_worker_create(struct kb_wait_worker **out, kb_wait_release_fn release,
+			  kb_wait_lost_fn lost, void *data)
+{
+	if (!out || !release || !lost) return -EINVAL;
+	*out = NULL;
+	struct kb_wait_worker *w = calloc(1, sizeof(*w));
+	if (!w) return -ENOMEM;
+	w->cancel = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (w->cancel < 0) { int e = errno; free(w); return -e; }
+	int e = pthread_mutex_init(&w->lock, NULL);
+	if (e) { close(w->cancel); free(w); return -e; }
+	e = pthread_cond_init(&w->cv, NULL);
+	if (e) { pthread_mutex_destroy(&w->lock); close(w->cancel); free(w); return -e; }
+	w->release = release; w->lost = lost; w->data = data;
+	e = pthread_create(&w->thread, NULL, worker_main, w);
+	if (e) {
+		pthread_cond_destroy(&w->cv); pthread_mutex_destroy(&w->lock);
+		close(w->cancel); free(w); return -e;
+	}
+	*out = w;
+	return 0;
+}
+
+int kb_wait_worker_submit(struct kb_wait_worker *w, int fd, uint64_t target)
+{
+	if (!w || fd < 0) return -EINVAL;
+	int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	if (dupfd < 0) return -errno;
+	pthread_mutex_lock(&w->lock);
+	int r = w->stop || w->failed ? -EIO : w->count == MAX_JOBS ? -ENOSPC : 0;
+	if (!r) {
+		w->jobs[(w->head + w->count) % MAX_JOBS] = (struct job){dupfd, target};
+		w->count++;
+		pthread_cond_signal(&w->cv);
+	}
+	pthread_mutex_unlock(&w->lock);
+	if (r) close(dupfd);
+	return r;
+}
+
+void kb_wait_worker_destroy(struct kb_wait_worker *w)
+{
+	if (!w) return;
+	pthread_mutex_lock(&w->lock);
+	w->stop = true;
+	pthread_cond_signal(&w->cv);
+	pthread_mutex_unlock(&w->lock);
+	uint64_t one = 1;
+	ssize_t ignored = write(w->cancel, &one, sizeof(one));
+	(void)ignored;
+	pthread_join(w->thread, NULL);
+	for (unsigned i = 0; i < w->count; i++)
+		close(w->jobs[(w->head + i) % MAX_JOBS].fd);
+	close(w->cancel);
+	pthread_cond_destroy(&w->cv);
+	pthread_mutex_destroy(&w->lock);
+	free(w);
+}
