@@ -83,6 +83,9 @@ timeout -k 5 120 env MALI_CRC=1 MALI_CRC_FAULT_TEST=1 KB_FAKE_ARCH=11 "$OUT/t_cm
 for route in partial intersect mrt copy blit resolve clear; do
    timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_PRELOAD_INTERSECT=1 MALI_CRC_BUILD_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
 done
+for route in mrt clear clear_attachments resubmit copy_image copy_buffer blit resolve resolve_attachment; do
+   timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_CRC_WIRING_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
+done
 timeout -k 5 120 env KB_FAKE_ARCH=10 "$OUT/t_cmd10" --loadstore >/dev/null
 timeout -k 5 20 env MALI_ASYNC_EXT_WAIT=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --gate-read
 # The 5 s budget covers record + submit + decode + diff (everything after the build).
