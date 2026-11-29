@@ -30,7 +30,20 @@ struct mali_cmd_profile {
    uint64_t pixel_passes, pixel_area, pixel_fb, pixel_load, pixel_clear, pixel_dontcare, pixel_msaa;
    unsigned pixel_big_w, pixel_big_h, pixel_fb_w, pixel_fb_h;
    struct mali_pixel_hist pixel_hist;
+   uint64_t preload_modes[MALI_PF_NMODES], preload_px_intersect, preload_px_always;
 };
+static inline void
+mali_profile_preload(struct mali_cmd_profile *p, const struct mali_frame *f, uint64_t area)
+{
+   if (!f->has_colour || f->colour.clear || f->colour.dont_care)
+      return;
+   enum mali_pf_mode mode = mali_preload_mode(f);
+   p->preload_modes[mode]++;
+   if (mode == MALI_PF_INTERSECT)
+      p->preload_px_intersect += area;
+   else
+      p->preload_px_always += area;
+}
 extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */
 void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);

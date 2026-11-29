@@ -5,6 +5,7 @@
 #include "mali_queue.h"
 #include "mali_fprof.h"
 #include "mali_pixel_hist.h"
+#include "mali_cs_emit.h"
 #include <pthread.h>
 #include <time.h>
 static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -20,6 +21,7 @@ static struct {
    unsigned big_w, big_h, fb_w, fb_h;
    double start_ms;
    struct mali_pixel_hist hist;
+   uint64_t preload_modes[MALI_PF_NMODES], preload_px_intersect, preload_px_always;
 } pixels;
 
 #include <errno.h>
@@ -881,6 +883,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       pixels.clears += build_prof.pixel_clear;
       pixels.dontcare += build_prof.pixel_dontcare;
       pixels.msaa += build_prof.pixel_msaa;
+      for (unsigned i = 0; i < MALI_PF_NMODES; i++)
+         pixels.preload_modes[i] += build_prof.preload_modes[i];
+      pixels.preload_px_intersect += build_prof.preload_px_intersect;
+      pixels.preload_px_always += build_prof.preload_px_always;
       for (unsigned i = 0; i < MALI_PIXEL_BUCKETS; i++)
          if (build_prof.pixel_hist.b[i].count)
             mali_pixel_hist_add(&pixels.hist, &build_prof.pixel_hist.b[i]);
@@ -894,13 +900,22 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       }
       if (pixels.submits % 200 == 0) {
          double count = (double)pixels.submits, sec = (p3 - pixels.start_ms) / 1000.0;
-         fprintf(stderr, "PROF/pixels_partial submits=%llu passes=%.2f px_render_area=%.2f px_fb=%.2f load_passes=%.2f clear_passes=%.2f dontcare_passes=%.2f msaa_passes=%.2f totals=%llu,%llu,%llu,%llu,%llu,%llu,%llu biggest=%ux%u largest_fb=%ux%u wall_s=%.3f px_per_s=%.2f bbox=raw\n",
+         uint64_t always = 0;
+         for (unsigned i = 0; i < MALI_PF_NMODES; i++)
+            if (i != MALI_PF_INTERSECT) always += pixels.preload_modes[i];
+         fprintf(stderr, "PROF/pixels_partial submits=%llu passes=%.2f px_render_area=%.2f px_fb=%.2f load_passes=%.2f clear_passes=%.2f dontcare_passes=%.2f msaa_passes=%.2f totals=%llu,%llu,%llu,%llu,%llu,%llu,%llu biggest=%ux%u largest_fb=%ux%u wall_s=%.3f px_per_s=%.2f bbox=raw preload_intersect=%.2f preload_always=%.2f zs_attachment=%.2f zs_load=%.2f clean_tile=%.2f msaa=%.2f resolve=%.2f src=%.2f empty=%.2f no_candidate=%.2f px_load_intersect=%.2f px_load_always=%.2f eligibility=would_be\n",
                  (unsigned long long)pixels.submits, pixels.passes/count, pixels.area/count, pixels.fb/count,
                  pixels.loads/count, pixels.clears/count, pixels.dontcare/count, pixels.msaa/count,
                  (unsigned long long)pixels.passes, (unsigned long long)pixels.area, (unsigned long long)pixels.fb,
                  (unsigned long long)pixels.loads, (unsigned long long)pixels.clears,
                  (unsigned long long)pixels.dontcare, (unsigned long long)pixels.msaa,
-                 pixels.big_w, pixels.big_h, pixels.fb_w, pixels.fb_h, sec, sec > 0 ? pixels.area/sec : 0.0);
+                 pixels.big_w, pixels.big_h, pixels.fb_w, pixels.fb_h, sec, sec > 0 ? pixels.area/sec : 0.0,
+                 pixels.preload_modes[MALI_PF_INTERSECT]/count, always/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_ZS_ATTACHMENT]/count, pixels.preload_modes[MALI_PF_ALWAYS_ZS_LOAD]/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_CLEAN_TILE]/count, pixels.preload_modes[MALI_PF_ALWAYS_MSAA]/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_RESOLVE]/count, pixels.preload_modes[MALI_PF_ALWAYS_SRC]/count,
+                 pixels.preload_modes[MALI_PF_ALWAYS_EMPTY]/count, pixels.preload_modes[MALI_PF_NONE]/count,
+                 pixels.preload_px_intersect/count, pixels.preload_px_always/count);
       }
       if (pixels.submits == 200 || pixels.submits % 1000 == 0) {
          bool used[MALI_PIXEL_BUCKETS] = {0};

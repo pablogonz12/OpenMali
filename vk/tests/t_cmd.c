@@ -1130,6 +1130,19 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
 
 int main(int argc, char **argv)
 {
+   struct mali_cmd_profile pp = {0};
+   struct mali_frame pf = {.has_colour = true, .pf_cand = true, .ndraws = 2, .samples = 1};
+   pf.colour.va = pf.pf_src_va = 42;
+   unsetenv("MALI_PRELOAD_INTERSECT");
+   mali_profile_preload(&pp, &pf, 4096);
+   pf.has_st = true;
+   mali_profile_preload(&pp, &pf, 262144);
+   setenv("MALI_PRELOAD_INTERSECT", "1", 1);
+   mali_profile_preload(&pp, &pf, 262144);
+   unsetenv("MALI_PRELOAD_INTERSECT");
+   CHECK(pp.preload_modes[MALI_PF_INTERSECT] == 1 && pp.preload_modes[MALI_PF_ALWAYS_ZS_ATTACHMENT] == 2 &&
+         pp.preload_px_intersect == 4096 && pp.preload_px_always == 524288,
+         "preload profile eligibility independent of switch");
    struct mali_pixel_hist hist = {0};
    for (unsigned i = 1; i <= 65; i++) {
       struct mali_pixel_bucket b = {.fw = i, .fh = 1, .rw = i, .rh = 1,
