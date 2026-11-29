@@ -73,16 +73,18 @@ mali_BindBufferMemory2(VkDevice _dev, uint32_t n, const VkBindBufferMemoryInfo *
    for (uint32_t i = 0; i < n; i++) {
       VK_FROM_HANDLE(mali_buffer, buf, b[i].buffer);
       VK_FROM_HANDLE(mali_memory, mem, b[i].memory);
-      buf->mem = mem;
-      buf->mem_off = b[i].memoryOffset;
       /* Index as well as indirect draws can keep a CPU pointer into a buffer. Conservatively pin imported
        * buffers even if the application never maps them; native BO policy stays unchanged. */
-      if (mali_device_pdev(dev)->backend->bo_import_buffer_reader)
-         mali_device_pdev(dev)->backend->bo_import_buffer_reader(dev->kdev, &mem->bo);
+      if (mali_device_pdev(dev)->backend->bo_import_buffer_reader &&
+          mali_device_pdev(dev)->backend->bo_import_buffer_reader(dev->kdev, &mem->bo))
+         return vk_device_set_lost(&dev->vk, "failed to drain imported buffer dependency");
       /* vk.usage is the EFFECTIVE usage: vk_buffer_init reads VkBufferUsageFlags2CreateInfoKHR from the chain
        * (vk_buffer_usage_flags), so a Vulkan-1.4 buffer created with ::usage = 0 and the chain is covered here. */
-      if ((buf->vk.usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) && mali_device_pdev(dev)->backend->bo_host_touch)
-         mali_device_pdev(dev)->backend->bo_host_touch(dev->kdev, &mem->bo);
+      if ((buf->vk.usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) && mali_device_pdev(dev)->backend->bo_host_touch &&
+          mali_device_pdev(dev)->backend->bo_host_touch(dev->kdev, &mem->bo))
+         return vk_device_set_lost(&dev->vk, "failed to drain indirect buffer dependency");
+      buf->mem = mem;
+      buf->mem_off = b[i].memoryOffset;
       buf->vk.device_address = mem->bo.gpu_va + b[i].memoryOffset;
    }
    return VK_SUCCESS;

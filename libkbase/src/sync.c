@@ -110,6 +110,21 @@ int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd)
 	return 0;
 }
 
+int kb_kcpu_fence_wait(struct kb_ctx *ctx, int sync_file_fd)
+{
+	if (sync_file_fd < 0)
+		return -EINVAL;
+	int r = kcpu_ensure(ctx);
+	if (r)
+		return r;
+	struct base_fence f = { sync_file_fd, -1 };
+	struct base_kcpu_command c;
+	memset(&c, 0, sizeof c);
+	c.type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT;
+	c.info.fence = (uint64_t)(uintptr_t)&f;
+	return enqueue1(ctx, &c);
+}
+
 static int64_t now_ms(void)
 {
 	struct timespec t;

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "mali_cmd.h"
 #include "kbase.h"
@@ -31,6 +32,15 @@
 static struct mali_cmd_res_ops g_res;
 static struct mali_hw g_hw;
 static bool g_hw_set;
+_Thread_local struct mali_cmd_profile *mali_cmd_profile;
+static double cmd_prof_now(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+#define PROF_START() (mali_cmd_profile ? cmd_prof_now() : 0)
+#define PROF_END(field, start) do { if (mali_cmd_profile) mali_cmd_profile->field += cmd_prof_now() - (start); } while (0)
 
 void
 mali_cmd_set_res(const struct mali_cmd_res_ops *ops)
@@ -1827,6 +1837,7 @@ mali_CmdClearDepthStencilImage(VkCommandBuffer h, VkImage image, VkImageLayout l
 VkResult
 mali_cmd_submit(struct vk_command_buffer *vk)
 {
+   double pt = PROF_START();
    struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk);
    if (!g_hw_set)
       return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1835,6 +1846,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    VkResult res = VK_SUCCESS;
    if (g_hw.job_begin)
       g_hw.job_begin(g_hw.user);   /* once per command buffer: all its frames form one submission */
+   PROF_END(setup, pt);
+   pt = PROF_START();
    /* M15: hand the GPU-write marks to the backend before the submission that performs them, so the fence wait
     * for it CSYNCs exactly these BOs. An unplaced write (wrote_full) asks for one full sweep. */
    if (g_hw.bo_wrote) {
@@ -1843,8 +1856,21 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       if (cmd->wrote_full)
          g_hw.bo_wrote(g_hw.user, NULL);
    }
+   if (mali_cmd_profile) {
+      mali_cmd_profile->gpu_write_bos += cmd->nwrote;
+      mali_cmd_profile->write_overflow += cmd->wrote_full;
+   }
+   PROF_END(marks, pt);
    for (unsigned i = 0; i < cmd->nframes; i++) {
+      pt = PROF_START();
       struct mali_frame fr = cmd->frames[i];
+      if (mali_cmd_profile) {
+         mali_cmd_profile->draws += fr.ndraws;
+         mali_cmd_profile->meta_ops += fr.profile_meta;
+         mali_cmd_profile->dispatches += fr.compute && !fr.profile_meta;
+         mali_cmd_profile->passes += !fr.compute && !fr.nops;
+         mali_cmd_profile->sync_ops += fr.nops;
+      }
       /* any_ind / any_ind_cpu / poly_cpu are accumulated at record time (mali_frame_note_rec): no second pass over the frame's records */
       bool ind = fr.any_ind, ind_cpu = fr.any_ind_cpu, poly_cpu = fr.poly_cpu;
       if ((ind_cpu || poly_cpu) && g_hw.drain) {
@@ -1869,13 +1895,21 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          res = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
       }
+      PROF_END(prepare, pt);
+      pt = PROF_START();
       if (ind && expand_indirect(&fr)) {
          res = VK_ERROR_OUT_OF_HOST_MEMORY;
          break;
       }
+      PROF_END(indirect, pt);
       uint64_t *cs = NULL;
       unsigned n = 0;
+      pt = PROF_START();
       int rc = mali_frame_build(&g_hw, &fr, &cs, &n);
+      if (fr.nops) { PROF_END(ops, pt); }
+      else if (fr.compute) { PROF_END(compute, pt); }
+      else { PROF_END(graphics, pt); }
+      pt = PROF_START();
       if (ind)
          free(fr.draws);
       if (rc) {
@@ -1904,7 +1938,9 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       nall += n;
       counted++;
       free(cs);
+      PROF_END(concat, pt);
    }
+   pt = PROF_START();
    if (res == VK_SUCCESS && nall) {
       kb_wmb();
       int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
@@ -1914,5 +1950,6 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       /* frames of this command buffer were built (arena consumed) but never submitted: nothing to retire */
    }
    free(all);
+   PROF_END(submit, pt);
    return res;
 }

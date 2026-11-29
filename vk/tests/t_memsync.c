@@ -88,6 +88,23 @@ int main(void)
    if (fd < 0 || b->bo_import(k, fd, 65536, 0, &imp)) { printf("FAIL  bo_export/import\n"); return 1; }
 
    {
+      struct mali_bo reader;
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      EXPECT(b->has_observable_imports && !b->has_observable_imports(k),
+             "unread import does not need fence import sweep");
+      setenv("MALI_SYNC_IMPORTS_ALWAYS", "1", 1);
+      EXPECT(b->has_observable_imports(k), "always-sync makes unread import observable");
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      if (b->bo_import(k, fd, 65536, 0, &reader)) { printf("FAIL  reader import\n"); return 1; }
+      b->bo_host_touch(k, &reader);
+      EXPECT(b->has_observable_imports(k), "CPU-touched import requires fence sweep");
+      b->bo_host_unmap(k, &reader);
+      EXPECT(b->has_observable_imports(k), "unmapped import retains sticky CPU-reader state");
+      b->bo_free(k, &reader);
+      EXPECT(!b->has_observable_imports(k), "freed CPU reader no longer requires fence sweep");
+   }
+
+   {
       int event = eventfd(1, EFD_CLOEXEC);
       struct mali_bo reader, escape;
       if (b->bo_import(k, fd, 65536, 0, &reader) || b->bo_import(k, fd, 65536, 0, &escape)) {
@@ -370,6 +387,28 @@ int main(void)
    b->bo_wrote(k, &exp);
    b->wait_counter(k, &cnt, 1, 100);
    EXPECT(kb_fake_memsync_count(exp.gpu_va) > before, "mapped export: device->CPU invalidate after a counter wait, once the GPU wrote it");
+   if (getenv("MALI_PROF")) {
+      for (int i = 0; i < 200; i++) {
+         b->host_sync(k);
+         b->submit_cs(k, cs, 0);
+      }
+      int event = eventfd(1, EFD_CLOEXEC);
+      EXPECT(event >= 0, "profile eventfd available");
+      if (event >= 0) {
+         struct mali_wait_prof start = mali_wait_prof;
+         unsigned imports = kb_fake_memsync_count(imp.gpu_va);
+         for (int i = 0; i < 200; i++) {
+            b->fence_wait(k, event, 0);
+            b->fence_wait(k, event, 10);
+         }
+         EXPECT(mali_wait_prof.fence_calls - start.fence_calls == 400 &&
+                mali_wait_prof.kb_calls - start.kb_calls == 200,
+                "profile counts polls, blocking waits and kernel waits");
+         EXPECT(kb_fake_memsync_count(imp.gpu_va) - imports == 200,
+                "only blocking waits sync imports");
+         close(event);
+      }
+   }
    b->device_destroy(k);
    printf("{\"test\":\"t_memsync\",\"pass\":%s}\n", fails ? "false" : "true");
    return fails != 0;

@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 
 #include "mali_cmd.h"
 #include "mali_image.h"
@@ -407,6 +411,131 @@ static void record_scene(VkCommandBuffer cb, const struct scene *sc, VkBuffer vb
       mali_cmd_push_ops(mali_cmd_buffer_from_vk(vk_command_buffer_from_handle(cb)), &e, 1);
    }
    mali_CmdEndRendering(cb);
+}
+
+struct gate_read_submit {
+   PFN_vkQueueSubmit submit;
+   VkQueue queue;
+   VkSubmitInfo info;
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   bool done;
+   VkResult result;
+};
+
+static void *
+gate_read_worker(void *arg)
+{
+   struct gate_read_submit *t = arg;
+   VkResult r = t->submit(t->queue, 1, &t->info, VK_NULL_HANDLE);
+   pthread_mutex_lock(&t->lock);
+   t->result = r;
+   t->done = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+
+/* A protected CPU indirect argument page traps any read before its producer
+ * makes the data available. Exercise both this submit's wait and a gate left
+ * behind by an earlier, GPU-only submission. */
+static void
+test_gate_cpu_read(VkCommandPool pool, VkBuffer vb)
+{
+   DFN(GetDeviceQueue);
+   DFN(CreateSemaphore);
+   DFN(ImportSemaphoreFdKHR);
+   DFN(DestroySemaphore);
+   DFN(QueueSubmit);
+   DFN(QueueWaitIdle);
+   DFN(EndCommandBuffer);
+   VkQueue queue;
+   GetDeviceQueue(dev, 0, 0, &queue);
+   long page_size = sysconf(_SC_PAGESIZE);
+   uint32_t *args = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   CHECK(args != MAP_FAILED, "argument mapping");
+   if (args == MAP_FAILED) return;
+   VkCommandBuffer cpu, gpu;
+   struct mali_cmd_buffer *c = mali_cmd_buffer_from_vk(new_cmd(pool, &cpu));
+   record_scene(cpu, &k_scenes[0], vb);
+   CHECK(c->nframes == 1 && c->frames[0].ndraws == 1, "recorded CPU frame");
+   struct mali_rec *draw = &c->frames[0].draws[0];
+   draw->ind = (const uint8_t *)args;
+   draw->ind_n = 1;
+   draw->ind_stride = 16;
+   mali_frame_note_rec(&c->frames[0], draw);
+   CHECK(c->frames[0].any_ind_cpu, "CPU indirect path");
+   CHECK(EndCommandBuffer(cpu) == VK_SUCCESS, "end CPU cmd");
+   new_cmd(pool, &gpu);
+   record_scene(gpu, &k_scenes[0], vb);
+   CHECK(EndCommandBuffer(gpu) == VK_SUCCESS, "end GPU cmd");
+   for (int previous = 0; previous < 2; previous++) {
+      int fd = eventfd(0, EFD_CLOEXEC);
+      VkSemaphore sem;
+      VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+      CHECK(fd >= 0 && CreateSemaphore(dev, &ci, NULL, &sem) == VK_SUCCESS, "gate semaphore");
+      int imported = dup(fd);
+      VkImportSemaphoreFdInfoKHR ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+         .semaphore = sem, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = imported};
+      CHECK(imported >= 0 && ImportSemaphoreFdKHR(dev, &ii) == VK_SUCCESS, "import gate");
+      VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      if (previous) {
+         struct gate_read_submit gt = {.submit = QueueSubmit, .queue = queue,
+            .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
+            .info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                     .pWaitSemaphores = &sem, .pWaitDstStageMask = &stage,
+                     .commandBufferCount = 1, .pCommandBuffers = &gpu}};
+         pthread_t gpu_thread;
+         CHECK(!pthread_create(&gpu_thread, NULL, gate_read_worker, &gt), "GPU submit thread");
+         struct timespec deadline;
+         clock_gettime(CLOCK_REALTIME, &deadline);
+         deadline.tv_nsec += 200000000;
+         if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+         pthread_mutex_lock(&gt.lock);
+         while (!gt.done && pthread_cond_timedwait(&gt.cv, &gt.lock, &deadline) == 0) {}
+         bool async = gt.done;
+         pthread_mutex_unlock(&gt.lock);
+         if (!async) {
+            uint64_t one = 1;
+            if (write(fd, &one, sizeof(one)) < 0) {}
+         }
+         pthread_join(gpu_thread, NULL);
+         CHECK(async && gt.result == VK_SUCCESS, "GPU-only submit must return asynchronously");
+         pthread_cond_destroy(&gt.cv);
+         pthread_mutex_destroy(&gt.lock);
+         if (!async) return;
+      }
+      CHECK(!mprotect(args, page_size, PROT_NONE), "protect CPU arguments");
+      struct gate_read_submit t = {.submit = QueueSubmit, .queue = queue,
+         .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
+         .info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = previous ? 0 : 1,
+                  .pWaitSemaphores = &sem, .pWaitDstStageMask = &stage,
+                  .commandBufferCount = 1, .pCommandBuffers = &cpu}};
+      pthread_t th;
+      CHECK(!pthread_create(&th, NULL, gate_read_worker, &t), "CPU submit thread");
+      struct timespec deadline;
+      clock_gettime(CLOCK_REALTIME, &deadline);
+      deadline.tv_nsec += 200000000;
+      if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+      pthread_mutex_lock(&t.lock);
+      while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
+      bool early = t.done;
+      pthread_mutex_unlock(&t.lock);
+      CHECK(!mprotect(args, page_size, PROT_READ | PROT_WRITE), "unprotect CPU arguments");
+      args[0] = 3; args[1] = 1; args[2] = args[3] = 0;
+      uint64_t one = 1;
+      CHECK(write(fd, &one, sizeof(one)) == sizeof(one), "producer signal");
+      pthread_join(th, NULL);
+      CHECK(!early && t.result == VK_SUCCESS, "CPU read ran before gate, previous=%d", previous);
+      CHECK(QueueWaitIdle(queue) == VK_SUCCESS, "queue idle");
+      pthread_cond_destroy(&t.cv);
+      pthread_mutex_destroy(&t.lock);
+      DestroySemaphore(dev, sem, NULL);
+      close(fd);
+   }
+   munmap(args, page_size);
+   printf("{\"test\":\"gate_cpu_read\",\"pass\":%s}\n", g_fail ? "false" : "true");
 }
 
 /* scene with an op (SYNC_SET32 availability, the EndQuery op) recorded inside the render pass: it must retire after the pass frame */
@@ -1001,14 +1130,29 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
 
 int main(int argc, char **argv)
 {
+   struct mali_frame cpu_read_frames[2] = {0};
+   struct mali_cmd_buffer cpu_read_cmd = {.frames = cpu_read_frames, .nframes = 2};
+   CHECK(!mali_cmd_has_cpu_reads(&cpu_read_cmd), "GPU-only indexed records need no CPU drain");
+   cpu_read_frames[1].any_ind_cpu = true;
+   CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "CPU indirect record needs drain");
+   cpu_read_frames[1].any_ind_cpu = false;
+   cpu_read_frames[0].poly_cpu = true;
+   CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "polygon index assembly needs drain");
+   cpu_read_frames[0].poly_cpu = false;
+   struct mali_rec nodrain = {.ind = (const uint8_t *)&cpu_read_cmd, .ind_nodrain = true};
+   cpu_read_frames[0].any_ind = true;
+   cpu_read_frames[0].draws = &nodrain;
+   cpu_read_frames[0].ndraws = 1;
+   CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "diagnostic CPU indirect still needs foreign gate drain");
    int scene = 1;
-   bool extra = false, m13 = false, loadstore = false, ringwrap = false;
+   bool extra = false, m13 = false, loadstore = false, ringwrap = false, gate_read = false;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--scene") && i + 1 < argc) scene = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--extra")) extra = true;
       else if (!strcmp(argv[i], "--m13")) m13 = true;
       else if (!strcmp(argv[i], "--loadstore")) loadstore = true;
       else if (!strcmp(argv[i], "--ringwrap")) ringwrap = true;
+      else if (!strcmp(argv[i], "--gate-read")) gate_read = true;
    }
    setenv("MALI_BACKEND", "fake", 1);
    setenv("MALI_FAKE_GPU", ARCH == 13 ? "v13" : ARCH == 10 ? "v10" : "v11", 1);
@@ -1044,6 +1188,11 @@ int main(int argc, char **argv)
    float prio = 1.0f;
    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio};
    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
+   const char *exts[] = {"VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd"};
+   if (gate_read) {
+      dci.enabledExtensionCount = 2;
+      dci.ppEnabledExtensionNames = exts;
+   }
    CHECK(cdev(pd[0], &dci, NULL, &dev) == VK_SUCCESS, "CreateDevice");
    struct mali_device *md = mali_device_from_handle(dev);
    md->vk.command_buffer_ops = &mali_cmd_ops;   /* M8 wiring item #1 */
@@ -1102,6 +1251,12 @@ int main(int argc, char **argv)
    }
    struct vk_buffer *vb = make_buffer(F.vb.gpu_va, sizeof k_pos);
    VkBuffer vbh = vk_buffer_to_handle(vb);
+   if (gate_read) {
+      test_gate_cpu_read(pool, vbh);
+      DestroyCommandPool(dev, pool, NULL);
+      kb_queue_destroy(&F.q);
+      return g_fail ? 1 : 0;
+   }
 
    VkCommandBuffer cb;
    VkResult r = VK_SUCCESS;

@@ -77,6 +77,13 @@ else
    echo "FAIL  blend equation (build)"; sed 's/^/        /' "$OUT/t_blend_eq.build.log"; fail=1
 fi
 for g in v11 v13; do run "vk_mem $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_mem" --direct "$OUT/libvulkan_mali.so"; done
+run "external submit wait" 0 -u MALI_ASYNC_EXT_WAIT MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extwait
+for c in a b; do run "external async gate $c" 0 -u MALI_FAKE_REJECT_EXT_GATE -u MALI_FAKE_OBSERVABLE_IMPORT MALI_ASYNC_EXT_WAIT=1 MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only "extgate-$c"; done
+run "external async gate c" 0 -u MALI_FAKE_OBSERVABLE_IMPORT MALI_ASYNC_EXT_WAIT=1 MALI_FAKE_REJECT_EXT_GATE=1 MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extgate-c
+run "external async gate d" 0 -u MALI_FAKE_REJECT_EXT_GATE MALI_ASYNC_EXT_WAIT=1 MALI_FAKE_OBSERVABLE_IMPORT=1 MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extgate-d
+run "external async gate e" 0 -u MALI_ASYNC_EXT_WAIT -u MALI_FAKE_REJECT_EXT_GATE -u MALI_FAKE_OBSERVABLE_IMPORT MALI_BACKEND=fake "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --only extgate-e
+run "KCPU pending fence model" 0 "$V/../libkbase/check-kcpu-probe.sh"
+run "async import reader drain" 0 "$V/tests/build-t_async_map.sh"
 for g in v10 v13; do run "wsi dump names $g" 0 "$V/tests/xwsi-dump.sh" "$OUT" $g; done
 for g in v10 v13; do run "two conns $g" 0 "$V/tests/xwsi-two-conns.sh" "$OUT" $g; done
 for g in v10 v13; do run "threads $g" 0 "$V/tests/xwsi-threads.sh" "$OUT" $g; done

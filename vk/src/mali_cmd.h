@@ -23,6 +23,11 @@
 #define MALI_CMD_WROTE_MAX 64
 
 struct mali_cmd_buffer;
+struct mali_cmd_profile {
+   double setup, marks, prepare, indirect, graphics, compute, ops, concat, submit;
+   unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
+};
+extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */
 void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);
 
@@ -116,6 +121,24 @@ static inline struct mali_cmd_buffer *
 mali_cmd_buffer_from_vk(struct vk_command_buffer *cmd)
 {
    return container_of(cmd, struct mali_cmd_buffer, vk);
+}
+
+/* These records read application data while building the command stream,
+ * rather than in the GPU stream behind its semaphore waits. */
+static inline bool
+mali_cmd_has_cpu_reads(const struct mali_cmd_buffer *cmd)
+{
+   for (unsigned i = 0; i < cmd->nframes; i++) {
+      if (cmd->frames[i].any_ind_cpu || cmd->frames[i].poly_cpu)
+         return true;
+      /* MALI_IND_CPU=1 intentionally suppresses the intra-command drain, but
+       * does not make its CPU argument read safe across foreign gates. */
+      if (cmd->frames[i].any_ind)
+         for (unsigned j = 0; j < cmd->frames[i].ndraws; j++)
+            if (cmd->frames[i].draws[j].ind && !cmd->frames[i].draws[j].ind_va)
+               return true;
+   }
+   return false;
 }
 
 /* M12/M13 hooks (mali_cmd.c): append a finished frame / an ops frame; ops recorded inside a render pass are deferred until it ends. */
