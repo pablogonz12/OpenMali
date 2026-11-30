@@ -5,6 +5,13 @@ from html import escape
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def write_svg(filename, lines):
+    with (HERE / filename).open("w", encoding="utf-8", newline="\n") as target:
+        target.write("\n".join(lines) + "\n")
+
+
 with (HERE / "steam-shelf-recorder.csv").open(encoding="utf-8", newline="") as source:
     rows = list(csv.DictReader(source))
 out = ['<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img" aria-labelledby="title desc">',
@@ -28,7 +35,7 @@ for i, row in enumerate(rows):
             f'<text x="{172+value*4.8:.2f}" y="{y+13}" font-size="12">{value:.3f}</text>']
 out += ['<text x="405" y="408" text-anchor="middle" font-size="13">video packets per second (PTS span)</text>',
         '</g></svg>']
-(HERE / "steam-shelf-recorder.svg").write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+write_svg("steam-shelf-recorder.svg", out)
 
 with (HERE / "steam-shelf-coverage.csv").open(encoding="utf-8", newline="") as source:
     coverage = list(csv.DictReader(source))
@@ -53,4 +60,4 @@ for i, row in enumerate(coverage):
             f'<rect x="165" y="{y}" width="{value*4.8:.2f}" height="17" fill="{color}"/>',
             f'<text x="{172+value*4.8:.2f}" y="{y+13}" font-size="12">{value:.1f}%{" · rejected" if rejected else ""}</text>']
 out += ['</g></svg>']
-(HERE / "steam-shelf-coverage.svg").write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+write_svg("steam-shelf-coverage.svg", out)
