@@ -125,7 +125,7 @@ rmbuf(struct buf *o)
    if (o->m) FreeMemory(dev, o->m, NULL);
 }
 
-enum { K_SAXPY, K_SCAN, K_ATOMIC };
+enum { K_SAXPY, K_SCAN, K_ATOMIC, K_WLS };
 
 /* One case: kind, shader, local size, dispatch (direct or indirect), repeated g_loop times. */
 static int
@@ -134,7 +134,7 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
    int rc = 0;
    if (g_groups && kind != K_SAXPY) groups = g_groups;
    const unsigned N = kind == K_SAXPY ? 100000 : groups * local;
-   const unsigned nbind = kind == K_ATOMIC ? 1 : 2;
+   const unsigned nbind = (kind == K_ATOMIC || kind == K_WLS) ? 1 : 2;
    struct buf b[2] = {{0}}, ind = {0};
    VkShaderModule sm = load_spv(spv);
    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -194,7 +194,7 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
          for (unsigned i = 0; i < N; i++) s[i] = (i * 2654435761u >> 20) & 15;
          memset(b[1].p, 0xee, (size_t)N * 4);
       } else {
-         memset(b[0].p, 0, 4096);
+         memset(b[0].p, 0, b[0].size);
       }
       uint32_t *iw = ind.p;
       iw[0] = groups; iw[1] = 1; iw[2] = 1;
@@ -237,6 +237,15 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
                }
             }
             CHECK(bad == 0, "scan: %u of %u wrong, first at %u: got %u", bad, N, first, d[first]);
+         } else if (kind == K_WLS) {
+            uint32_t *out = b[0].p;
+            for (unsigned g = 0; g < groups; g++)
+               for (unsigned l = 0; l < local; l++) {
+                  uint32_t sum = 0;
+                  for (unsigned i = l; i < 8192; i += 128)
+                     sum += ((i + 128) % 8192) ^ (g * 65537u);
+                  CHECK(out[g * local + l] == sum, "wls group %u local %u", g, l);
+               }
          } else {
             uint32_t *c = b[0].p;
             uint64_t tot = (uint64_t)groups * local;
@@ -484,6 +493,7 @@ main(int argc, char **argv)
 
    int ok = 1;
    if (CASE_ON("dyn")) ok &= run_dyn();
+   if (g_only && CASE_ON("shared32")) ok &= run_case("shared32", K_WLS, "shared32.comp.spv", 128, 4, 0);
    if (ok && g_only && !strcmp(g_only, "batch")) ok &= run_batch();
    if (ok && CASE_ON("saxpy")) ok &= run_case("saxpy", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 0);
    if (ok && CASE_ON("saxpy_ind")) ok &= run_case("saxpy_ind", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 1);
