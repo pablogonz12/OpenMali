@@ -1192,12 +1192,14 @@ main(int argc, char **argv)
       const uint64_t pid = (uint64_t)f + 1;
       VkPresentIdKHR pids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = NULL, .swapchainCount = 1,
                              .pPresentIds = &pid};
+      if (f == 0 && getenv("MALI_TEST_WSI_TOUCH_FAIL"))
+         setenv("MALI_FAKE_HOST_TOUCH_FAIL", "1", 1);
       r = QueuePresentKHR(q, &(VkPresentInfoKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                                                  .pNext = present_ids ? (void *)&pids : NULL,
                                                  .waitSemaphoreCount = 1,
                                                  .pWaitSemaphores = &done[idx], .swapchainCount = 1, .pSwapchains = &sc,
                                                  .pImageIndices = &idx, .pResults = &pres});
-      if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "FAIL present frame %d = %d\n", f, (int)r); return 1; }
+      if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "FAIL present frame %d = %d per-result=%d\n", f, (int)r, (int)pres); return 1; }
       REQ(pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR, "per-swapchain present result");
       if (present_ids) {
          /* The id above has to be tracked by whatever presented the frame. A shortcut that copies the image and

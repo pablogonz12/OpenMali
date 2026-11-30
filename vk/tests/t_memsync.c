@@ -35,6 +35,18 @@ extern unsigned kb_fake_memsync_count(uint64_t va);
 extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t len);
 
 static struct kb_ctx *injected_ctx;
+static uint64_t fail_sync_va;
+int __real_kb_ioctl_fd(int, unsigned long, void *);
+int __wrap_kb_ioctl_fd(int fd, unsigned long req, void *arg)
+{
+   if (_IOC_TYPE(req) == KBASE_IOCTL_TYPE && _IOC_NR(req) == 15 &&
+       *(uint64_t *)arg == fail_sync_va && fail_sync_va) {
+      fail_sync_va = 0;
+      errno = EIO;
+      return -1;
+   }
+   return __real_kb_ioctl_fd(fd, req, arg);
+}
 int __real_kb_fence_wait_observe(struct kb_ctx *, int, int, void (*)(const struct kb_event *, void *), void *);
 int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
                                  void (*observe)(const struct kb_event *, void *), void *user)
@@ -108,7 +120,11 @@ int main(void)
       EXPECT(b->has_observable_imports(k), "always-sync makes unread import observable");
       unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
       if (b->bo_import(k, fd, 65536, 0, &reader)) { printf("FAIL  reader import\n"); return 1; }
-      b->bo_host_touch(k, &reader);
+      fail_sync_va = reader.gpu_va;
+      EXPECT(b->bo_host_touch(k, &reader) == -EIO, "first-reader ioctl failure reaches caller");
+      EXPECT(!((struct kb_bo *)reader.priv)->import_reader_ready, "failed invalidate remains retryable");
+      EXPECT(b->bo_host_touch(k, &reader) == 0 && ((struct kb_bo *)reader.priv)->import_reader_ready,
+             "successful retry makes reader ready");
       EXPECT(b->has_observable_imports(k), "CPU-touched import requires fence sweep");
       b->bo_host_unmap(k, &reader);
       EXPECT(b->has_observable_imports(k), "unmapped import retains sticky CPU-reader state");

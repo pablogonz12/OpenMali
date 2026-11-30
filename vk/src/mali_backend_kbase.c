@@ -534,7 +534,8 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
             uint8_t type, pad[7];
          } ms = {bo->gpu_va, (uint64_t)(uintptr_t)bo->cpu, bo->size, 2, {0}};
          /* Preserve the existing first-reader invalidate, after the drain. */
-         kb_ioctl_fd(kb_fd(bo->ctx), _IOW(KBASE_IOCTL_TYPE, 15, ms), &ms);
+         if (kb_ioctl_fd(kb_fd(bo->ctx), _IOW(KBASE_IOCTL_TYPE, 15, ms), &ms) < 0)
+            return -errno;   /* do not publish readiness; the next reader must retry */
       }
       pthread_mutex_lock(&k->bo_lock);
       bo->import_reader_ready = true;
