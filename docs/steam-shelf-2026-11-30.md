@@ -42,6 +42,11 @@ motion. This is a small, scenario-specific measurement, not a game benchmark.
 
 ## Separate SurfaceFlinger coverage diagnostic
 
+![Coverage of the SurfaceFlinger samples; both X4 samples are rejected](steam-shelf-coverage.svg)
+
+The [coverage CSV](steam-shelf-coverage.csv) and the same chart script
+reproduce this figure.
+
 These are ON-only motion pilots, not the matched recorder trials above.
 `--hold 45 --scroll 33 --pacing 30 --shots 36,43 --record 30`, same
 build and common environment, plus `MALI_ASYNC_EXT_WAIT=1`. Input calls
