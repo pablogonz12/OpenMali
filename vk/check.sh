@@ -86,6 +86,7 @@ run "KCPU pending fence model" 0 "$V/../libkbase/check-kcpu-probe.sh"
 run "async import reader drain" 0 "$V/tests/build-t_async_map.sh"
 run "first-reader ioctl failure" 0 "$V/tests/build-t_memsync.sh"
 run "WSI reader failure" 0 "$V/tests/xwsi-reader-fail.sh" "$OUT"
+run "WSI partial present fence" 0 "$V/tests/xwsi-multi-reader-fail.sh" "$OUT"
 for g in v10 v13; do run "wsi dump names $g" 0 "$V/tests/xwsi-dump.sh" "$OUT" $g; done
 for g in v10 v13; do run "two conns $g" 0 "$V/tests/xwsi-two-conns.sh" "$OUT" $g; done
 for g in v10 v13; do run "threads $g" 0 "$V/tests/xwsi-threads.sh" "$OUT" $g; done

@@ -36,9 +36,26 @@ extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t le
 
 static struct kb_ctx *injected_ctx;
 static uint64_t fail_sync_va;
+static uint64_t race_sync_va;
+static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
+static bool sync_waiting, sync_release;
 int __real_kb_ioctl_fd(int, unsigned long, void *);
 int __wrap_kb_ioctl_fd(int fd, unsigned long req, void *arg)
 {
+   if (_IOC_TYPE(req) == KBASE_IOCTL_TYPE && _IOC_NR(req) == 15) {
+      pthread_mutex_lock(&sync_lock);
+      if (race_sync_va && *(uint64_t *)arg == race_sync_va && !sync_waiting) {
+         sync_waiting = true;
+         pthread_cond_broadcast(&sync_cond);
+         while (!sync_release)
+            pthread_cond_wait(&sync_cond, &sync_lock);
+         pthread_mutex_unlock(&sync_lock);
+         errno = EIO;
+         return -1;
+      }
+      pthread_mutex_unlock(&sync_lock);
+   }
    if (_IOC_TYPE(req) == KBASE_IOCTL_TYPE && _IOC_NR(req) == 15 &&
        *(uint64_t *)arg == fail_sync_va && fail_sync_va) {
       fail_sync_va = 0;
@@ -65,6 +82,14 @@ struct race_ctx {
    pthread_barrier_t barrier;
    int error;
 };
+
+static void *
+one_touch(void *arg)
+{
+   struct race_ctx *c = arg;
+   c->error = c->b->bo_host_touch(c->k, c->bo);
+   return NULL;
+}
 
 static void *
 race_marker(void *arg)
@@ -130,6 +155,32 @@ int main(void)
       EXPECT(b->has_observable_imports(k), "unmapped import retains sticky CPU-reader state");
       b->bo_free(k, &reader);
       EXPECT(!b->has_observable_imports(k), "freed CPU reader no longer requires fence sweep");
+   }
+   {
+      struct mali_bo reader;
+      if (b->bo_import(k, fd, 65536, 0, &reader)) { printf("FAIL  concurrent import\n"); return 1; }
+      struct race_ctx race = {.b = b, .k = k, .bo = &reader};
+      pthread_t thread;
+      race_sync_va = reader.gpu_va;
+      if (pthread_create(&thread, NULL, one_touch, &race)) { printf("FAIL  concurrent touch thread\n"); return 1; }
+      pthread_mutex_lock(&sync_lock);
+      while (!sync_waiting)
+         pthread_cond_wait(&sync_cond, &sync_lock);
+      pthread_mutex_unlock(&sync_lock);
+      EXPECT(b->bo_host_touch(k, &reader) == 0 && ((struct kb_bo *)reader.priv)->import_reader_ready,
+             "concurrent first reader can complete invalidate");
+      pthread_mutex_lock(&sync_lock);
+      sync_release = true;
+      pthread_cond_broadcast(&sync_cond);
+      pthread_mutex_unlock(&sync_lock);
+      pthread_join(thread, NULL);
+      EXPECT(race.error == -EIO && ((struct kb_bo *)reader.priv)->import_reader_ready,
+             "late failed invalidate does not erase successful reader readiness");
+      unsigned n = kb_fake_memsync_count(reader.gpu_va);
+      EXPECT(b->bo_host_touch(k, &reader) == 0 && kb_fake_memsync_count(reader.gpu_va) == n,
+             "next reader keeps successful concurrent invalidate");
+      race_sync_va = 0;
+      b->bo_free(k, &reader);
    }
 
    {

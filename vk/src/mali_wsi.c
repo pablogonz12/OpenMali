@@ -1678,6 +1678,27 @@ mali_wsi_debug_present(struct mali_device *dev, struct wsi_swapchain *chain, uin
    (void)dev; (void)wi;
 }
 
+/* Signal only the successfully copied prefix, after the application's waits
+ * and each copy. The server retains our SHM segment, not client resources. */
+static void
+mali_wsi_shm_signal_fences(struct mali_device *dev, const VkPresentInfoKHR *info, uint32_t completed)
+{
+   const VkSwapchainPresentFenceInfoEXT *pf =
+      vk_find_struct_const(info->pNext, SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
+   if (!pf || !pf->pFences)
+      return;
+   for (uint32_t i = 0; i < completed && i < pf->swapchainCount; i++) {
+      if (pf->pFences[i] == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(vk_fence, f, pf->pFences[i]);
+      if (f) {
+         VkResult sr = vk_sync_signal(&dev->vk, vk_fence_get_active_sync(f), 0);
+         if (mali_wsi_debug())
+            fprintf(stderr, "mali_vk: wsi shm present fence index %u -> %d\n", i, (int)sr);
+      }
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
 {
@@ -1740,6 +1761,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          const int shm = sc && mali_x11_shm_find(info->pSwapchains[i]) ?
                          mali_x11_shm_present(dev, sc, idx, &gated) : 0;
          if (shm < 0) {
+            mali_wsi_shm_signal_fences(dev, info, i);
             if (info->pResults)
                for (uint32_t j = i; j < info->swapchainCount; j++)
                   info->pResults[j] = VK_ERROR_DEVICE_LOST;
@@ -1770,19 +1792,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
           * is queued here, so signal them here too (#325). Without it a client that waits a present fence (the
           * pattern t_wsi_maint.c:453 checks) times out on the X11 shm path. Signalled exactly once: this is the only
           * place in the driver that touches SWAPCHAIN_PRESENT_FENCE_INFO_EXT. */
-         const VkSwapchainPresentFenceInfoEXT *pf =
-            vk_find_struct_const(info->pNext, SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
-         if (pf && pf->pFences) {
-            for (uint32_t i = 0; i < info->swapchainCount && i < pf->swapchainCount; i++) {
-               if (pf->pFences[i] == VK_NULL_HANDLE)
-                  continue;
-               VK_FROM_HANDLE(vk_fence, f, pf->pFences[i]);
-               if (f) {
-                  VkResult sr = vk_sync_signal(&dev->vk, vk_fence_get_active_sync(f), 0);
-                  (void)sr;   /* a lost device is reported by the next wait, not by present */
-               }
-            }
-         }
+         mali_wsi_shm_signal_fences(dev, info, info->swapchainCount);
          if (mali_wsi_debug()) {
             static int shm_logged;
             if (!shm_logged) {
