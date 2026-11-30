@@ -576,6 +576,12 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
          return false;
       d->pipe = bp;
       bp->gfx = cmd->gfx;
+      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))
+         bp->gfx.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
+      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
+         bp->gfx.sample_mask_set = true;
+         bp->gfx.sample_mask = dyn->ms.sample_mask;
+      }
       if (xfb_off) {   /* no range open: the non-XFB program (mali_pipeline.c), so nothing is stored */
          bp->gfx.vs = bp->gfx.vs_plain;
          bp->gfx.vs_va = bp->gfx.vs_plain_va;
@@ -1949,6 +1955,7 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          if (nall) {
             kb_wmb();
             if (g_hw.submit_multi(g_hw.user, all, nall, counted)) {
+               if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: indirect drain submit_multi failed\n");
                res = VK_ERROR_DEVICE_LOST;
                break;
             }
@@ -1982,6 +1989,9 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       if (ind)
          free(fr.draws);
       if (rc) {
+         if (getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: frame build refused: frame=%u/%u rc=%d draws=%u ops=%u\n",
+                    i, cmd->nframes, rc, cmd->frames[i].ndraws, cmd->frames[i].nops);
          if (rc == -ENOMEM)
             res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          else if (rc == -ENOTSUP || rc == -EINVAL)
@@ -2043,8 +2053,10 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    if (res == VK_SUCCESS && nall) {
       kb_wmb();
       int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
-      if (rc)
+      if (rc) {
+         if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: final submit_multi failed: %d\n", rc);
          res = VK_ERROR_DEVICE_LOST;
+      }
    } else if (res != VK_SUCCESS && counted) {
       /* frames of this command buffer were built (arena consumed) but never submitted: nothing to retire */
    }

@@ -682,8 +682,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    struct mali_device *dev = container_of(vq->base.device, struct mali_device, vk);
    const struct mali_backend_ops *be = mali_device_pdev(dev)->backend;
 
-   if (vk_queue_is_lost(vq))
+   if (vk_queue_is_lost(vq)) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue already lost on submit\n");
       return VK_ERROR_DEVICE_LOST;
+   }
    if (vk_queue_submit_has_bind(submit))
       return vk_error(vq, VK_ERROR_FEATURE_NOT_PRESENT); /* sparse: not supported */
 
@@ -778,8 +780,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
                     calls, (double)sum.fence_calls / calls, (double)sum.kb_calls / calls,
                     (double)sum.kb_ns / calls / 1e6, (double)sum.sync_ns / calls / 1e6);
       }
-      if (r != VK_SUCCESS)
+      if (r != VK_SUCCESS) {
+         if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue dependency wait failed: %d\n", r);
          return vk_queue_set_lost(vq, "queue wait failed: %d", r);
+      }
    }
 
    /* Earlier submissions may themselves be behind an async gate, even if
@@ -791,8 +795,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          r = be->fence_wait(dev->kdev, drain_fd, -1);
          close(drain_fd);
       }
-      if (r)
+      if (r) {
+         if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: CPU-read drain failed: %d\n", r);
          return vk_queue_set_lost(vq, "CPU-read gate drain failed: %d", r);
+      }
    }
    double p1 = prof_now();
    if (submit->command_buffer_count && be->host_sync)
@@ -804,6 +810,8 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    /* Recorded frames: each is built, submitted and retired in order (mali_cmd_submit -> hw_submit). */
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       VkResult cr = mali_cmd_submit(submit->command_buffers[i]);
+      if (cr != VK_SUCCESS && getenv("MALI_PIPE_DBG"))
+         fprintf(stderr, "mali_vk: mali_cmd_submit returned %d\n", cr);
       if (cr != VK_SUCCESS)
          mali_cmd_profile = NULL;
       if (cr == VK_ERROR_DEVICE_LOST && getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: frame submit lost\n");
@@ -861,8 +869,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
     * semaphore as signal (an app's fence-only submit has no waits, so it is not counted). */
    if (dev->hw && dev->hw->fp.on && submit->command_buffer_count == 0 && submit->wait_count > 0 && submit->signal_count > 0)
       mali_fprof_present(&dev->hw->fp);
-   if (res != VK_SUCCESS)
+   if (res != VK_SUCCESS) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue signal import failed: %d\n", res);
       return vk_queue_set_lost(vq, "queue signal import failed: %d", res); /* GPU work is in flight, its fence is lost */
+   }
    if (queue_prof) {
       double p3 = prof_now();
       pthread_mutex_lock(&pixels_lock);
@@ -975,8 +985,10 @@ mali_device_check_status(struct vk_device *vk)
 {
    struct mali_device *dev = container_of(vk, struct mali_device, vk);
 
-   if (mali_device_pdev(dev)->backend->device_lost(dev->kdev))
+   if (mali_device_pdev(dev)->backend->device_lost(dev->kdev)) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: device check reports lost\n");
       return VK_ERROR_DEVICE_LOST;
+   }
    return VK_SUCCESS;
 }
 
