@@ -37,6 +37,7 @@
 #include "kbase_fb.h"
 #include "kbase_samples.h"
 #include "kbase_cs_v13.h"
+VKAPI_ATTR void VKAPI_CALL mali_CmdBindIndexBuffer2KHR(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, VkIndexType);
 #if ARCH == 13
 #include "../../libkbase/tests/shaders_v13.h"
 #else
@@ -2170,6 +2171,15 @@ int main(int argc, char **argv)
                mc->cur.draws[7].index_va != 0 && mc->cur.draws[7].index_bytes == 0 &&
                mc->cur.draws[7].index_size == 4 && mc->cur.draws[7].ind_count,
                "null index indirect count record");
+         /* CTS maintenance5/6 indexed indirect count: null index binding via
+          * BindIndexBuffer2 and an indirect command whose indexCount is zero. */
+         mali_CmdBindIndexBuffer2KHR(c2, VK_NULL_HANDLE, 0, 0, VK_INDEX_TYPE_UINT32);
+         args[0] = 0;
+         mali_CmdDrawIndexedIndirectCount(c2, bh, 0, bh, 20, 1, 20);
+         CHECK(mc->cur.ndraws == 9 && mc->cur.draws[8].indexed && mc->cur.draws[8].index_null &&
+               mc->cur.draws[8].index_va != 0 && mc->cur.draws[8].index_bytes == 0 &&
+               mc->cur.draws[8].index_size == 4 && mc->cur.draws[8].ind_count,
+               "BindIndexBuffer2 null indexed indirect count record");
          mali_CmdEndRendering(c2);
          CHECK(EndCommandBuffer(c2) == VK_SUCCESS, "multi draw end");
       }
