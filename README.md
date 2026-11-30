@@ -215,7 +215,7 @@ immediately before any driver-mode measurement.
 - Identify the target layer and verify capture coverage before treating SurfaceFlinger timestamps as layer cadence. Validate any physical-display claim independently.
 - 3 reps of 30 s, median, and every point keeps its rep count and `panel_hz`.
 - Clear the diagnostic env first (`VKBRIDGE_STATS`, `VKBRIDGE_FRAME_TRACE`, `MALIDECK_KEEP_DIAG`). It cost 15.5 fps (90.9 with, 106.4 without, same device and mode), so any number taken with it is ~15 % low.
-- A sample with `fps > panel_hz + 2` is an instrument error: reject it, do not clamp it.
+- Reject a claimed physical-display rate above `panel_hz + 2`; do not clamp it. A producer rate can exceed panel refresh and must be labelled separately.
 - `profile=uncapped` is not comparable with `default` and never sets a best.
 
 ## Contributing: hot files and `patches/`

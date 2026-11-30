@@ -5,7 +5,8 @@ from html import escape
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-rows = list(csv.DictReader((HERE / "steam-shelf-recorder.csv").open()))
+with (HERE / "steam-shelf-recorder.csv").open(encoding="utf-8", newline="") as source:
+    rows = list(csv.DictReader(source))
 out = ['<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img" aria-labelledby="title desc">',
        '<title id="title">Steam shelf recorder packet rates</title>',
        '<desc id="desc">X8 and CMF, ON and OFF, three individual trials each. CMF ON varies substantially. Not physical display fps.</desc>',
@@ -27,9 +28,9 @@ for i, row in enumerate(rows):
             f'<text x="{172+value*4.8:.2f}" y="{y+13}" font-size="12">{value:.3f}</text>']
 out += ['<text x="405" y="408" text-anchor="middle" font-size="13">video packets per second (PTS span)</text>',
         '</g></svg>']
-(HERE / "steam-shelf-recorder.svg").write_text("\n".join(out) + "\n")
+(HERE / "steam-shelf-recorder.svg").write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 
-with (HERE / "steam-shelf-coverage.csv").open() as source:
+with (HERE / "steam-shelf-coverage.csv").open(encoding="utf-8", newline="") as source:
     coverage = list(csv.DictReader(source))
 out = ['<svg xmlns="http://www.w3.org/2000/svg" width="760" height="253" viewBox="0 0 760 253" role="img" aria-labelledby="title desc">',
        '<title id="title">SurfaceFlinger histogram coverage</title>',
@@ -52,4 +53,4 @@ for i, row in enumerate(coverage):
             f'<rect x="165" y="{y}" width="{value*4.8:.2f}" height="17" fill="{color}"/>',
             f'<text x="{172+value*4.8:.2f}" y="{y+13}" font-size="12">{value:.1f}%{" · rejected" if rejected else ""}</text>']
 out += ['</g></svg>']
-(HERE / "steam-shelf-coverage.svg").write_text("\n".join(out) + "\n")
+(HERE / "steam-shelf-coverage.svg").write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
