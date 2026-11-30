@@ -39,7 +39,7 @@ What these kernels and guests do, checked on the Poco X8, the CMF and the Poco X
 | Proot `--link2symlink` plus a uutils multicall binary breaks `#!/usr/bin/env`: the kernel execs the stubbed `.l2s.env…`, uutils' name check aborts, the session dies in ~20 ms with `GUEST_EXIT 1`. | Guest scripts must use `#!/usr/bin/python3`. Fixed upstream in DroidDeck #2930 (`fix/guest-python-shebang`, `d5f5b9c17`); not in this tree. |
 | `/dev` is tmpfs on these phones. | Nodes vanish on reboot; the guest launcher binds `/dev/mali0` at session start by its *current* minor (DroidDeck `LinuxRuntime.java:345-390`). Never hardcode a minor in a launch script. |
 
-## What it proves today (2026-11-20)
+## Hardware milestones (2026-11-20)
 
 | Capability | Result | Evidence |
 |---|---|---|
@@ -211,7 +211,8 @@ immediately before any driver-mode measurement.
 
 ## Measuring
 
-- Displayed fps only: SurfaceFlinger present timestamps or the on-screen HUD. Producer-side `render_fps`, `presented_fps` and uncapped rates are different quantities and are never reported as fps.
+- Label the point of measurement: producer submits, recorder packets, Android layer timing and physical display updates are different metrics. Gamescope refresh and an on-screen HUD do not by themselves count distinct frames shown.
+- Identify the target layer and verify capture coverage before treating SurfaceFlinger timestamps as layer cadence. Validate any physical-display claim independently.
 - 3 reps of 30 s, median, and every point keeps its rep count and `panel_hz`.
 - Clear the diagnostic env first (`VKBRIDGE_STATS`, `VKBRIDGE_FRAME_TRACE`, `MALIDECK_KEEP_DIAG`). It cost 15.5 fps (90.9 with, 106.4 without, same device and mode), so any number taken with it is ~15 % low.
 - A sample with `fps > panel_hz + 2` is an instrument error: reject it, do not clamp it.
@@ -264,7 +265,17 @@ driver-pair zip. `verify-zip.sh` checks a zip. Import and selection steps: `vk/p
 
 Also on 2026-11-20, outside this tree: the bench store was reset against the rules above (244 rows → 22 valid, 222 rejected: 153 presented-fps, 43 not-ok, 14 doc claims, 10 uncapped, 2 render-avg), and the guest `.l2s.env` crash was fixed upstream as DroidDeck #2930.
 
-## Unverified or next
+## Current verification gaps
+
+- **All three phones:** the Steam shelf renders on the OpenMali path. Physical
+  120 fps and glitch-free motion have not been verified. See the
+  [latest evidence](docs/steam-shelf-2026-11-30.md) for sampling limitations.
+- **Steam Chromium:** Vulkan can be requested, but a command-line flag alone
+  does not prove which GPU backend handled the workload.
+
+### Historical open questions (2026-11-20)
+
+These reflect that day's builds and configuration, not current conclusions.
 
 - **gamescope in driver mode**: a dead end as things stand (see Limitations). Unblocking it is kernel work or the bridge, not this ICD. Do not spend another session on the layer or on `MALI_WSI` variants.
 - **Steam UI on the software present path**: it renders only software-composited at ~7 fps; GPU-composited CEF is impossible here (X11 needs DRI3, `libcef.so` has no `vkCreateWaylandSurfaceKHR`, Wayland ozone fails to connect). Untested past that.
