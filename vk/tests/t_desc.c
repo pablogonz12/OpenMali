@@ -265,6 +265,76 @@ test_pool_limits(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+/* Model the captured Fox material: a 96-byte UBO at binding 9, array
+ * element 3, relocated between frames in a 64-MiB ring. The size/address
+ * words must follow the new template write, without touching neighbours.
+ * This is a byte-level host check, not execution or material-colour proof. */
+static void
+test_fox_ubo_template(unsigned arch)
+{
+   printf("Fox UBO template ring, v%u\n", arch);
+   const uint64_t saved_size = g_buf_size;
+   g_buf_size = 64u * 1024 * 1024;
+   VkDescriptorSetLayoutBinding b = {
+      .binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 5, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct mali_dsl *l = mk_layout(arch, 1, &b);
+   VkDescriptorPool pool = mk_pool(arch, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5, 0);
+   VkDescriptorSet hs;
+   if (alloc_n(pool, 1, l, &hs) != VK_SUCCESS) {
+      CHECK(0, "Fox set allocation");
+      mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+      vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+      g_buf_size = saved_size;
+      return;
+   }
+   struct mali_dset *set = mali_dset_from_handle(hs);
+   VkDescriptorBufferInfo initial[5];
+   for (unsigned j = 0; j < 5; j++)
+      initial[j] = (VkDescriptorBufferInfo){ (VkBuffer)1, 256u * (j + 1), 96 };
+   VkWriteDescriptorSet w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = hs,
+      .dstBinding = 9, .descriptorCount = 5,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = initial,
+   };
+   mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+   struct vk_descriptor_update_template *tp = calloc(1, sizeof *tp + sizeof(struct vk_descriptor_template_entry));
+   if (!tp) {
+      CHECK(0, "Fox template allocation");
+   } else {
+      tp->entry_count = 1;
+      tp->entries[0] = (struct vk_descriptor_template_entry){
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 9, 3, 1, 0, 0,
+      };
+      const VkDescriptorBufferInfo updates[] = {
+         { (VkBuffer)1, 1196032, 96 },
+         { (VkBuffer)1, 274496, 96 },
+         { (VkBuffer)1, 98368, 96 },
+         /* White-box only: exercise 32-bit size encoding for the proposed
+          * 64-KiB limit, not the current 16-KiB public Vulkan limit. */
+         { (VkBuffer)1, 1196032, 65536 },
+         { (VkBuffer)1, 64u * 1024 * 1024 - 65536, VK_WHOLE_SIZE },
+         { (VkBuffer)1, 1196032, 96 },
+      };
+      for (unsigned i = 0; i < sizeof updates / sizeof updates[0]; i++) {
+         mali_dset_update_template(set, tp, &updates[i]);
+         for (unsigned j = 0; j < 5; j++) {
+            const VkDescriptorBufferInfo *bi = j == 3 ? &updates[i] : &initial[j];
+            uint32_t range = bi->range == VK_WHOLE_SIZE ? g_buf_size - bi->offset : bi->range;
+            uint32_t expected[8];
+            kb_draw_buffer(expected, g_buf_va + bi->offset, range);
+            CHECK(!memcmp(set->cpu + (l->b[9].slot + j) * MALI_DESC_SLOT_SIZE, expected, sizeof expected),
+                  "Fox template step %u element %u: address/range or neighbour changed", i, j);
+         }
+      }
+      free(tp);
+   }
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+   g_buf_size = saved_size;
+}
+
 static void
 test_write_copy(unsigned arch)
 {
@@ -662,6 +732,8 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
+   for (unsigned arch = 10; arch <= 13; arch++)
+      if (arch != 12) test_fox_ubo_template(arch);
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
       test_write_copy(a);
