@@ -108,3 +108,42 @@ only the first two apply, and the CEF switches cannot be injected without the br
   (not yet latched) are ignored.
 * SurfaceFlinger sees the composed result, so with `gamescope_composite_force` on, a compositor
   cadence can mask or mimic the client rate; keep pass-through (`=false`) for client-side claims.
+
+## Validate retained DroidDeck pacing on the host
+
+```sh
+python3 tools/steam-present/pacing-report.py RUN_DIR [RUN_DIR ...]
+python3 tools/steam-present/pacing-report.py --bucket-model aosp-ceil-ms --hz 120 RUN_DIR
+python3 -B -m unittest discover -s tools/steam-present -p test_pacing_report.py
+```
+
+The Python 3.9+ tool reads `pacing.json`, `run.json`, and `hold.json` without
+modifying them. It emits JSON in input order and exits 1 if any sample is
+rejected. Original `fpsOnScreen`, frame counts, duration and rejection reasons
+remain visible. A candidate rate is frame count divided by sampling time:
+**a SurfaceFlinger layer-update proxy, not physical scanout or content fps**.
+
+An explicit bucket model is required to accept a candidate rate. The optional
+`aosp-ceil-ms` model assumes that nanosecond differences are truncated to integer
+milliseconds and placed into the first AOSP bucket not below that integer.
+Buckets are nonuniform above 34 ms. For example, bucket 8 covers [8,9) ms and
+bucket 150 covers [147,151) ms. The saturated 1000 ms bucket and unknown buckets
+are rejected. This matches the AOSP algorithm, not an independently verified
+vendor implementation. Source: `frameworks/native` revision
+`cc71acd1976b58ae68eb38f32bd0716f49044d44`,
+`services/surfaceflinger/TimeStats/timestatsproto/TimeStatsHelper.cpp`.
+
+Validation requires the same explicit single layer across all three files,
+at least 30 seconds, histogram counts matching frames within one boundary
+interval, successful rendering and completed restoration. The histogram's
+possible duration must overlap 99% to 101% of the sampled window. Thus 3600
+intervals in the 8 ms bucket can be compatible with a 30-second 120 Hz capture;
+a histogram accounting for at most 14 seconds cannot establish a 30-second
+sample. Acceptance establishes only aggregate consistency under the selected
+model, not complete temporal coverage, correct pixels, or continuous motion.
+A human must inspect the captured images: a smoke verdict can miss a system
+panel covering Steam.
+
+Supply `--hz` only with independent panel evidence for the sampled interval.
+The same limit applies to every input run. Captured `refreshRates` are retained
+as source data, with no invented default and no live device queries.
