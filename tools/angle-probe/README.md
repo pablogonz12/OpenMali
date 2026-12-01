@@ -131,8 +131,10 @@ cannot provide the requested attributes.
 It creates a 64x64 X11 window, requests the exact RGBA8, GLES3,
 `EGL_WINDOW_BIT | EGL_PBUFFER_BIT` config Chromium 126 asks for, and prints
 the EGL config's native visual, surface mask, and the X server root visual.
-It records the X11 compositor owner and whether Chromium's preferred
-32-bit ARGB visual differs from ANGLE Vulkan's EGL_NATIVE_VISUAL_ID.
+It records the X11 compositor owner and enumerates every matching EGL
+config to count how many advertise the native visual Chromium chooses.
+A zero match reproduces Chromium's config-selection failure even if direct
+`eglCreateWindowSurface` can render with a different config.
 By default it creates a root-visual window, with `--argb-window` it creates
 a depth-32 ARGB window to separately exercise that native-window variant.
 It then attempts `eglCreateWindowSurface`, draws solid green, verifies the

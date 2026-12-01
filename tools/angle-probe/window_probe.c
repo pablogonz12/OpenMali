@@ -163,9 +163,9 @@ int main(int argc, char **argv)
     }
     if (infos)
         XFree(infos);
+    VisualID chromium_visual = compositor_owner && argb_id ? argb_id : root_visual;
     printf("x_argb32_visual=0x%lx\n", argb_id);
-    printf("x_chromium_expected_visual=0x%lx\n",
-           compositor_owner && argb_id ? argb_id : root_visual);
+    printf("x_chromium_expected_visual=0x%lx\n", chromium_visual);
     if (argb_window) {
         if (!argb_visual) { puts("failed=missing_argb32_visual"); goto out; }
         colormap = XCreateColormap(xdisplay, RootWindow(xdisplay, screen),
@@ -224,13 +224,37 @@ int main(int argc, char **argv)
         EGL_NONE
     };
     EGLConfig config = NULL;
-    EGLint count = 0;
-    if (!choose(display, choose_attrs, &config, 1, &count)) {
+    EGLint count = 0, available = 0;
+    if (!choose(display, choose_attrs, NULL, 0, &available)) {
+        egl_status("eglChooseConfigCount"); puts("failed=eglChooseConfigCount"); goto out;
+    }
+    printf("config_available=%d\n", available);
+    if (available <= 0 || available > 256) {
+        puts("failed=no_bounded_window_pbuffer_configs"); goto out;
+    }
+    EGLConfig configs[256] = {0};
+    if (!choose(display, choose_attrs, configs, available, &count)) {
         egl_status("eglChooseConfig"); puts("failed=eglChooseConfig"); goto out;
     }
     egl_status("eglChooseConfig");
+    if (count <= 0 || count > available || !configs[0]) {
+        puts("failed=no_window_pbuffer_config"); goto out;
+    }
+    config = configs[0];
     printf("config_count=%d\nconfig_ptr=%p\n", count, (void *)config);
-    if (!count || !config) { puts("failed=no_window_pbuffer_config"); goto out; }
+    unsigned chromium_visual_matches = 0;
+    for (EGLint i = 0; i < count; ++i) {
+        EGLint native_id = -1;
+        if (!config_attrib(display, configs[i], EGL_NATIVE_VISUAL_ID, &native_id)) {
+            egl_status("eglGetConfigAttribNativeVisual");
+            puts("failed=eglGetConfigAttribNativeVisual"); goto out;
+        }
+        if ((VisualID)native_id == chromium_visual)
+            chromium_visual_matches++;
+        if (i < 16)
+            printf("config_visual_%d=0x%x\n", i, (unsigned)native_id);
+    }
+    printf("chromium_visual_matching_configs=%u\n", chromium_visual_matches);
     const struct {const char *key; EGLint attr;} query[] = {
         {"surface_type", EGL_SURFACE_TYPE},
         {"renderable_type", EGL_RENDERABLE_TYPE},
