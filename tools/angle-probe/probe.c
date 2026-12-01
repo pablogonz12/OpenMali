@@ -109,7 +109,7 @@ static void *lookup(void *handle, const char *name)
 
 #define LOAD(handle, type, var, name) \
     type var = (type)lookup(handle, #name); \
-    if (!var) { field("missing_export", #name); goto cleanup; }
+    if (!var) { field("missing_export", #name); field("failed", #name); goto cleanup; }
 
 #define EGL_STEP(name, expression) \
     do { \
@@ -141,7 +141,8 @@ static int software_renderer(const char *vendor, const char *renderer)
     return 0;
 }
 
-static int probe_context(void *gles, const char *requested_backend)
+static int probe_context(void *gles, const char *requested_backend,
+                         const GLubyte expected[4])
 {
     int result = 1;
     field("stage", "load_gles_exports");
@@ -166,12 +167,12 @@ static int probe_context(void *gles, const char *requested_backend)
     }
 
     GLubyte pixel[4] = {0};
-    GL_STEP(glClearColor, clear_color(1.0f, 0.0f, 1.0f, 1.0f));
+    GL_STEP(glClearColor, clear_color(expected[0] / 255.0f, expected[1] / 255.0f,
+                                      expected[2] / 255.0f, expected[3] / 255.0f));
     GL_STEP(glClear, clear(GL_COLOR_BUFFER_BIT));
     GL_STEP(glReadPixels, read_pixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel));
     printf("pixel_rgba=%u,%u,%u,%u\n", pixel[0], pixel[1], pixel[2], pixel[3]);
-    if (pixel[0] != 255 || pixel[1] != 0 ||
-        pixel[2] != 255 || pixel[3] != 255) {
+    if (memcmp(pixel, expected, sizeof(pixel))) {
         field("failed", "clear_readback");
         goto cleanup;
     }
@@ -200,21 +201,146 @@ cleanup:
     return result;
 }
 
-static int run_probe(void *egl, void *gles, const char *backend, int context_probe)
+struct target {
+    const char *backend;
+    EGLDisplay display;
+    EGLSurface surface;
+    EGLContext context;
+    int initialized;
+};
+
+struct context_api {
+    PFNEGLBINDAPIPROC bind_api;
+    PFNEGLCHOOSECONFIGPROC choose_config;
+    PFNEGLCREATEPBUFFERSURFACEPROC create_surface;
+    PFNEGLCREATECONTEXTPROC create_context;
+    PFNEGLDESTROYSURFACEPROC destroy_surface;
+    PFNEGLDESTROYCONTEXTPROC destroy_context;
+    PFNEGLMAKECURRENTPROC make_current;
+};
+
+static int open_display(struct target *target, EGLDisplay other_display,
+                        const char *extensions, PFNEGLGETPLATFORMDISPLAYEXTPROC get_display,
+                        PFNEGLINITIALIZEPROC initialize, PFNEGLQUERYSTRINGPROC query_string)
 {
+    int vulkan = !strcmp(target->backend, "vulkan");
+    printf("client_platform_angle=%d\nclient_requested_backend_extension=%d\n",
+           has_extension(extensions, "EGL_ANGLE_platform_angle"),
+           has_extension(extensions, vulkan ? "EGL_ANGLE_platform_angle_vulkan" :
+                                              "EGL_ANGLE_platform_angle_opengl"));
+    const EGLint platform_attributes[] = {
+        EGL_PLATFORM_ANGLE_TYPE_ANGLE,
+        vulkan ? EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE : EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE,
+        EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE,
+        EGL_NONE
+    };
+    printf("platform=0x%04X\nbackend_attribute_value=0x%04X\n"
+           "device_attribute_value=0x%04X\n", EGL_PLATFORM_ANGLE_ANGLE,
+           (unsigned int)platform_attributes[1], (unsigned int)platform_attributes[3]);
+    EGL_STEP(eglGetPlatformDisplayEXT,
+             (target->display = get_display(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY,
+                                            platform_attributes)) != EGL_NO_DISPLAY);
+    if (target->display == other_display) {
+        field("failed", "display_alias");
+        goto cleanup;
+    }
+    EGLint major, minor;
+    EGL_STEP(eglInitialize, initialize(target->display, &major, &minor));
+    target->initialized = 1;
+    printf("egl_version=%d.%d\n", major, minor);
+    field("egl_vendor", query_string(target->display, EGL_VENDOR));
+    egl_status("query_display_vendor");
+    return 0;
+
+cleanup:
+    return 1;
+}
+
+static int create_pbuffer(struct target *target, const struct context_api *api,
+                          int es_major, int es_minor)
+{
+    const EGLint config_attributes[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, es_major == 2 ? EGL_OPENGL_ES2_BIT : EGL_OPENGL_ES3_BIT_KHR,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE
+    };
+    const EGLint surface_attributes[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    const EGLint context_attributes[] = {
+        EGL_CONTEXT_CLIENT_VERSION, es_major, EGL_NONE
+    };
+    const EGLint minor_attributes[] = {
+        EGL_CONTEXT_MAJOR_VERSION_KHR, es_major, EGL_CONTEXT_MINOR_VERSION_KHR, es_minor, EGL_NONE
+    };
+    EGLConfig config;
+    EGLint count = 0;
+    EGL_STEP(eglBindAPI, api->bind_api(EGL_OPENGL_ES_API));
+    EGL_STEP(eglChooseConfig, api->choose_config(target->display, config_attributes,
+                                                &config, 1, &count));
+    if (count < 1) {
+        field("failed", "no_matching_pbuffer_config");
+        goto cleanup;
+    }
+    EGL_STEP(eglCreatePbufferSurface,
+             (target->surface = api->create_surface(target->display, config, surface_attributes))
+             != EGL_NO_SURFACE);
+    EGL_STEP(eglCreateContext,
+             (target->context = api->create_context(target->display, config, EGL_NO_CONTEXT,
+                                                   es_minor ? minor_attributes : context_attributes))
+             != EGL_NO_CONTEXT);
+    return 0;
+
+cleanup:
+    return 1;
+}
+
+static void failure_location(const struct target *target, int index)
+{
+    field("failed_backend", target->backend);
+    printf("failed_iteration=%d\n", index);
+}
+
+static void cleanup_status(const char *stage, EGLBoolean success, int *result,
+                           const struct target *target, int index)
+{
+    egl_status(stage);
+    if (!success) {
+        field("cleanup_failed", stage);
+        if (!*result) {
+            field("failed", stage);
+            if (target)
+                failure_location(target, index);
+        }
+        *result = 1;
+    }
+}
+
+enum mode { INIT_ONLY, CONTEXT, DUAL_BACKEND };
+
+static int run_probe(void *egl, void *gles, const char *backend, enum mode mode,
+                     int es_major, int es_minor)
+{
+    const GLubyte colors[][4] = {
+        {255, 0, 255, 255}, {0, 255, 255, 255}, {255, 0, 0, 255},
+        {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}
+    };
     int result = 1;
-    int initialized = 0;
     int debug_enabled = 0;
-    int current = 0;
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLSurface surface = EGL_NO_SURFACE;
-    EGLContext context = EGL_NO_CONTEXT;
+    int dual = mode == DUAL_BACKEND;
+    int index = 0;
+    struct target targets[2] = {
+        {.backend = dual ? "opengl" : backend},
+        {.backend = "vulkan"}
+    };
+    struct target *target = &targets[0];
+    struct target *current = NULL;
     PFNEGLDEBUGMESSAGECONTROLKHRPROC debug_control = NULL;
     PFNEGLTERMINATEPROC terminate = NULL;
-    PFNEGLDESTROYSURFACEPROC destroy_surface = NULL;
-    PFNEGLDESTROYCONTEXTPROC destroy_context = NULL;
-    PFNEGLMAKECURRENTPROC make_current = NULL;
+    struct context_api api = {0};
 
+    if (dual) {
+        field("active_backend", target->backend);
+        printf("iteration=%d\n", index);
+    }
     field("stage", "load_egl_exports");
     LOAD(egl, PFNEGLGETERRORPROC, get_error, eglGetError)
     egl_error = get_error;
@@ -247,42 +373,24 @@ static int run_probe(void *egl, void *gles, const char *backend, int context_pro
         field("debug", "unavailable");
     }
 
-    int vulkan = strcmp(backend, "vulkan") == 0;
-    printf("client_platform_angle=%d\nclient_requested_backend_extension=%d\n",
-           has_extension(extensions, "EGL_ANGLE_platform_angle"),
-           has_extension(extensions, vulkan ? "EGL_ANGLE_platform_angle_vulkan" :
-                                              "EGL_ANGLE_platform_angle_opengl"));
-    const EGLint platform_attributes[] = {
-        EGL_PLATFORM_ANGLE_TYPE_ANGLE,
-        vulkan ? EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE : EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE,
-        EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE,
-        EGL_NONE
-    };
+    field("stage", "get_platform_display_entrypoint");
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_display =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)get_proc("eglGetPlatformDisplayEXT");
     egl_status("get_platform_display_entrypoint");
     if (!get_display) {
         field("missing_entrypoint", "eglGetPlatformDisplayEXT");
+        field("failed", "get_platform_display_entrypoint");
         goto cleanup;
     }
-    printf("platform=0x%04X\nbackend_attribute_value=0x%04X\n"
-           "device_attribute_value=0x%04X\n", EGL_PLATFORM_ANGLE_ANGLE,
-           (unsigned int)platform_attributes[1], (unsigned int)platform_attributes[3]);
-    EGL_STEP(eglGetPlatformDisplayEXT,
-             (display = get_display(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY,
-                                    platform_attributes)) != EGL_NO_DISPLAY);
-    EGLint major, minor;
-    EGL_STEP(eglInitialize, initialize(display, &major, &minor));
-    initialized = 1;
-    printf("egl_version=%d.%d\n", major, minor);
-    field("egl_vendor", query_string(display, EGL_VENDOR));
-    egl_status("query_display_vendor");
-    if (!context_probe) {
+    if (open_display(target, EGL_NO_DISPLAY, extensions, get_display, initialize, query_string))
+        goto cleanup;
+    if (mode == INIT_ONLY) {
         field("renderer_reported_backend", "unverified");
         result = 0;
         goto cleanup;
     }
 
+    field("stage", "load_context_exports");
     LOAD(egl, PFNEGLBINDAPIPROC, bind_api, eglBindAPI)
     LOAD(egl, PFNEGLCHOOSECONFIGPROC, choose_config, eglChooseConfig)
     LOAD(egl, PFNEGLCREATEPBUFFERSURFACEPROC, create_surface, eglCreatePbufferSurface)
@@ -290,56 +398,73 @@ static int run_probe(void *egl, void *gles, const char *backend, int context_pro
     LOAD(egl, PFNEGLDESTROYSURFACEPROC, destroy_surface_export, eglDestroySurface)
     LOAD(egl, PFNEGLDESTROYCONTEXTPROC, destroy_context_export, eglDestroyContext)
     LOAD(egl, PFNEGLMAKECURRENTPROC, make_current_export, eglMakeCurrent)
-    destroy_surface = destroy_surface_export;
-    destroy_context = destroy_context_export;
-    make_current = make_current_export;
-
-    const EGLint config_attributes[] = {
-        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE
+    api = (struct context_api){
+        bind_api, choose_config, create_surface, create_context,
+        destroy_surface_export, destroy_context_export, make_current_export
     };
-    const EGLint surface_attributes[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
-    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    EGLConfig config;
-    EGLint count = 0;
-    EGL_STEP(eglBindAPI, bind_api(EGL_OPENGL_ES_API));
-    EGL_STEP(eglChooseConfig, choose_config(display, config_attributes, &config, 1, &count));
-    if (count < 1) {
-        field("failed", "no_matching_pbuffer_config");
-        goto cleanup;
+
+    for (index = 0; index < (dual ? 6 : 1); ++index) {
+        target = &targets[index % 2];
+        if (index > 0) {
+            field("active_backend", target->backend);
+            printf("iteration=%d\n", index);
+        }
+        // Keep A current while initializing and creating B.
+        if (index == 1 &&
+            open_display(target, targets[0].display, extensions, get_display,
+                         initialize, query_string))
+            goto cleanup;
+        if (index < 2 && create_pbuffer(target, &api, es_major, es_minor))
+            goto cleanup;
+        EGL_STEP(eglMakeCurrent, api.make_current(target->display, target->surface,
+                                                target->surface, target->context));
+        current = target;
+        int readback = probe_context(gles, target->backend, colors[index]);
+        if (readback) {
+            if (dual && readback == 2)
+                field("failed", "backend_unverified");
+            else
+                result = readback;
+            goto cleanup;
+        }
     }
-    EGL_STEP(eglCreatePbufferSurface,
-             (surface = create_surface(display, config, surface_attributes)) != EGL_NO_SURFACE);
-    EGL_STEP(eglCreateContext,
-             (context = create_context(display, config, EGL_NO_CONTEXT, context_attributes)) != EGL_NO_CONTEXT);
-    EGL_STEP(eglMakeCurrent, make_current(display, surface, surface, context));
-    current = 1;
-    result = probe_context(gles, backend);
+    result = 0;
 
 cleanup:
+    if (dual && result)
+        failure_location(target, index);
     if (current) {
+        if (dual)
+            field("cleanup_backend", current->backend);
         field("stage", "unbind");
-        if (!make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT))
-            result = 1;
-        egl_status("unbind");
+        cleanup_status("unbind",
+                       api.make_current(current->display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                                        EGL_NO_CONTEXT),
+                       &result, dual ? current : NULL, 5);
     }
-    if (context != EGL_NO_CONTEXT) {
-        field("stage", "eglDestroyContext");
-        if (!destroy_context(display, context))
-            result = 1;
-        egl_status("eglDestroyContext");
-    }
-    if (surface != EGL_NO_SURFACE) {
-        field("stage", "eglDestroySurface");
-        if (!destroy_surface(display, surface))
-            result = 1;
-        egl_status("eglDestroySurface");
-    }
-    if (initialized) {
+    for (int i = dual; i >= 0; --i) {
+        target = &targets[i];
+        if (!target->initialized)
+            continue;
+        const struct target *location = dual ? target : NULL;
+        int last_iteration = 4 + i;
+        if (dual)
+            field("cleanup_backend", target->backend);
+        if (target->context != EGL_NO_CONTEXT) {
+            field("stage", "eglDestroyContext");
+            cleanup_status("eglDestroyContext",
+                           api.destroy_context(target->display, target->context),
+                           &result, location, last_iteration);
+        }
+        if (target->surface != EGL_NO_SURFACE) {
+            field("stage", "eglDestroySurface");
+            cleanup_status("eglDestroySurface",
+                           api.destroy_surface(target->display, target->surface),
+                           &result, location, last_iteration);
+        }
         field("stage", "eglTerminate");
-        if (!terminate(display))
-            result = 1;
-        egl_status("eglTerminate");
+        cleanup_status("eglTerminate", terminate(target->display),
+                       &result, location, last_iteration);
     }
     if (debug_enabled) {
         field("stage", "disable_debug");
@@ -355,7 +480,8 @@ int main(int argc, char **argv)
     const char *egl_path = NULL;
     const char *gles_path = NULL;
     const char *backend = "vulkan";
-    int context_probe = 0;
+    enum mode mode = INIT_ONLY;
+    const char *es = NULL;
     int mode_set = 0;
     int backend_set = 0;
 
@@ -369,9 +495,12 @@ int main(int argc, char **argv)
         } else if (!strcmp(argument, "--backend") && !backend_set && i + 1 < argc) {
             backend = argv[++i];
             backend_set = 1;
-        } else if ((!strcmp(argument, "--context") || !strcmp(argument, "--init-only")) &&
-                   !mode_set) {
-            context_probe = !strcmp(argument, "--context");
+        } else if (!strcmp(argument, "--es") && !es && i + 1 < argc) {
+            es = argv[++i];
+        } else if ((!strcmp(argument, "--context") || !strcmp(argument, "--init-only") ||
+                    !strcmp(argument, "--dual-backend")) && !mode_set) {
+            mode = !strcmp(argument, "--dual-backend") ? DUAL_BACKEND :
+                   !strcmp(argument, "--context") ? CONTEXT : INIT_ONLY;
             mode_set = 1;
         } else {
             goto usage;
@@ -380,8 +509,17 @@ int main(int argc, char **argv)
     if (!egl_path || !gles_path || (strcmp(backend, "vulkan") && strcmp(backend, "opengl")))
         goto usage;
 
-    field("requested_backend", backend);
-    field("mode", context_probe ? "context" : "init-only");
+    if ((mode == DUAL_BACKEND && backend_set) ||
+        (es && (mode == INIT_ONLY || (strcmp(es, "2") && strcmp(es, "3") && strcmp(es, "3.1")))))
+        goto usage;
+
+    int es_major = es ? es[0] - '0' : 2;
+    int es_minor = es && !strcmp(es, "3.1");
+    field("requested_backend", mode == DUAL_BACKEND ? "opengl,vulkan" : backend);
+    field("mode", mode == DUAL_BACKEND ? "dual-backend" :
+                  mode == CONTEXT ? "context" : "init-only");
+    if (mode != INIT_ONLY)
+        field("requested_es", es ? es : "2");
     field("stage", "dlopen_gles");
     void *gles = load_library("gles_path", gles_path);
     void *egl = NULL;
@@ -391,7 +529,7 @@ int main(int argc, char **argv)
         egl = load_library("egl_path", egl_path);
     }
     if (egl)
-        result = run_probe(egl, gles, backend, context_probe);
+        result = run_probe(egl, gles, backend, mode, es_major, es_minor);
     field("stage", "unload_libraries");
     if (egl && dlclose(egl) != 0) {
         field("dlclose_error", dlerror());
@@ -401,12 +539,15 @@ int main(int argc, char **argv)
         field("dlclose_error", dlerror());
         result = 1;
     }
-    field("result", result == 0 ? (context_probe ? "context_ok" : "initialized") :
+    field("result", result == 0 ? (mode == DUAL_BACKEND ? "dual_backend_ok" :
+                                   mode == CONTEXT ? "context_ok" : "initialized") :
                     result == 2 ? "backend_unverified" : "failed");
     return result;
 
 usage:
     fputs("usage: angle-probe --egl FILE --gles FILE [--backend vulkan|opengl] "
-          "[--init-only|--context]\n", stderr);
+          "[--init-only|--context [--es 2|3|3.1]]\n"
+          "       angle-probe --egl FILE --gles FILE --dual-backend [--es 2|3|3.1]\n",
+          stderr);
     return 64;
 }

@@ -73,6 +73,25 @@ in the smoke output directory for probe records and `GUEST_BIN_EXIT`. The
 smoke verdict describes the Steam session. For follow-up runs change
 `--init-only` to `--context` or `vulkan` to `opengl`.
 
+## Exercise both backends in one process
+
+With the same library paths, display environment and pinned ICD, use
+`--dual-backend` in place of `--backend vulkan --init-only`. The mode fixes
+the backend order and uses the same timeout as the corresponding invocation
+above. Run the single-context OpenGL control in the same environment to
+check whether that EGL configuration supports it.
+
+Dual mode renders once on OpenGL, leaves that context current, then
+initializes a distinct Vulkan display and creates its context. It switches
+between the original OpenGL and Vulkan contexts on one thread for six
+total clear/readbacks (OpenGL, Vulkan, OpenGL, Vulkan, OpenGL, Vulkan).
+Each pass checks a different RGBA value and the current ANGLE renderer.
+Both contexts and pbuffers stay alive until cleanup.
+
+Both `--context` and `--dual-backend` accept `--es 2|3|3.1` and default to
+GLES 2. A config or context creation error is reported if the implementation
+cannot provide the requested attributes.
+
 ## Read the result
 
 - Standard output uses newline-delimited `key=value` records. Repeated keys
@@ -86,11 +105,22 @@ smoke verdict describes the Steam session. For follow-up runs change
   unsuccessful calls, including a successful config query with zero matches.
 - `result=initialized` means EGL initialized the requested display.
   Init-only has no GL renderer string and records the backend as unverified.
-- `result=context_ok` means a GLES2 1×1 pbuffer cleared and read back magenta
+- `result=context_ok` means a GLES 1×1 pbuffer cleared and read back magenta
   RGBA `255,0,255,255`, and the ANGLE renderer string identified the
   requested backend. The probe rejects recognizable software renderers
   including SwiftShader, llvmpipe and lavapipe. String classification cannot
   prove hardware provenance or the identity of the underlying ICD.
+- `result=dual_backend_ok` means all six passes succeeded with the expected
+  colors and renderer backend. The probe checks distinct EGL displays and
+  contexts. Identifying the underlying VkDevice handles requires separate
+  instrumentation. The probe exercises pbuffer rendering, which provides
+  no evidence about Steam window presentation.
+- In dual mode, `active_backend` and the zero-based `iteration` precede each
+  pass. On failure, read `failed`, `failed_backend` and `failed_iteration`
+  for the first failure. If OpenGL is unsupported, the failed EGL operation
+  and its error are reported for pass 0. Cleanup errors have separate
+  `cleanup_failed` records. For a timeout, use the last pass and `stage`;
+  a final `result` may be absent.
 - Exit codes are 0 for the requested stage completing, 1 for failure, 2
-  for a passing readback with an unrecognized backend, and 64 for usage.
-  A timeout can leave the log without a final `result`.
+  for a passing single-context readback with an unrecognized backend, and
+  64 for usage. Dual mode treats an unrecognized backend as a failure.
