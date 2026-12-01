@@ -37,6 +37,15 @@ class WindowProbeTest(unittest.TestCase):
         self.assertIn("dlopen_egl_error=", text)
         self.assertIn("result=failed", text)
 
+    def test_chromium_argb_flags_are_parsed(self):
+        rc, text = self.run_probe("--egl", "/missing-angle-egl.so",
+                                  "--gles", "/missing-angle-gles.so",
+                                  "--backend", "vulkan", "--es", "3",
+                                  "--argb-window", "--chromium-display-attrs")
+        self.assertEqual(rc, 1, text)
+        self.assertIn("stage=dlopen_egl", text)
+        self.assertNotIn("usage: angle-window-probe", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
