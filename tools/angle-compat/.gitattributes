@@ -1,0 +1,2 @@
+# Upstream patches preserve source whitespace literally.
+*.patch -whitespace

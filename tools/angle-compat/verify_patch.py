@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Validate the narrow ANGLE Vulkan/XCB visual-hint patch.
+
+No external code is downloaded. With --angle-root, also verify the diff
+applies to an exact ANGLE source tree without modifying that tree.
+"""
+import argparse
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PATCH = ROOT / "angle-chromium-6478-xcb-visual.patch"
+ALLOWED_FILES = {
+    "src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.h",
+    "src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp",
+}
+
+
+def verify_structure(content: str):
+    paths = set()
+    lines = content.splitlines()
+    for line in lines:
+        if line.startswith("diff --git "):
+            old, new = line.split()[2:]
+            assert old.startswith("a/") and new == f"b/{old[2:]}", line
+            paths.add(old[2:])
+    assert paths == ALLOWED_FILES, paths
+    assert content.count("diff --git ") == 2
+    assert "mRequestedVisualID(-1)" in content
+    assert "display->getAttributeMap()" in content
+    assert "attribMap.contains(EGL_X11_VISUAL_ID_ANGLE)" in content
+    assert "GetXcbVisualType(screen, visual)" in content
+    assert "+        config->surfaceType &= ~EGL_WINDOW_BIT;" in content
+    assert "+    config->nativeVisualID   = visual;" in content
+    # Preserve old root visual policy when no hint is specified.
+    assert "+                                      : screen->root_visual;" in content
+    # Never use global shader state, GPU features or unbounded scan here.
+    assert "vkQueue" not in content and "vkCmd" not in content
+    return sorted(paths)
+
+
+def verify_git_apply(angle_root: Path):
+    if not angle_root.is_dir():
+        raise SystemExit(f"No ANGLE checkout at {angle_root}")
+    for rel in ALLOWED_FILES:
+        if not (angle_root / rel).is_file():
+            raise SystemExit(f"Missing upstream file: {angle_root / rel}")
+    r = subprocess.run(
+        ["git", "apply", "--check", str(PATCH)],
+        cwd=angle_root, capture_output=True, text=True, timeout=20
+    )
+    if r.returncode:
+        raise SystemExit(f"Patch does not apply to {angle_root}:\n{r.stderr}")
+    print("PINNED_SOURCE_APPLY_OK")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--angle-root", type=Path, default=None,
+                        help="Optional ANGLE 6478 source checkout; checked only, not modified")
+    args = parser.parse_args()
+    content = PATCH.read_text()
+    print("PATCH_FILES", ", ".join(verify_structure(content)))
+    if args.angle_root:
+        verify_git_apply(args.angle_root.resolve())
+    print("PATCH_VALIDATION_OK")
+
+
+if __name__ == "__main__":
+    main()
