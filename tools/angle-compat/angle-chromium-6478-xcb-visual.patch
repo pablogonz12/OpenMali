@@ -1,12 +1,13 @@
 diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.h b/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.h
 --- a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.h
 +++ b/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.h
-@@ -47,6 +47,9 @@
+@@ -47,6 +47,10 @@
      // so rendering to windows is not supported, but rendering to pbuffers is still supported.
      // This mode is used in headless ozone testing.
      bool mHasXDisplay;
-+    // EGL_ANGLE_x11_visual is passed by Chromium at display creation.
-+    // -1 preserves the root-visual default for clients without a hint.
++    // Chromium can explicitly pass a negative invalid ID. Only absence of
++    // EGL_ANGLE_x11_visual permits falling back to the root visual.
++    bool mHasRequestedVisual;
 +    EGLint mRequestedVisualID;
  };
  
@@ -34,7 +35,7 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
              {
                  return visual_iter.data->_class;
              }
-@@ -42,11 +42,22 @@
+@@ -42,11 +42,24 @@
  }  // namespace
  
  DisplayVkXcb::DisplayVkXcb(const egl::DisplayState &state)
@@ -42,6 +43,7 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
 +    : DisplayVkLinux(state),
 +      mXcbConnection(nullptr),
 +      mHasXDisplay(false),
++      mHasRequestedVisual(false),
 +      mRequestedVisualID(-1)
  {}
  
@@ -51,14 +53,15 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
 +    // Unlike DisplayGLX, the Vulkan backend previously ignored the hint and
 +    // advertised only the screen's root visual (usually depth 24).
 +    const auto &attribMap = display->getAttributeMap();
-+    // Reset the hint on each initialization, including when the next caller
-+    // does not specify a visual on a reused EGL Display.
++    // Reset on every initialization, keeping presence distinct from the
++    // value: even an explicitly invalid -2 must never select root_visual.
++    mHasRequestedVisual = attribMap.contains(EGL_X11_VISUAL_ID_ANGLE);
 +    mRequestedVisualID = static_cast<EGLint>(attribMap.get(EGL_X11_VISUAL_ID_ANGLE, -1));
 +
      mHasXDisplay = !angle::GetEnvironmentVar("DISPLAY").empty();
      if (mHasXDisplay)
      {
-@@ -134,9 +145,21 @@
+@@ -134,9 +147,26 @@
      xcb_screen_t *screen = screenIterator.data;
      ASSERT(screen);
  
@@ -69,7 +72,12 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
 +    // compositor-backed ARGB32 X visual. Otherwise keep the root visual.
 +    // Verify the visual belongs to the server before advertising window
 +    // support: an invalid ID must not produce a bogus EGLConfig.
-+    const xcb_visualid_t visual = mRequestedVisualID >= 0
++    if (mHasRequestedVisual && mRequestedVisualID <= 0)
++    {
++        config->surfaceType &= ~EGL_WINDOW_BIT;
++        return;
++    }
++    const xcb_visualid_t visual = mHasRequestedVisual
 +                                      ? static_cast<xcb_visualid_t>(mRequestedVisualID)
 +                                      : screen->root_visual;
 +    const EGLint visualType = GetXcbVisualType(screen, visual);

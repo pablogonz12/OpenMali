@@ -23,6 +23,17 @@ static EGLint GetXcbVisualType(xcb_screen_t *screen, xcb_visualid_t requestedVis
     return EGL_NONE;
 }
 
+// Model the patch's visual-selection contract with the X server's real
+// visual table. This is not a substitute for compiling patched ANGLE.
+static EGLint SelectVisual(xcb_screen_t *screen, bool hintPresent, EGLint hintValue,
+                          xcb_visualid_t *selected)
+{
+    if (hintPresent && hintValue <= 0)
+        return EGL_NONE;
+    *selected = hintPresent ? static_cast<xcb_visualid_t>(hintValue) : screen->root_visual;
+    return GetXcbVisualType(screen, *selected);
+}
+
 int main()
 {
     int screen_id = 0;
@@ -80,10 +91,25 @@ int main()
         xcb_disconnect(connection);
         return 1;
     }
-    // An unsupported visual ID must not be advertised as window-compatible.
-    if (GetXcbVisualType(screen, XCB_NONE) != EGL_NONE)
+    // Absent hint always selects the root visual. Any explicit invalid
+    // value, including the negative IDs accepted by ANGLE's platform
+    // attribute validation, must disable window-config support.
+    xcb_visualid_t selected = XCB_NONE;
+    const bool fallbackOK =
+        SelectVisual(screen, false, -1, &selected) == rootType &&
+        selected == screen->root_visual;
+    const bool validARGB =
+        !argbVisual ||
+        (SelectVisual(screen, true, static_cast<EGLint>(argbVisual), &selected) != EGL_NONE &&
+         selected == argbVisual);
+    const bool invalidHintsRejected =
+        SelectVisual(screen, true, -2, &selected) == EGL_NONE &&
+        SelectVisual(screen, true, -1, &selected) == EGL_NONE &&
+        SelectVisual(screen, true, 0, &selected) == EGL_NONE &&
+        GetXcbVisualType(screen, XCB_NONE) == EGL_NONE;
+    if (!fallbackOK || !validARGB || !invalidHintsRejected)
     {
-        fputs("FAIL invalid XCB_NONE visual was accepted\n", stderr);
+        fputs("FAIL visual hint absence/presence/invalid contract\n", stderr);
         xcb_disconnect(connection);
         return 1;
     }

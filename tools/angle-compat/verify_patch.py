@@ -27,10 +27,14 @@ def verify_structure(content: str):
             paths.add(old[2:])
     assert paths == ALLOWED_FILES, paths
     assert content.count("diff --git ") == 2
+    assert "mHasRequestedVisual(false)" in content
     assert "mRequestedVisualID(-1)" in content
     assert "display->getAttributeMap()" in content
+    assert "mHasRequestedVisual = attribMap.contains(EGL_X11_VISUAL_ID_ANGLE);" in content
     assert "mRequestedVisualID = static_cast<EGLint>(attribMap.get(EGL_X11_VISUAL_ID_ANGLE, -1));" in content
     assert "GetXcbVisualType(screen, visual)" in content
+    assert "mHasRequestedVisual && mRequestedVisualID <= 0" in content
+    assert "const xcb_visualid_t visual = mHasRequestedVisual" in content
     assert "+        config->surfaceType &= ~EGL_WINDOW_BIT;" in content
     assert "+    config->nativeVisualID   = visual;" in content
     # Preserve old root visual policy when no hint is specified.
