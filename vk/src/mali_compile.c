@@ -616,7 +616,17 @@ do_compile(const struct mali_compile_opts *o, unsigned fau_reserved, unsigned pu
          nir_gather_clip_cull_distance_sizes_from_vars(nir);
          if (nir->info.clip_distance_array_size)
             NIR_PASS(_, nir, nir_merge_clip_cull_distance_vars);
-         clip_distances = nir->info.clip_distance_array_size;
+         /* SPIR-V's gl_PerVertex can declare gl_ClipDistance[1] even when
+          * this entry point never writes it (rot.vert is an example).
+          * nir_gather_clip_cull_distance_sizes_from_vars reports that
+          * declared size, not the active output interface. Forwarding it to
+          * the FS makes a plain pipeline appear to export a clip distance,
+          * and a pass-through GS incorrectly sees a mismatched interface.
+          * Retain the declared size only when the shader actually writes
+          * either clip-distance slot; outputs_written comes from gather_info. */
+         const uint64_t clip_written = BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0) |
+                                       BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST1);
+         clip_distances = (nir->info.outputs_written & clip_written) ? nir->info.clip_distance_array_size : 0;
          nir_foreach_shader_in_variable(var, nir)
             var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
          nir_assign_io_var_locations(nir, nir_var_shader_out);
