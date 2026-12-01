@@ -14,6 +14,7 @@
  * without -Dplatforms=x11), 1 = fail.
  *   --pixels  read the window back with xcb_get_image and require the clear colour (hardware only: the fake backend executes
  *             nothing, so its images stay zero).
+ *   --pres-support-argb  ask Vulkan about a non-root 32-bit TrueColor visual before any surface.
  * Without --direct the Vulkan loader is used (VK_DRIVER_FILES selects the ICD). */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_XCB_KHR
@@ -85,12 +86,28 @@ read_spv(const char *dir, const char *name, size_t *sz)
 
 #define IPFN(i, n) PFN_vk##n n = (PFN_vk##n)gipa(i, "vk" #n)
 
+/* Match Chromium's compositing visual by depth and RGB masks, not a phone-specific XID. */
+static xcb_visualid_t
+argb_visual(const xcb_screen_t *screen)
+{
+   for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(screen); d.rem; xcb_depth_next(&d)) {
+      if (d.data->depth != 32)
+         continue;
+      for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
+         if (v.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR && v.data->visual_id != screen->root_visual &&
+             v.data->red_mask == 0xff0000 && v.data->green_mask == 0x00ff00 && v.data->blue_mask == 0x0000ff)
+            return v.data->visual_id;
+      }
+   }
+   return XCB_NONE;
+}
+
 /* --pres-support: vkGetPhysicalDeviceXcbPresentationSupportKHR *before* any surface exists, which Vulkan allows and
  * zink's kopper path does. On a server without DRI3 the driver has to make the software decision inside that query
  * (wsi_common_x11.c:646 gates it on wsi_device->sw); if it only decides on a later surface query the answer here is
  * FALSE and the client gives up before it ever asks about a surface (CR #323 T6). Exit 0 = TRUE, 1 = FALSE, 77 = skip. */
 static int
-pres_support_first(void)
+pres_support_first(bool argb)
 {
    int scr;
    xcb_connection_t *c = xcb_connect(NULL, &scr);
@@ -138,8 +155,16 @@ pres_support_first(void)
    for (int i = 0; i < scr; i++) xcb_screen_next(&sit);
    xcb_screen_t *s = sit.data;
    REQ(s, "no X screen");
-   VkBool32 sup = GetPhysicalDeviceXcbPresentationSupportKHR(pd, fam, c, s->root_visual);
-   printf("x11 presentation support before any surface: %s\n", sup ? "TRUE" : "FALSE");
+   xcb_visualid_t visual = argb ? argb_visual(s) : s->root_visual;
+   if (visual == XCB_NONE) {
+      DestroyInstance(inst, NULL);
+      xcb_disconnect(c);
+      printf("skipped: no non-root ARGB32 X11 visual\n");
+      return 77;
+   }
+   VkBool32 sup = GetPhysicalDeviceXcbPresentationSupportKHR(pd, fam, c, visual);
+   printf("x11 %s visual 0x%x presentation support before any surface: %s\n",
+          argb ? "ARGB32" : "root", visual, sup ? "TRUE" : "FALSE");
    DestroyInstance(inst, NULL);
    xcb_disconnect(c);
    return sup ? 0 : 1;
@@ -701,6 +726,7 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--caps2")) caps2 = 1;
       else if (!strcmp(argv[i], "--two-conns")) twoconn = 1;
       else if (!strcmp(argv[i], "--pres-support")) pressup = 1;
+      else if (!strcmp(argv[i], "--pres-support-argb")) pressup = 2;
       else if (!strcmp(argv[i], "--spv-dir") && i + 1 < argc) spv_dir = argv[++i];
       else if (!strcmp(argv[i], "--expect-name") && i + 1 < argc) expect = argv[++i];
       else if (!strcmp(argv[i], "--present-ids")) present_ids = 1;
@@ -708,7 +734,7 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--shm-alive-ms") && i + 1 < argc) shm_alive_ms = atoi(argv[++i]);   /* hold the chain open */
       else if (!strcmp(argv[i], "--shm-gate-hold") && i + 1 < argc) shm_gate_hold = atoi(argv[++i]);   /* xwsi-shm-gate.sh */
       else { fprintf(stderr, "usage: t_vk_xcb [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
-                            "[--size WxH] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
+                            "[--size WxH] [--wl-after-x11] [--pres-support|--pres-support-argb] [--spv-dir d] [--expect-name s] "
                             "[--present-ids] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
    }
 
@@ -717,7 +743,7 @@ main(int argc, char **argv)
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, direct ? "vk_icdGetInstanceProcAddr" : "vkGetInstanceProcAddr");
    REQ(gipa, "no GetInstanceProcAddr");
    if (pressup)
-      return pres_support_first();
+      return pres_support_first(pressup == 2);
    if (caps2)
       return caps2_check();
    if (twoconn)
