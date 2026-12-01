@@ -34,7 +34,7 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
              {
                  return visual_iter.data->_class;
              }
-@@ -42,11 +42,23 @@
+@@ -42,11 +42,22 @@
  }  // namespace
  
  DisplayVkXcb::DisplayVkXcb(const egl::DisplayState &state)
@@ -51,15 +51,14 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
 +    // Unlike DisplayGLX, the Vulkan backend previously ignored the hint and
 +    // advertised only the screen's root visual (usually depth 24).
 +    const auto &attribMap = display->getAttributeMap();
-+    if (attribMap.contains(EGL_X11_VISUAL_ID_ANGLE))
-+    {
-+        mRequestedVisualID = static_cast<EGLint>(attribMap.get(EGL_X11_VISUAL_ID_ANGLE, -1));
-+    }
++    // Reset the hint on each initialization, including when the next caller
++    // does not specify a visual on a reused EGL Display.
++    mRequestedVisualID = static_cast<EGLint>(attribMap.get(EGL_X11_VISUAL_ID_ANGLE, -1));
 +
      mHasXDisplay = !angle::GetEnvironmentVar("DISPLAY").empty();
      if (mHasXDisplay)
      {
-@@ -134,9 +146,21 @@
+@@ -134,9 +145,21 @@
      xcb_screen_t *screen = screenIterator.data;
      ASSERT(screen);
  

@@ -29,7 +29,7 @@ def verify_structure(content: str):
     assert content.count("diff --git ") == 2
     assert "mRequestedVisualID(-1)" in content
     assert "display->getAttributeMap()" in content
-    assert "attribMap.contains(EGL_X11_VISUAL_ID_ANGLE)" in content
+    assert "mRequestedVisualID = static_cast<EGLint>(attribMap.get(EGL_X11_VISUAL_ID_ANGLE, -1));" in content
     assert "GetXcbVisualType(screen, visual)" in content
     assert "+        config->surfaceType &= ~EGL_WINDOW_BIT;" in content
     assert "+    config->nativeVisualID   = visual;" in content
