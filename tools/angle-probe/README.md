@@ -124,3 +124,37 @@ cannot provide the requested attributes.
 - Exit codes are 0 for the requested stage completing, 1 for failure, 2
   for a passing single-context readback with an unrecognized backend, and
   64 for usage. Dual mode treats an unrecognized backend as a failure.
+
+## X11 window-surface diagnostic
+
+`angle-window-probe` is intentionally separate from the original pbuffer probe.
+It creates a 64x64 X11 window, requests the exact RGBA8, GLES3,
+`EGL_WINDOW_BIT | EGL_PBUFFER_BIT` config Chromium 126 asks for, and prints
+the EGL config's native visual, surface mask, and the X server root visual.
+It then attempts `eglCreateWindowSurface`, draws solid green, verifies the
+pixel readback and calls `eglSwapBuffers`. EGL KHR_debug messages are bounded
+to the first 12 events. The window and contexts are destroyed on all paths.
+A failure is returned with the first failing stage, not silently downgraded.
+
+On the host: `make all test`. A cross build uses the AArch64 glibc sysroot:
+
+```sh
+BRIDGE_SYSROOT="$HOME/Projects/mali-gaming/panvk-build/sysroot" \
+  make cross CROSS_CC="$HOME/Projects/mali-gaming/droidtest/tools/cc-aarch64-glibc"
+file out/angle-window-probe-aarch64
+```
+
+In a **guarded** DroidDeck `smoke` session using the unchanged Steam ANGLE
+libraries, invoke the guest tool with:
+
+```text
+--egl /root/.local/share/Steam/steamrtarm64/libEGL.so
+--gles /root/.local/share/Steam/steamrtarm64/libGLESv2.so
+--backend vulkan --es 3
+```
+
+Repeat with `--backend opengl` as a control. This tool does not diagnose
+Steam's complete compositor or verify physical FPS; it only identifies EGL
+window creation, native-visual compatibility, and minimal rendering failures.
+The guest must already have an X11 `DISPLAY` and working Xauthority, so
+`failed=XOpenDisplay` is an environment failure, not a Vulkan result.
