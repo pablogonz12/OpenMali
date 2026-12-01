@@ -160,6 +160,11 @@ main(int argc, char **argv)
    CHECK(L->maxComputeSharedMemorySize == 32768, "shared mem");
    CHECK(L->maxSamplerAnisotropy <= 16.0f && L->maxViewports >= 1 && L->maxViewports <= 16, "aniso/viewports");
    CHECK(L->maxFragmentOutputAttachments <= 8 && L->maxVertexInputAttributes >= 16 && L->maxVertexInputBindings >= 16, "vertex/frag");
+   /* ANGLE Vulkan reserves four vertex output components with TF and no
+    * depth-clip-control. PanVK on the same Mali hardware exposes 128.
+    * This must be enough to retain the GLES3 minimum after reservation. */
+   CHECK(L->maxVertexOutputComponents == 128 && L->maxFragmentInputComponents == 128,
+         "Valhall varying limits must match the PanVK-on-Mali ceiling (128)");
    CHECK(L->maxPerStageDescriptorSamplers >= 16 && L->maxPerStageDescriptorSampledImages >= 16, "per-stage minimums");
    CHECK(L->timestampPeriod > 0.0f, "timestampPeriod");
    CHECK(L->maxClipDistances >= 8 && L->maxCombinedClipAndCullDistances >= L->maxClipDistances, "clip distance limits (shaderClipDistance on: min 8)");
