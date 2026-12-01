@@ -2,7 +2,7 @@
 /* M12/M13 test: meta copies/blits/clears/resolve, events, timestamps through the ICD. Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_meta --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts|interleave]
+ *   t_vk_meta --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts|interleave] [--destroy-a-first]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -310,6 +310,30 @@ case_interleave(const struct dev_ctx *a, const struct dev_ctx *b)
    rm_pass(&pa);
    fprintf(stderr, "interleave: done\n");
    report("interleave", "pixels: fake backend");
+   return 1;
+}
+
+static void
+destroy_ctx(const struct dev_ctx *ctx)
+{
+   use_ctx(ctx);
+   DeviceWaitIdle(dev);
+   DestroyFence(dev, fence, NULL);
+   DestroyCommandPool(dev, pool, NULL);
+   DestroyDevice(dev, NULL);
+}
+
+static int
+case_survivor(void)
+{
+   struct pass_objs pass = {0};
+   TRY(mk_pass(&pass));
+   VkCommandBuffer cb = rec_pass(&pass, "survivor", 0xc0c0c0c0u);
+   CHECK(cb, "record survivor");
+   fprintf(stderr, "interleave: submit survivor\n");
+   TRY(submit_recorded(cb));
+   rm_pass(&pass);
+   fprintf(stderr, "interleave: done\n");
    return 1;
 }
 
@@ -1218,11 +1242,13 @@ int
 main(int argc, char **argv)
 {
    const char *icd = NULL;
+   bool destroy_a_first = false;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
       else if (!strcmp(argv[i], "--loop") && i + 1 < argc) g_loop = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--destroy-a-first")) destroy_a_first = true;
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
-      else { fprintf(stderr, "usage: t_vk_meta --direct icd.so [--loop N] [--only case]\n"); return 2; }
+      else { fprintf(stderr, "usage: t_vk_meta --direct icd.so [--loop N] [--only case] [--destroy-a-first]\n"); return 2; }
    }
    if (!icd) { fprintf(stderr, "--direct required\n"); return 2; }
    const char *be = getenv("MALI_BACKEND");
@@ -1291,12 +1317,10 @@ main(int argc, char **argv)
          return 1;
       }
       ok = case_interleave(&a, &b);
-      use_ctx(&b);
-      DeviceWaitIdle(dev);
-      DestroyFence(dev, fence, NULL);
-      DestroyCommandPool(dev, pool, NULL);
-      DestroyDevice(dev, NULL);
-      use_ctx(&a);
+      destroy_ctx(destroy_a_first ? &a : &b);
+      use_ctx(destroy_a_first ? &b : &a);
+      if (ok)
+         ok = case_survivor();
    }
    if (CASE_ON("buf")) ok &= case_buf();
    if (ok && CASE_ON("fill")) ok &= case_fill();
