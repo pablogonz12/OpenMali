@@ -124,3 +124,95 @@ cannot provide the requested attributes.
 - Exit codes are 0 for the requested stage completing, 1 for failure, 2
   for a passing single-context readback with an unrecognized backend, and
   64 for usage. Dual mode treats an unrecognized backend as a failure.
+
+## X11 window-surface diagnostic
+
+`angle-window-probe` is intentionally separate from the original pbuffer probe.
+It creates a 64x64 X11 window, requests the exact RGBA8, GLES3,
+`EGL_WINDOW_BIT | EGL_PBUFFER_BIT` config Chromium 126 asks for, and prints
+the EGL config's native visual, surface mask, and the X server root visual.
+It records the X11 compositor owner and enumerates every matching EGL
+config to count how many advertise the native visual Chromium chooses.
+A zero match reproduces Chromium's config-selection failure even if direct
+`eglCreateWindowSurface` can render with a different config.
+By default it creates a root-visual window, with `--argb-window` it creates
+a depth-32 ARGB window to separately exercise that native-window variant.
+`--chromium-display-attrs` also passes Chromium 126's
+`EGL_X11_VISUAL_ID_ANGLE` and X11-native-platform attributes to
+`eglGetPlatformDisplayEXT`; use both flags to reproduce the actual
+Chromium selection policy rather than the platform-default variant.
+It then attempts `eglCreateWindowSurface`, draws solid green, verifies the
+pixel readback and calls `eglSwapBuffers`. EGL KHR_debug messages are bounded
+to the first 12 events. The window and contexts are destroyed on all paths.
+A failure is returned with the first failing stage, not silently downgraded.
+
+On the host: `make all test`. A cross build uses the AArch64 glibc sysroot:
+
+```sh
+BRIDGE_SYSROOT="$HOME/Projects/mali-gaming/panvk-build/sysroot" \
+  make cross CROSS_CC="$HOME/Projects/mali-gaming/droidtest/tools/cc-aarch64-glibc"
+file out/angle-window-probe-aarch64
+```
+
+In a **guarded** DroidDeck `smoke` session using the unchanged Steam ANGLE
+libraries, invoke the guest tool with:
+
+```text
+--egl /root/.local/share/Steam/steamrtarm64/libEGL.so
+--gles /root/.local/share/Steam/steamrtarm64/libGLESv2.so
+--backend vulkan --es 3
+```
+
+Repeat with `--backend opengl` as a control. This tool does not diagnose
+Steam's complete compositor or verify physical FPS; it only identifies EGL
+window creation, native-visual compatibility, and minimal rendering failures.
+The guest must already have an X11 `DISPLAY` and working Xauthority, so
+`failed=XOpenDisplay` is an environment failure, not a Vulkan result.
+
+## Hardware evidence (2026-12-01)
+
+Guarded DroidDeck 0.7.11 tests used the stock Steam ANGLE 126 EGL/GLES
+libraries and the test-only combined OpenMali glibc-WSI driver
+`lane/angle-vulkan-combo-1201@8df52432` (ARM64 SHA256
+`73100adffd88f89e18ae131d49dd3ba00abed661d4b647af5eaa746d2eef31fb`).
+
+On **CMF (Mali-G615)** and **X4 (Mali-G610)**, the active X11
+compositing manager owned `_NET_WM_CM_S0` and Chromium's
+`ChooseVisualForWindow(true)` selected the depth-32 ARGB visual `0x64`
+(decimal 100). The X server's root visual was `0x34` (decimal 52).
+All **10 GLES3 RGBA8 window/pbuffer EGL configs** in ANGLE Vulkan reported
+`EGL_NATIVE_VISUAL_ID=0x34`, so the count matching Chromium's `0x64`
+was **zero**. On CMF the same mismatch remained when the probe provided
+Chromium 126's exact `EGL_X11_VISUAL_ID_ANGLE` and
+`EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE=X11` attributes.
+
+A separate call to `eglCreateWindowSurface` on a real depth-32 ARGB
+window, using a valid root-visual EGLConfig, **succeeded** on both GPUs.
+A GLES3 context read back green `(0,255,0,255)` and
+`eglSwapBuffers` returned EGL_SUCCESS. Thus the test does not
+demonstrate a driver XCB WSI rendering fault. The evidence instead
+isolates the EGLConfig selection failure to the ANGLE/Chromium visual
+compatibility path, which precedes successful on-screen rendering.
+
+Exact source points in Chromium/ANGLE branch 126 / 6478:
+
+- Chromium `ui/gl/gl_surface_egl_x11.cc::GetNativeVisualID()` requests
+  `ChooseVisualForWindow(true)`.
+- Chromium `ui/base/x/x11_gl_egl_utility.cc::GetPlatformExtraDisplayAttribs()`
+  passes that visual as `EGL_X11_VISUAL_ID_ANGLE`.
+- ANGLE `src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp`
+  `checkConfigSupport()` currently assigns `screen->root_visual` to
+  the EGL config, regardless of the active ARGB visual.
+
+The needed upstream fix must validate and select compatible EGLConfig
+native visuals for actual X11 windows, including transparent ARGB
+windows under a compositor, without regressing opaque/root windows.
+Chromium's selected native visual should have a matching Vulkan EGL
+config and a working window-surface/readback/swap test.
+
+The **X8** reproduction was not run on this round: the guard refused
+because the owner was using Reddit with the screen awake. Its temporary
+offline preference was restored, and no Steam session was started.
+
+These are correctness diagnostics. Steam's full Chromium compositor
+still runs in software fallback; they do not establish 120 FPS.
