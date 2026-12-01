@@ -56,6 +56,10 @@ int main(int argc, char **argv)
     void *egl_lib = NULL, *gles_lib = NULL;
     Display *xdisplay = NULL;
     Window window = 0;
+    Colormap colormap = 0;
+    Visual *argb_visual = NULL;
+    int argb_depth = 0;
+    int argb_window = 0;
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
@@ -91,6 +95,8 @@ int main(int argc, char **argv)
             backend = argv[i];
         else if (!strcmp(argv[i], "--es") && ++i < argc)
             es_version = atoi(argv[i]);
+        else if (!strcmp(argv[i], "--argb-window"))
+            argb_window = 1;
         else
             goto usage;
     }
@@ -130,12 +136,52 @@ int main(int argc, char **argv)
     if (!xdisplay) { puts("failed=XOpenDisplay"); goto out; }
     int screen = DefaultScreen(xdisplay);
     Visual *visual = DefaultVisual(xdisplay, screen);
+    VisualID root_visual = XVisualIDFromVisual(visual);
     printf("x_root_visual=0x%lx\nx_root_depth=%d\n",
-           XVisualIDFromVisual(visual), DefaultDepth(xdisplay, screen));
-    window = XCreateSimpleWindow(xdisplay, RootWindow(xdisplay, screen),
-                                 20, 20, 64, 64, 0, 0, 0);
-    if (!window) { puts("failed=XCreateSimpleWindow"); goto out; }
-    printf("x_window=0x%lx\n", window);
+           root_visual, DefaultDepth(xdisplay, screen));
+    char cm_selection[32];
+    snprintf(cm_selection, sizeof(cm_selection), "_NET_WM_CM_S%d", screen);
+    Atom cm_atom = XInternAtom(xdisplay, cm_selection, False);
+    Window compositor_owner = XGetSelectionOwner(xdisplay, cm_atom);
+    printf("x_compositor_owner=0x%lx\n", compositor_owner);
+
+    XVisualInfo criteria = {.screen = screen};
+    int n_visuals = 0;
+    XVisualInfo *infos = XGetVisualInfo(xdisplay, VisualScreenMask, &criteria,
+                                      &n_visuals);
+    VisualID argb_id = 0;
+    for (int i = 0; i < n_visuals; ++i) {
+        if (infos[i].depth == 32 &&
+            infos[i].red_mask == 0xff0000ul &&
+            infos[i].green_mask == 0x00ff00ul &&
+            infos[i].blue_mask == 0x0000fful) {
+            argb_visual = infos[i].visual;
+            argb_depth = infos[i].depth;
+            argb_id = infos[i].visualid;
+            break;
+        }
+    }
+    if (infos)
+        XFree(infos);
+    printf("x_argb32_visual=0x%lx\n", argb_id);
+    printf("x_chromium_expected_visual=0x%lx\n",
+           compositor_owner && argb_id ? argb_id : root_visual);
+    if (argb_window) {
+        if (!argb_visual) { puts("failed=missing_argb32_visual"); goto out; }
+        colormap = XCreateColormap(xdisplay, RootWindow(xdisplay, screen),
+                                   argb_visual, AllocNone);
+        if (!colormap) { puts("failed=XCreateColormap"); goto out; }
+        XSetWindowAttributes attrs = {.colormap = colormap, .border_pixel = 0};
+        window = XCreateWindow(xdisplay, RootWindow(xdisplay, screen),
+                               20, 20, 64, 64, 0, argb_depth, InputOutput,
+                               argb_visual, CWColormap | CWBorderPixel, &attrs);
+    } else {
+        window = XCreateSimpleWindow(xdisplay, RootWindow(xdisplay, screen),
+                                     20, 20, 64, 64, 0, 0, 0);
+    }
+    if (!window) { puts("failed=XCreateWindow"); goto out; }
+    printf("x_window_visual=0x%lx\nx_window=0x%lx\n",
+           argb_window ? argb_id : root_visual, window);
     XMapWindow(xdisplay, window);
     XSync(xdisplay, False);
 
@@ -243,7 +289,7 @@ int main(int argc, char **argv)
 
 usage:
     fputs("usage: angle-window-probe --egl FILE --gles FILE "
-          "[--backend vulkan|opengl] [--es 2|3]\n", stderr);
+          "[--backend vulkan|opengl] [--es 2|3] [--argb-window]\n", stderr);
     return 64;
 out:
     if (context != EGL_NO_CONTEXT && make_current)
@@ -258,6 +304,8 @@ out:
         debug_control(NULL, NULL);
     if (window && xdisplay)
         XDestroyWindow(xdisplay, window);
+    if (colormap && xdisplay)
+        XFreeColormap(xdisplay, colormap);
     if (xdisplay)
         XCloseDisplay(xdisplay);
     if (gles_lib)
