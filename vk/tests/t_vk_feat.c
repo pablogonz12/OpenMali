@@ -2,7 +2,7 @@
 /* R4-B2: behaviour tests for the DXVK-required core features, one test per feature (the honesty rule: a feature is advertised only
  * with a passing test here or in t_vk_draw). Loader-free like t_vk_draw. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
+ *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|immcopy|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
  *
  * A case whose feature is not advertised prints "skipped" (so it can be run against the driver before the bit is flipped:
  * the flip is made, the test run, and reverted if it fails). Pixels are checked only on hardware (fake backend renders nothing).
@@ -837,6 +837,87 @@ test_aniso(void)
    CHECK(near(a, 0, 255, 0, 255, 8), "no anisotropy: %u,%u,%u,%u expected mip 1 (green)", a[0], a[1], a[2], a[3]);
    CHECK(near(b, 255, 0, 0, 255, 8), "anisotropy 16: %u,%u,%u,%u expected mip 0 (red)", b[0], b[1], b[2], b[3]);
    printf("{\"test\":\"aniso\",\"off\":[%u,%u,%u,%u],\"on\":[%u,%u,%u,%u],\"ok\":true}\n", a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+   return 1;
+}
+
+/* A descriptor copy into an immutable combined-image binding must keep its sampler. The source repeats, while
+ * the destination clamps: u=-0.375 selects blue with REPEAT and red with CLAMP_TO_EDGE. Read back both controls
+ * and the copied result so a missing draw or a skipped image copy cannot pass. Explicit-only to keep goldens stable. */
+static int
+test_immcopy(void)
+{
+   struct tgt t;
+   if (!tgt_create(&t)) return 0;
+   static const uint8_t texel[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}};
+   VkBufferImageCopy reg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 1, 1}};
+   VkImageCreateInfo ici = img2d(VK_FORMAT_R8G8B8A8_UNORM, 4, 1, 1, 1, 0);
+   VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
+                             .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                             .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                             .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT, .maxLod = 0.25f};
+   struct tex src, dst = {0};
+   if (!tex_create(&t, &src, &ici, VK_IMAGE_VIEW_TYPE_2D, 1, texel, sizeof texel, &reg, 1, &si)) return 0;
+   si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+   CHECK(CreateSampler(dev, &si, NULL, &dst.smp) == VK_SUCCESS, "immutable sampler");
+   VkDescriptorSetLayoutBinding lb = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .pImmutableSamplers = &dst.smp};
+   VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                        .bindingCount = 1, .pBindings = &lb};
+   CHECK(CreateDescriptorSetLayout(dev, &li, NULL, &dst.dsl) == VK_SUCCESS, "immutable layout");
+   VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+   VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                    .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
+   CHECK(CreateDescriptorPool(dev, &pi, NULL, &dst.pool) == VK_SUCCESS, "immutable pool");
+   VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                     .descriptorPool = dst.pool, .descriptorSetCount = 1, .pSetLayouts = &dst.dsl};
+   CHECK(AllocateDescriptorSets(dev, &ai, &dst.set) == VK_SUCCESS, "immutable set");
+   uint8_t repeat[4] = {0}, copied[4] = {0}, direct[4] = {0}, inside[4] = {0};
+   const float outside_uv[4] = {0, 0, -0.375f, 0.5f}, inside_uv[4] = {0, 0, 0.625f, 0.5f};
+   int ok = quad_draw(&t, &src, "tex.frag.spv", outside_uv);
+   if (ok && !g_fake) memcpy(repeat, pix(&t, 128, 128), 4);
+   /* The destination image has never been written: its first draw must use the copied image. */
+   VkCopyDescriptorSet copy = {.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = src.set,
+                               .dstSet = dst.set, .descriptorCount = 1};
+   if (ok) {
+      UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+      ok = quad_draw(&t, &dst, "tex.frag.spv", outside_uv);
+      if (ok && !g_fake) memcpy(copied, pix(&t, 128, 128), 4);
+   }
+   if (ok) {
+      ok = quad_draw(&t, &dst, "tex.frag.spv", inside_uv);
+      if (ok && !g_fake) memcpy(inside, pix(&t, 128, 128), 4);
+   }
+   /* Reallocate the destination so the direct-write control starts with a fresh immutable sampler, even on the buggy driver. */
+   DestroyDescriptorPool(dev, dst.pool, NULL);
+   dst.pool = VK_NULL_HANDLE;
+   CHECK(CreateDescriptorPool(dev, &pi, NULL, &dst.pool) == VK_SUCCESS, "direct control pool");
+   ai.descriptorPool = dst.pool;
+   CHECK(AllocateDescriptorSets(dev, &ai, &dst.set) == VK_SUCCESS, "direct control set");
+   VkDescriptorImageInfo ii = {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dst.set,
+                                 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+   if (ok) {
+      UpdateDescriptorSets(dev, 1, &write, 0, NULL);
+      ok = quad_draw(&t, &dst, "tex.frag.spv", outside_uv);
+      if (ok && !g_fake) memcpy(direct, pix(&t, 128, 128), 4);
+   }
+   tex_destroy(&dst);
+   tex_destroy(&src);
+   tgt_destroy(&t);
+   if (!ok) return 0;
+   if (g_fake) {
+      printf("{\"test\":\"immcopy\",\"skipped\":\"pixels: fake backend (copy and draws ran)\",\"ok\":true}\n");
+      return 1;
+   }
+   printf("{\"test\":\"immcopy_pixels\",\"repeat\":[%u,%u,%u,%u],\"copied\":[%u,%u,%u,%u],"
+          "\"direct\":[%u,%u,%u,%u],\"inside\":[%u,%u,%u,%u]}\n",
+          repeat[0], repeat[1], repeat[2], repeat[3], copied[0], copied[1], copied[2], copied[3],
+          direct[0], direct[1], direct[2], direct[3], inside[0], inside[1], inside[2], inside[3]);
+   CHECK(near(repeat, 0, 0, 255, 255, 8), "repeat control must sample blue");
+   CHECK(near(direct, 255, 0, 0, 255, 8), "immutable direct-write control must sample red");
+   CHECK(near(inside, 0, 0, 255, 255, 8), "copied image must sample blue inside");
+   CHECK(near(copied, 255, 0, 0, 255, 8), "copy must keep the destination immutable clamp sampler (red)");
+   printf("{\"test\":\"immcopy\",\"ok\":true}\n");
    return 1;
 }
 
@@ -4212,6 +4293,7 @@ main(int argc, char **argv)
    if (ok && CASE_ON("idx32")) ok &= test_idx32();
    if (ok && CASE_ON("aniso")) ok &= test_aniso();
    if (ok && CASE_ON("mirror")) ok &= test_mirror();
+   if (ok && g_only && CASE_ON("immcopy")) ok &= test_immcopy();
    if (ok && CASE_ON("cbc")) ok &= test_cbc();
    if (ok && CASE_ON("divisor")) ok &= test_divisor();
    if (ok && g_only && CASE_ON("inst_divisor")) ok &= test_inst_divisor();
