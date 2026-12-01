@@ -1916,8 +1916,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk);
    if (!g_hw_set)
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   uint64_t *all = NULL;
-   unsigned nall = 0, capall = 0, counted = 0;
+   struct mali_cs_buffer all = {0};
+   unsigned counted = 0;
    VkResult res = VK_SUCCESS;
    if (g_hw.job_begin)
       g_hw.job_begin(g_hw.user);   /* once per command buffer: all its frames form one submission */
@@ -1952,14 +1952,14 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          /* CPU-read indirect args and polygon-mode index contents: every earlier frame (also those of this command buffer) must have retired.
           * A GPU-read indirect draw is NOT in this set: the command stream loads it after the producing job, so a drain here would serialize
           * exactly the GPU-driven case this exists for. */
-         if (nall) {
+         if (all.count) {
             kb_wmb();
-            if (g_hw.submit_multi(g_hw.user, all, nall, counted)) {
+            if (g_hw.submit_multi(g_hw.user, all.words, all.count, counted)) {
                if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: indirect drain submit_multi failed\n");
                res = VK_ERROR_DEVICE_LOST;
                break;
             }
-            nall = counted = 0;
+            all.count = counted = 0;
          }
          g_hw.drain(g_hw.user);
          if (getenv("MALI_PIPE_DBG"))
@@ -1978,10 +1978,9 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          break;
       }
       PROF_END(indirect, pt);
-      uint64_t *cs = NULL;
-      unsigned n = 0;
+      unsigned previous_count = all.count;
       pt = PROF_START();
-      int rc = mali_frame_build(&g_hw, &fr, &cs, &n);
+      int rc = mali_frame_append(&g_hw, &fr, &all);
       if (fr.nops) { PROF_END(ops, pt); }
       else if (fr.compute) { PROF_END(compute, pt); }
       else { PROF_END(graphics, pt); }
@@ -1994,6 +1993,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
                     i, cmd->nframes, rc, cmd->frames[i].ndraws, cmd->frames[i].nops);
          if (rc == -ENOMEM)
             res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         else if (rc == MALI_FRAME_APPEND_HOST_OOM || rc == -EOVERFLOW)
+            res = VK_ERROR_OUT_OF_HOST_MEMORY;
          else if (rc == -ENOTSUP || rc == -EINVAL)
             res = VK_ERROR_FEATURE_NOT_PRESENT;
          else {
@@ -2002,12 +2003,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          }
          break;
       }
-      if (!n) {
-         /* MALI_SOFT=1: the frame was rendered on the CPU inside mali_frame_build and produced no words. Appending
-          * nothing to nothing would memcpy() to a NULL destination; there is nothing for submit_multi() to do. */
-         free(cs);
-         continue;
-      }
+      if (all.count == previous_count)
+         continue;   /* software rasterization emits no GPU work */
       /* One RUN_FRAGMENT is emitted for each successful graphics frame.
        * These dimensions are the raw fragment bbox in emit_fragment, not the
        * tile-aligned FBD bounds. Compute meta jobs are deliberately excluded. */
@@ -2038,21 +2035,13 @@ mali_cmd_submit(struct vk_command_buffer *vk)
             p->pixel_fb_w = fr.width; p->pixel_fb_h = fr.height;
          }
       }
-      if (nall + n > capall) {
-         capall = (nall + n) * 2;
-         all = realloc(all, capall * sizeof *all);
-         if (!all) { free(cs); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-      }
-      memcpy(all + nall, cs, n * sizeof *all);
-      nall += n;
       counted++;
-      free(cs);
       PROF_END(concat, pt);
    }
    pt = PROF_START();
-   if (res == VK_SUCCESS && nall) {
+   if (res == VK_SUCCESS && all.count) {
       kb_wmb();
-      int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
+      int rc = g_hw.submit_multi(g_hw.user, all.words, all.count, counted);
       if (rc) {
          if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: final submit_multi failed: %d\n", rc);
          res = VK_ERROR_DEVICE_LOST;
@@ -2060,7 +2049,7 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    } else if (res != VK_SUCCESS && counted) {
       /* frames of this command buffer were built (arena consumed) but never submitted: nothing to retire */
    }
-   free(all);
+   free(all.words);
    PROF_END(submit, pt);
    return res;
 }

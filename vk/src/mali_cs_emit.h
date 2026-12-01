@@ -315,8 +315,25 @@ void *mali_frame_blk(struct mali_frame *f, size_t n);                       /* z
 void mali_draw_expand(struct mali_draw *x, const struct mali_rec *r);
 void mali_frame_finish(struct mali_frame *f);                               /* frees the draw list */
 
+/* Zero-initialize before first use. Set count to zero to reuse the allocation
+ * and free(words) when finished. On error the existing words and count are
+ * preserved, but words and capacity may change. Descriptor arena allocations
+ * and backend side effects follow the same rules as mali_frame_build. */
+struct mali_cs_buffer {
+   uint64_t *words;
+   unsigned count, capacity;
+};
+
+/* Internal result outside the negative errno range. */
+enum { MALI_FRAME_APPEND_HOST_OOM = -4096 };
+/* Host command-stream allocation returns MALI_FRAME_APPEND_HOST_OOM.
+ * Descriptor arena exhaustion returns -ENOMEM and stream size overflow
+ * returns -EOVERFLOW. Other errors match mali_frame_build. */
+int mali_frame_append(const struct mali_hw *hw, const struct mali_frame *f, struct mali_cs_buffer *buf);
+
 /* Allocates + fills the descriptors via hw->alloc and returns the CS in a malloc'd array (caller frees). 0 or -errno:
- * -ENOMEM (arena full), -ENOTSUP (indexed draw, unsupported format), -EINVAL (no colour attachment, bad shader). */
+ * -ENOMEM (arena full or host allocation failed), -ENOTSUP (indexed draw, unsupported format),
+ * -EINVAL (no colour attachment, bad shader). */
 int mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **cs, unsigned *ninstr);
 /* job_begin + build + write barrier + hw->submit. */
 int mali_frame_submit(const struct mali_hw *hw, const struct mali_frame *f);
