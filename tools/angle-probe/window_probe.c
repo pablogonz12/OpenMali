@@ -59,7 +59,7 @@ int main(int argc, char **argv)
     Colormap colormap = 0;
     Visual *argb_visual = NULL;
     int argb_depth = 0;
-    int argb_window = 0;
+    int argb_window = 0, chromium_display_attrs = 0;
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
@@ -97,6 +97,8 @@ int main(int argc, char **argv)
             es_version = atoi(argv[i]);
         else if (!strcmp(argv[i], "--argb-window"))
             argb_window = 1;
+        else if (!strcmp(argv[i], "--chromium-display-attrs"))
+            chromium_display_attrs = 1;
         else
             goto usage;
     }
@@ -189,13 +191,23 @@ int main(int argc, char **argv)
     PFNEGLGETPLATFORMDISPLAYEXTPROC platform =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)get_proc("eglGetPlatformDisplayEXT");
     if (!platform) { puts("failed=no_platform_display"); goto out; }
-    EGLint attrs[] = {
+    EGLint attrs[9] = {
         EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         !strcmp(backend, "vulkan") ? EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE :
                                      EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE,
         EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE,
         EGL_NONE
     };
+    if (chromium_display_attrs) {
+        /* Exact Chromium 126 ui/base/x/x11_gl_egl_utility.cc attributes,
+         * including the requested ARGB visual and X11 native platform. */
+        attrs[4] = 0x33A3;  /* EGL_X11_VISUAL_ID_ANGLE */
+        attrs[5] = (EGLint)chromium_visual;
+        attrs[6] = 0x348F;  /* EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE */
+        attrs[7] = 0x31D5;  /* EGL_PLATFORM_X11_EXT */
+        attrs[8] = EGL_NONE;
+    }
+    printf("chromium_display_attrs=%d\n", chromium_display_attrs);
     display = platform(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, attrs);
     egl_status("eglGetPlatformDisplayEXT");
     if (display == EGL_NO_DISPLAY) { puts("failed=eglGetPlatformDisplayEXT"); goto out; }
@@ -313,7 +325,8 @@ int main(int argc, char **argv)
 
 usage:
     fputs("usage: angle-window-probe --egl FILE --gles FILE "
-          "[--backend vulkan|opengl] [--es 2|3] [--argb-window]\n", stderr);
+          "[--backend vulkan|opengl] [--es 2|3] [--argb-window]"
+          " [--chromium-display-attrs]\n", stderr);
     return 64;
 out:
     if (context != EGL_NO_CONTEXT && make_current)

@@ -137,6 +137,10 @@ A zero match reproduces Chromium's config-selection failure even if direct
 `eglCreateWindowSurface` can render with a different config.
 By default it creates a root-visual window, with `--argb-window` it creates
 a depth-32 ARGB window to separately exercise that native-window variant.
+`--chromium-display-attrs` also passes Chromium 126's
+`EGL_X11_VISUAL_ID_ANGLE` and X11-native-platform attributes to
+`eglGetPlatformDisplayEXT`; use both flags to reproduce the actual
+Chromium selection policy rather than the platform-default variant.
 It then attempts `eglCreateWindowSurface`, draws solid green, verifies the
 pixel readback and calls `eglSwapBuffers`. EGL KHR_debug messages are bounded
 to the first 12 events. The window and contexts are destroyed on all paths.
