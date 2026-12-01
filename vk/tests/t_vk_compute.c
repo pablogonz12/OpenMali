@@ -3,7 +3,7 @@
  * render pass, framebuffer, command buffer, queue submit, fence, host readback). Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_compute --direct <icd.so> [--loop N] [--only saxpy|saxpy_ind|scan|atomic|atomic256|atomic_ind]
+ *   t_vk_compute --direct <icd.so> [--loop N] [--only saxpy|saxpy_ind|scan|atomic|atomic256|atomic_ind|ubo64]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -270,21 +270,26 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
 }
 
 /* Compute with a dynamic storage-buffer descriptor: src is bound with a dynamic offset (256 bytes = 64 words) and dst[i] must be src[64 + i] + 1.
- * Before the fix record_dispatch dropped the dynamic descriptors and the shader read an uninitialised resource table (deqp dynamic_offset.compute). */
+ * Before the fix record_dispatch dropped the dynamic descriptors and the shader read an uninitialised resource table (deqp dynamic_offset.compute).
+ * The opt-in ubo64 variant instead reads a nonzero-offset static 64 KiB uniform block, including its final word.
+ * This complements descriptor packing tests; only real GPU readback proves shader consumption. */
 static int
-run_dyn(void)
+run_offset_buffer(int ubo64)
 {
    const unsigned N = 64;
    struct buf src = {0}, dst = {0};
-   VkShaderModule sm = load_spv("dynbuf.comp.spv");
-   CHECK(sm, "load dynbuf.comp.spv");
+   const char *spv = ubo64 ? "ubo64.comp.spv" : "dynbuf.comp.spv";
+   const VkDescriptorType src_type = ubo64 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+   const unsigned src_words = ubo64 ? N + 16384 : 2 * N;
+   VkShaderModule sm = load_spv(spv);
+   CHECK(sm, "load %s", spv);
    VkDescriptorSetLayoutBinding lb[2] = {
-      {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+      {.binding = 0, .descriptorType = src_type, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
       {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
    VkDescriptorSetLayout dsl;
    VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = lb};
    CHECK(CreateDescriptorSetLayout(dev, &dli, NULL, &dsl) == VK_SUCCESS, "dsl");
-   VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+   VkDescriptorPoolSize ps[2] = {{src_type, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
    VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = ps};
    VkDescriptorPool dp;
    CHECK(CreateDescriptorPool(dev, &dpi, NULL, &dp) == VK_SUCCESS, "dpool");
@@ -298,15 +303,15 @@ run_dyn(void)
    VkComputePipelineCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl,
       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"}};
    CHECK(CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipe) == VK_SUCCESS, "CreateComputePipelines");
-   CHECK(mkbuf(&src, 2 * N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "src");
+   CHECK(mkbuf(&src, src_words * 4, ubo64 ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "src");
    CHECK(mkbuf(&dst, N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "dst");
    uint32_t *s = src.p, *d = dst.p;
-   for (unsigned i = 0; i < 2 * N; i++) s[i] = 1000 * (i / N) + i;
+   for (unsigned i = 0; i < src_words; i++) s[i] = ubo64 ? 0x12345678u + i * 0x9e3779b9u : 1000 * (i / N) + i;
    memset(d, 0xee, N * 4);
-   VkDescriptorBufferInfo bi[2] = {{src.b, 0, 2 * N * 4 / 2}, {dst.b, 0, VK_WHOLE_SIZE}};
+   VkDescriptorBufferInfo bi[2] = {{src.b, ubo64 ? N * 4 : 0, ubo64 ? 65536 : N * 4}, {dst.b, 0, VK_WHOLE_SIZE}};
    VkWriteDescriptorSet w[2] = {
       {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
-       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .pBufferInfo = &bi[0]},
+       .descriptorType = src_type, .pBufferInfo = &bi[0]},
       {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]}};
    UpdateDescriptorSets(dev, 2, w, 0, NULL);
@@ -321,7 +326,7 @@ run_dyn(void)
    CHECK(BeginCommandBuffer(cb, &cbi) == VK_SUCCESS, "begin");
    CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
    uint32_t dynoff = N * 4;
-   CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 1, &dynoff);
+   CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, ubo64 ? 0 : 1, ubo64 ? NULL : &dynoff);
    CmdDispatch(cb, 1, 1, 1);
    CHECK(EndCommandBuffer(cb) == VK_SUCCESS, "end");
    VkFence f;
@@ -332,11 +337,15 @@ run_dyn(void)
    CHECK(WaitForFences(dev, 1, &f, VK_TRUE, 20000000000ull) == VK_SUCCESS, "wait");
    if (!g_fake) {
       unsigned bad = 0, first = 0;
-      for (unsigned i = 0; i < N; i++)
-         if (d[i] != s[N + i] + 1) { if (!bad) first = i; bad++; }
-      CHECK(bad == 0, "dyn: %u of %u wrong, first at %u: got %u want %u", bad, N, first, d[first], s[N + first] + 1);
+      for (unsigned i = 0; i < N; i++) {
+         unsigned idx = ubo64 ? N + 4 * (65 * i) + 3 : N + i;
+         uint32_t expected = s[idx] + (ubo64 ? 0u : 1u);
+         if (d[i] != expected) { if (!bad) first = i; bad++; }
+      }
+      unsigned idx = ubo64 ? N + 4 * (65 * first) + 3 : N + first;
+      CHECK(bad == 0, "%s: %u of %u wrong, first at %u: got %u want %u", ubo64 ? "ubo64" : "dyn", bad, N, first, d[first], s[idx] + (ubo64 ? 0u : 1u));
    }
-   printf("{\"test\":\"dyn\",\"ok\":true%s}\n", g_fake ? ",\"skipped\":\"results: fake backend\"" : "");
+   printf("{\"test\":\"%s\",\"ok\":true%s}\n", ubo64 ? "ubo64" : "dyn", g_fake ? ",\"skipped\":\"results: fake backend\"" : "");
    DestroyFence(dev, f, NULL);
    DestroyCommandPool(dev, pool, NULL);
    DestroyPipeline(dev, pipe, NULL);
@@ -492,7 +501,16 @@ main(int argc, char **argv)
    GetDeviceQueue(dev, 0, 0, &queue);
 
    int ok = 1;
-   if (CASE_ON("dyn")) ok &= run_dyn();
+   if (CASE_ON("dyn")) ok &= run_offset_buffer(0);
+   /* Explicit cap-validation case; never silently pass an unsupported ICD. */
+   if (g_only && CASE_ON("ubo64")) {
+      if (pp.limits.maxUniformBufferRange < 65536 || pp.limits.minUniformBufferOffsetAlignment > 256) {
+         printf("{\"fail\":\"ubo64 requires a 65536-byte range and 256-byte aligned offset\",\"range\":%u}\n", pp.limits.maxUniformBufferRange);
+         ok = 0;
+      } else {
+         ok &= run_offset_buffer(1);
+      }
+   }
    if (g_only && CASE_ON("shared32")) ok &= run_case("shared32", K_WLS, "shared32.comp.spv", 128, 4, 0);
    if (ok && g_only && !strcmp(g_only, "batch")) ok &= run_batch();
    if (ok && CASE_ON("saxpy")) ok &= run_case("saxpy", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 0);
