@@ -1853,6 +1853,16 @@ test_mrt(const char *name, int nrt)
 {
    static const float clr[4][4] = {{0, 0, 0, 0}, {1, 1, 1, 1}, {0, 1, 1, 0}, {1, 0, 1, 0}};
    static const float drw[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 0, 1}};
+   /* Two disjoint scissor bands and four distinct per-target colours. Every
+    * channel is nontrivial and the expected bytes are independent of FAU layout. */
+   static const uint8_t push_colour[2][4][4] = {
+      {{17, 39, 81, 193}, {29, 67, 131, 211}, {43, 89, 157, 227}, {53, 107, 179, 239}},
+      {{61, 113, 187, 251}, {73, 127, 199, 197}, {83, 149, 223, 167}, {97, 163, 233, 137}},
+   };
+   static const uint8_t push_clear[4][4] = {
+      {13, 31, 47, 101}, {19, 37, 59, 109}, {23, 41, 71, 127}, {27, 45, 79, 151},
+   };
+   const bool push = !strncmp(name, "mrtpush", 7);
    VkImage im[4] = {0};
    VkDeviceMemory mem[4] = {0};
    VkImageView iv[4] = {0};
@@ -1861,7 +1871,8 @@ test_mrt(const char *name, int nrt)
    const int map = !strncmp(name, "mrtmap", 6) || !strcmp(name, "mrtmapb") || !strcmp(name, "mrtmap32f");   /* mrtmap*: prints the R byte each target received */
    const char *mapfrag = !strcmp(name, "mrtmapo0") ? "mrtonly0.frag.spv" : !strcmp(name, "mrtmapo2") ? "mrtonly2.frag.spv" : "mrtmap.frag.spv";
    const VkFormat mf = g_mrt32 ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
-   VkShaderModule vs = load_spv("mrt.vert.spv"), fs = load_spv(map ? mapfrag : nrt == 2 ? "mrt2.frag.spv" : "mrt4.frag.spv");
+   const char *pushfrag = nrt == 1 ? "mrtpush1.frag.spv" : nrt == 2 ? "mrtpush2.frag.spv" : "mrtpush4.frag.spv";
+   VkShaderModule vs = load_spv("mrt.vert.spv"), fs = load_spv(push ? pushfrag : map ? mapfrag : nrt == 2 ? "mrt2.frag.spv" : "mrt4.frag.spv");
    VkRenderPass rp = VK_NULL_HANDLE;
    VkFramebuffer fb = VK_NULL_HANDLE;
    VkPipelineLayout pl = VK_NULL_HANDLE;
@@ -1915,7 +1926,9 @@ test_mrt(const char *name, int nrt)
    VkFramebufferCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = (uint32_t)nrt,
                                   .pAttachments = iv, .width = W, .height = H, .layers = 1};
    MRT_CHECK(CreateFramebuffer(dev, &fbi, NULL, &fb) == VK_SUCCESS, "framebuffer");
-   VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 64};
+   VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .pushConstantRangeCount = push ? 1u : 0u, .pPushConstantRanges = push ? &pcr : NULL};
    MRT_CHECK(CreatePipelineLayout(dev, &pli, NULL, &pl) == VK_SUCCESS, "layout");
 
    VkPipelineShaderStageCreateInfo st[2] = {
@@ -1958,7 +1971,14 @@ test_mrt(const char *name, int nrt)
    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
    MRT_CHECK(BeginCommandBuffer(cb, &bi) == VK_SUCCESS, "begin");
    VkClearValue cv[4];
-   for (int i = 0; i < 4; i++) memcpy(cv[i].color.float32, clr[i], 16);
+   for (int i = 0; i < 4; i++) {
+      if (push) {
+         for (unsigned c = 0; c < 4; c++)
+            cv[i].color.float32[c] = push_clear[i][c] / 255.0f;
+      } else {
+         memcpy(cv[i].color.float32, clr[i], 16);
+      }
+   }
    VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                .renderArea = {{0, 0}, {W, H}}, .clearValueCount = (uint32_t)nrt, .pClearValues = cv};
    CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
@@ -1967,7 +1987,20 @@ test_mrt(const char *name, int nrt)
    VkRect2D sc = {{0, 0}, {W, H}};
    CmdSetViewport(cb, 0, 1, &vp);
    CmdSetScissor(cb, 0, 1, &sc);
-   CmdDraw(cb, 6, 1, 0, 0);
+   if (push) {
+      for (unsigned band = 0; band < 2; band++) {
+         float pc[4][4];
+         for (unsigned i = 0; i < 4; i++)
+            for (unsigned c = 0; c < 4; c++)
+               pc[i][c] = push_colour[band][i][c] / 255.0f;
+         VkRect2D region = {{0, (int32_t)(band * H / 2)}, {W / 2, H / 2}};
+         CmdSetScissor(cb, 0, 1, &region);
+         CmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+         CmdDraw(cb, 6, 1, 0, 0);
+      }
+   } else {
+      CmdDraw(cb, 6, 1, 0, 0);
+   }
    CmdEndRenderPass(cb);
    {  /* make the colour writes available to the host before the readback below (a fence alone is not a memory dependency) */
       VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -1988,7 +2021,26 @@ test_mrt(const char *name, int nrt)
          MRT_CHECK(InvalidateMappedMemoryRanges(dev, 1, &mmr) == VK_SUCCESS, "invalidate rt%d", i);
       }
    ok = 1;
-   if (!g_fake && !map) {   /* every target: pixel (W/4, y) = its draw colour, pixel (3W/4, y) = its clear colour, at several rows */
+   if (!g_fake && push) {
+      /* Check every pixel, not a coverage count or a few selected samples.
+       * Left: two independently pushed colours. Right: untouched clear. */
+      for (int i = 0; i < nrt; i++)
+         for (unsigned y = 0; y < H; y++)
+            for (unsigned x = 0; x < W; x++) {
+               const uint8_t *p = px[i] + (size_t)y * pitch[i] + (size_t)x * 4;
+               uint8_t want[4];
+               for (unsigned c = 0; c < 4; c++)
+                  want[c] = x < W / 2 ? push_colour[y >= H / 2][i][c] : push_clear[i][c];
+               if (memcmp(p, want, sizeof want)) {
+                  if (bad < 12)
+                     printf("{\"detail\":\"rt%d (%u,%u) got %02x%02x%02x%02x expected %02x%02x%02x%02x\"}\n",
+                            i, x, y, p[0], p[1], p[2], p[3], want[0], want[1], want[2], want[3]);
+                  bad++;
+               }
+            }
+      ok = bad == 0;
+   }
+   if (!g_fake && !map && !push) {   /* every target: pixel (W/4, y) = its draw colour, pixel (3W/4, y) = its clear colour, at several rows */
       for (int i = 0; i < nrt; i++)
          for (int y = 8; y < H; y += 40)
             for (int h = 0; h < 2; h++) {
@@ -2041,6 +2093,7 @@ out:
    if (fb) DestroyFramebuffer(dev, fb, NULL);
    if (rp) DestroyRenderPass(dev, rp, NULL);
    for (int i = 0; i < 4; i++) {
+      if (px[i]) UnmapMemory(dev, mem[i]);
       if (iv[i]) DestroyImageView(dev, iv[i], NULL);
       if (im[i]) DestroyImage(dev, im[i], NULL);
       if (mem[i]) FreeMemory(dev, mem[i], NULL);
@@ -3875,7 +3928,12 @@ main(int argc, char **argv)
     * selects an MRT case explicitly (the process fails), and skip the whole MRT group in an unfiltered --gs run, whose
     * verdict is about the other cases */
    static const char *const mrt_names[] = {"mrt2", "mrt4", "mrtmix", "mrtmap", "mrtmapo0", "mrtmapo2",
-                                           "mrtmap1", "mrtmapb", "mrtmap32f", "bigmrt"};
+                                           "mrtmap1", "mrtmapb", "mrtmap32f", "bigmrt", "mrtpush1", "mrtpush2", "mrtpush4"};
+   /* A selected FAU regression must execute, not silently pass a skip list. */
+   if (g_only && (!strcmp(g_only, "mrtpush1") || !strcmp(g_only, "mrtpush2") || !strcmp(g_only, "mrtpush4")) && case_skipped(g_only)) {
+      printf("{\"fail\":\"explicit MRT push-constant case skipped\"}\n");
+      return 1;
+   }
    int mrt_ok = 1;
    if (ok && g_gs) {
       for (unsigned i = 0; i < sizeof mrt_names / sizeof *mrt_names; i++)
@@ -3891,6 +3949,10 @@ main(int argc, char **argv)
    }
    if (ok && mrt_ok && CASE_ON("mrt2")) ok &= test_mrt("mrt2", 2);   /* last: its allocations must not shift the older cases' goldens */
    if (ok && mrt_ok && CASE_ON("mrt4")) ok &= test_mrt("mrt4", 4);
+   /* Explicit only: keep default golden streams unchanged by these new cases. */
+   if (ok && mrt_ok && g_only && CASE_ON("mrtpush1")) ok &= test_mrt("mrtpush1", 1);
+   if (ok && mrt_ok && g_only && CASE_ON("mrtpush2")) ok &= test_mrt("mrtpush2", 2);
+   if (ok && mrt_ok && g_only && CASE_ON("mrtpush4")) ok &= test_mrt("mrtpush4", 4);
    if (ok && mrt_ok && CASE_ON("mrtmix")) ok &= test_mrt_mixed("mrtmix");
    if (ok && CASE_ON("tilefmts")) ok &= test_tile_fmts("tilefmts");
    if (ok && mrt_ok && CASE_ON("bigmrt")) ok &= test_mrt_big("bigmrt");   /* last: its large allocations must not shift the other cases' BO ids */
