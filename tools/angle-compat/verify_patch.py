@@ -6,6 +6,7 @@ No external code is downloaded. With --angle-root, also verify the diff
 applies to an exact ANGLE source tree without modifying that tree.
 """
 import argparse
+import os
 import subprocess
 from pathlib import Path
 
@@ -33,6 +34,8 @@ def verify_structure(content: str):
     assert "mHasRequestedVisual = attribMap.contains(EGL_X11_VISUAL_ID_ANGLE);" in content
     assert "mRequestedVisualID = static_cast<EGLint>(attribMap.get(EGL_X11_VISUAL_ID_ANGLE, -1));" in content
     assert "GetXcbVisualType(screen, visual)" in content
+    assert "while (mHasRequestedVisual && visualType == EGL_NONE)" in content
+    assert "GetXcbVisualType(screenIterator.data, visual)" in content
     assert "mHasRequestedVisual && mRequestedVisualID <= 0" in content
     assert "const xcb_visualid_t visual = mHasRequestedVisual" in content
     assert "+        config->surfaceType &= ~EGL_WINDOW_BIT;" in content
@@ -50,9 +53,18 @@ def verify_git_apply(angle_root: Path):
     for rel in ALLOWED_FILES:
         if not (angle_root / rel).is_file():
             raise SystemExit(f"Missing upstream file: {angle_root / rel}")
+    # Ignore inherited Git repository overrides. A nested source snapshot
+    # inside an unrelated worktree can otherwise silently skip every hunk.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    root = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=angle_root, env=env,
+        capture_output=True, text=True, timeout=20
+    )
+    if root.returncode == 0 and Path(root.stdout.strip()).resolve() != angle_root.resolve():
+        raise SystemExit(f"Refusing enclosing Git repository: {root.stdout.strip()}")
     r = subprocess.run(
         ["git", "apply", "--check", str(PATCH)],
-        cwd=angle_root, capture_output=True, text=True, timeout=20
+        cwd=angle_root, env=env, capture_output=True, text=True, timeout=20
     )
     if r.returncode:
         raise SystemExit(f"Patch does not apply to {angle_root}:\n{r.stderr}")

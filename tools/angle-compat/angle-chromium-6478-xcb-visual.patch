@@ -20,9 +20,10 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
  namespace
  {
 -EGLint GetXcbVisualType(xcb_screen_t *screen)
-+EGLint GetXcbVisualType(xcb_screen_t *screen, xcb_visualid_t requestedVisual)
- {
+-{
 -    // Visual type is the class member of xcb_visualtype_t whose id matches the root visual.
++EGLint GetXcbVisualType(xcb_screen_t *screen, xcb_visualid_t requestedVisual)
++{
 +    // Visual type is the class member of the requested X11 visual.
      for (xcb_depth_iterator_t depth_iter = xcb_screen_allowed_depths_iterator(screen);
           depth_iter.rem; xcb_depth_next(&depth_iter))
@@ -61,7 +62,7 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
      mHasXDisplay = !angle::GetEnvironmentVar("DISPLAY").empty();
      if (mHasXDisplay)
      {
-@@ -134,9 +147,26 @@
+@@ -134,9 +147,37 @@
      xcb_screen_t *screen = screenIterator.data;
      ASSERT(screen);
  
@@ -80,7 +81,18 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
 +    const xcb_visualid_t visual = mHasRequestedVisual
 +                                      ? static_cast<xcb_visualid_t>(mRequestedVisualID)
 +                                      : screen->root_visual;
-+    const EGLint visualType = GetXcbVisualType(screen, visual);
++    EGLint visualType = GetXcbVisualType(screen, visual);
++    // Explicit visual IDs may belong to a different X screen. Only the
++    // absent-hint path retains the original first-screen root fallback.
++    while (mHasRequestedVisual && visualType == EGL_NONE)
++    {
++        xcb_screen_next(&screenIterator);
++        if (!screenIterator.rem)
++        {
++            break;
++        }
++        visualType = GetXcbVisualType(screenIterator.data, visual);
++    }
 +    if (visualType == EGL_NONE)
 +    {
 +        config->surfaceType &= ~EGL_WINDOW_BIT;

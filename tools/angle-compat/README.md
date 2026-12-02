@@ -14,7 +14,7 @@ Chromium passes `EGL_X11_VISUAL_ID_ANGLE` on the ANGLE display, but ANGLE `Displ
 
 ## Proposed fix
 
-The patch `angle-chromium-6478-xcb-visual.patch` captures the requested X11 visual during display initialization, looks it up in the XCB server's supported visuals, and uses it as the EGL config's native visual and type. Without a hint it preserves root-visual behavior; if the requested ID is not present, it removes EGL window-surface support rather than claiming an invalid window config. It does not advertise new Vulkan features or alter rendering/synchronization.
+The patch `angle-chromium-6478-xcb-visual.patch` captures the requested X11 visual during display initialization, looks it up across the XCB server's setup screens, and uses it as the EGL config's native visual and type. Without a hint it preserves first-screen root-visual behavior; if the requested ID is not present, it removes EGL window-surface support rather than claiming an invalid window config. It does not advertise new Vulkan features or alter rendering/synchronization.
 
 The patch is **not a proof of the complete fix**: a patched ANGLE library must be compiled from its pinned source and tested against Chromium's exact display attributes on a hardware device, then the complete Steam UI must be verified GPU-composited with sustained cadence. Native visual compatibility is a prerequisite, not proof that those other conditions hold.
 
@@ -27,7 +27,7 @@ python3 tools/angle-compat/verify_patch.py
 python3 tools/angle-compat/verify_patch.py --angle-root /path/to/angle-at-chromium-6478
 ```
 
-The first command checks patch scope and invariants. The second also runs `git apply --check` against the ANGLE sources without changing them. When a suitable ANGLE source tree is available, apply the patch there with:
+The first command checks patch scope and invariants. The second also runs `git apply --check` against the ANGLE sources without changing them. The verifier rejects source snapshots nested in an unrelated Git worktree, where Git can otherwise skip the patch hunks. Run `make -C tools/angle-compat test` for offline applicability and two-screen XCB contract regressions. When a suitable ANGLE source tree is available, apply the patch there with:
 
 ```sh
 cd /path/to/angle-at-chromium-6478

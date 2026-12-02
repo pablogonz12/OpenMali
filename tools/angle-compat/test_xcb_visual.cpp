@@ -5,6 +5,8 @@
 #include <xcb/xcb.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
+#include <cstring>
 
 static EGLint GetXcbVisualType(xcb_screen_t *screen, xcb_visualid_t requestedVisual)
 {
@@ -25,17 +27,76 @@ static EGLint GetXcbVisualType(xcb_screen_t *screen, xcb_visualid_t requestedVis
 
 // Model the patch's visual-selection contract with the X server's real
 // visual table. This is not a substitute for compiling patched ANGLE.
-static EGLint SelectVisual(xcb_screen_t *screen, bool hintPresent, EGLint hintValue,
+static EGLint SelectVisual(const xcb_setup_t *setup, bool hintPresent, EGLint hintValue,
                           xcb_visualid_t *selected)
 {
-    if (hintPresent && hintValue <= 0)
+    auto it = xcb_setup_roots_iterator(setup);
+    if (!it.rem || (hintPresent && hintValue <= 0))
         return EGL_NONE;
-    *selected = hintPresent ? static_cast<xcb_visualid_t>(hintValue) : screen->root_visual;
-    return GetXcbVisualType(screen, *selected);
+    *selected = hintPresent ? static_cast<xcb_visualid_t>(hintValue) : it.data->root_visual;
+    EGLint visualType = GetXcbVisualType(it.data, *selected);
+    while (hintPresent && visualType == EGL_NONE)
+    {
+        xcb_screen_next(&it);
+        if (!it.rem)
+            break;
+        visualType = GetXcbVisualType(it.data, *selected);
+    }
+    return visualType;
 }
 
-int main()
+// Two screens with distinct root visuals and visual classes, represented
+// as an XCB setup reply. No running X server is needed for this regression.
+static bool TestMultipleScreens()
 {
+    struct Screen
+    {
+        xcb_screen_t screen;
+        xcb_depth_t depth;
+        xcb_visualtype_t visual;
+    };
+    struct Setup
+    {
+        xcb_setup_t setup;
+        Screen screens[2];
+    };
+    static_assert(offsetof(Setup, screens) == sizeof(xcb_setup_t));
+    static_assert(sizeof(Screen) == sizeof(xcb_screen_t) + sizeof(xcb_depth_t) +
+                                        sizeof(xcb_visualtype_t));
+    Setup fixture{};
+    fixture.setup.roots_len = 2;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        auto &s = fixture.screens[i];
+        s.screen.root_visual = 0x100 + i;
+        s.screen.allowed_depths_len = 1;
+        s.depth.visuals_len = 1;
+        s.visual.visual_id = s.screen.root_visual;
+        s.visual._class = i ? XCB_VISUAL_CLASS_DIRECT_COLOR : XCB_VISUAL_CLASS_TRUE_COLOR;
+    }
+    xcb_visualid_t selected = XCB_NONE;
+    const bool pass =
+        SelectVisual(&fixture.setup, false, 0x101, &selected) == XCB_VISUAL_CLASS_TRUE_COLOR &&
+        selected == 0x100 &&
+        SelectVisual(&fixture.setup, true, 0x101, &selected) == XCB_VISUAL_CLASS_DIRECT_COLOR &&
+        selected == 0x101 &&
+        SelectVisual(&fixture.setup, true, 0x100, &selected) == XCB_VISUAL_CLASS_TRUE_COLOR &&
+        selected == 0x100 &&
+        SelectVisual(&fixture.setup, true, 0x102, &selected) == EGL_NONE &&
+        SelectVisual(&fixture.setup, true, -2, &selected) == EGL_NONE &&
+        SelectVisual(&fixture.setup, true, -1, &selected) == EGL_NONE &&
+        SelectVisual(&fixture.setup, true, 0, &selected) == EGL_NONE;
+    puts(pass ? "PASS two-screen visual selection and first-screen fallback" :
+                "FAIL two-screen visual selection");
+    return pass;
+}
+
+int main(int argc, char **argv)
+{
+    if (!TestMultipleScreens())
+        return 1;
+    if (argc == 2 && std::strcmp(argv[1], "--synthetic-only") == 0)
+        return 0;
     int screen_id = 0;
     xcb_connection_t *connection = xcb_connect(nullptr, &screen_id);
     if (!connection || xcb_connection_has_error(connection))
@@ -46,7 +107,9 @@ int main()
         return 77;
     }
 
-    xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(connection));
+    const xcb_setup_t *setup = xcb_get_setup(connection);
+    xcb_screen_iterator_t iter = xcb_setup_roots_iterator(setup);
+    xcb_screen_t *firstScreen = iter.data;
     while (screen_id-- > 0 && iter.rem)
         xcb_screen_next(&iter);
     if (!iter.rem)
@@ -56,7 +119,7 @@ int main()
         return 1;
     }
     xcb_screen_t *screen = iter.data;
-    EGLint rootType = GetXcbVisualType(screen, screen->root_visual);
+    EGLint rootType = GetXcbVisualType(firstScreen, firstScreen->root_visual);
     if (rootType == EGL_NONE)
     {
         fputs("FAIL root visual not found\n", stderr);
@@ -96,16 +159,16 @@ int main()
     // attribute validation, must disable window-config support.
     xcb_visualid_t selected = XCB_NONE;
     const bool fallbackOK =
-        SelectVisual(screen, false, -1, &selected) == rootType &&
-        selected == screen->root_visual;
+        SelectVisual(setup, false, -1, &selected) == rootType &&
+        selected == firstScreen->root_visual;
     const bool validARGB =
         !argbVisual ||
-        (SelectVisual(screen, true, static_cast<EGLint>(argbVisual), &selected) != EGL_NONE &&
+        (SelectVisual(setup, true, static_cast<EGLint>(argbVisual), &selected) != EGL_NONE &&
          selected == argbVisual);
     const bool invalidHintsRejected =
-        SelectVisual(screen, true, -2, &selected) == EGL_NONE &&
-        SelectVisual(screen, true, -1, &selected) == EGL_NONE &&
-        SelectVisual(screen, true, 0, &selected) == EGL_NONE &&
+        SelectVisual(setup, true, -2, &selected) == EGL_NONE &&
+        SelectVisual(setup, true, -1, &selected) == EGL_NONE &&
+        SelectVisual(setup, true, 0, &selected) == EGL_NONE &&
         GetXcbVisualType(screen, XCB_NONE) == EGL_NONE;
     if (!fallbackOK || !validARGB || !invalidHintsRejected)
     {
@@ -114,7 +177,7 @@ int main()
         return 1;
     }
     printf("PASS root_visual=0x%x type=%d argb32_visual=0x%x type=%d invalid=EGL_NONE\n",
-           screen->root_visual, rootType, argbVisual,
+           firstScreen->root_visual, rootType, argbVisual,
            argbVisual ? GetXcbVisualType(screen, argbVisual) : EGL_NONE);
     xcb_disconnect(connection);
     return 0;

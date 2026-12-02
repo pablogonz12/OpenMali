@@ -11,6 +11,7 @@ $(BUILD_DIR)/test_xcb_visual: test_xcb_visual.cpp
 	$(CXX) $(CXXFLAGS) -o "$@" "$<" -lxcb
 
 test-contract:
+	python3 test_verify_patch.py
 	python3 verify_patch.py $(if $(ANGLE_ROOT),--angle-root "$(ANGLE_ROOT)",)
 
 test-xcb: $(BUILD_DIR)/test_xcb_visual
