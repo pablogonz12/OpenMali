@@ -15,6 +15,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,7 @@ static int g_dirty;   /* share_dirty: 1 viewport / 2 cull mode changes between d
 static int g_inst;   /* share_inst: per-instance attribute pipeline; 1 = firstInstance / vertex-buffer-offset changes between draws, 2 = four identical draws */
 static int g_dxvk;   /* dxvk_frame: second pipeline (cull back + alpha blend) and six dynamic states so the draw loop can churn state like DXVK */
 static int g_material; /* opt-in fragment UBO array + nonzero offset regression */
+static int g_material_template; /* strided descriptor-template update */
 static int g_dyn;   /* many_draws: dynamic-UBO descriptor offset per draw (the mdbench triangle shape) */
 static PFN_vkCmdSetPolygonModeEXT CmdSetPolygonModeEXT_;
 static PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT_;   /* blitreplay: depthClipEnable via the dynamic state, if the extension is there */
@@ -154,6 +156,9 @@ case_skipped(const char *n)
 
 #define DECL(n) static PFN_vk##n n;
 DEV_FNS(DECL)
+static PFN_vkCreateDescriptorUpdateTemplate CreateDescriptorUpdateTemplate;
+static PFN_vkUpdateDescriptorSetWithTemplate UpdateDescriptorSetWithTemplate;
+static PFN_vkDestroyDescriptorUpdateTemplate DestroyDescriptorUpdateTemplate;
 static VkDevice dev;
 static VkQueue queue;
 static VkPhysicalDeviceMemoryProperties memprops;
@@ -3148,12 +3153,27 @@ test_quad(const char *name, int mode)
    if (!scene_create(&s, 0)) return 0;
    float one[1][4] = {{1, 0, 0, 0}};
    float two[2][4] = {{.5f, 0, -.5f, 0}, {.5f, 0, .5f, 0}};
+   struct material_entry { VkDescriptorBufferInfo info; uint64_t padding[2]; };
+   struct material_data { uint64_t prefix[2]; struct material_entry entries[2]; };
+   VkDescriptorUpdateTemplate templ = VK_NULL_HANDLE;
+   if (g_material_template) {
+      VkDescriptorUpdateTemplateEntry entry = {.dstBinding = 9, .dstArrayElement = 2, .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .offset = offsetof(struct material_data, entries),
+         .stride = sizeof(struct material_entry)};
+      VkDescriptorUpdateTemplateCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 1, .pDescriptorUpdateEntries = &entry,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, .descriptorSetLayout = s.dsl};
+      CHECK(CreateDescriptorUpdateTemplate(dev, &ti, NULL, &templ) == VK_SUCCESS, "material template");
+   }
    for (int i = 0; i < g_loop; i++) {
       if (g_material) {
          VkDescriptorBufferInfo bi = {s.ubo[(i & 1) ? 2 : 0], 256, 96};
          VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s.dset[0], .dstBinding = 9, .dstArrayElement = 3,
             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi};
-         UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+         if (g_material_template) {
+            struct material_data data = {.entries = {{{s.ubo[1], 0, 96}, {0, 0}}, {bi, {0, 0}}}};
+            UpdateDescriptorSetWithTemplate(dev, s.dset[0], templ, &data);
+         } else UpdateDescriptorSets(dev, 1, &w, 0, NULL);
       }
       if (mode == MODE_DESCUPD) {   /* rewrite set 1 -> buffer B or C between submissions, then two draws with two sets */
          VkDescriptorBufferInfo bi = {s.ubo[1 + (i & 1)], 0, 16};
@@ -3198,6 +3218,7 @@ test_quad(const char *name, int mode)
       }
    }
    printf("{\"test\":\"%s\",\"n\":%d,\"ok\":true%s}\n", name, g_loop, g_fake ? ",\"skipped\":\"pixels: fake backend\"" : "");
+   if (templ) DestroyDescriptorUpdateTemplate(dev, templ, NULL);
    scene_destroy(&s);
    DestroyFence(dev, f, NULL);
    return 1;
@@ -3506,6 +3527,11 @@ main(int argc, char **argv)
    if (CreateDevice(pd, &di, NULL, &dev) != VK_SUCCESS) { printf("{\"fail\":\"CreateDevice\"}\n"); return 1; }
 #define LOAD(n) n = (PFN_vk##n)GDPA(dev, "vk" #n); if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
    DEV_FNS(LOAD)
+   if (g_only && CASE_ON("material_ubo_template")) {
+      LOAD(CreateDescriptorUpdateTemplate)
+      LOAD(UpdateDescriptorSetWithTemplate)
+      LOAD(DestroyDescriptorUpdateTemplate)
+   }
    CmdBindVertexBuffers2_ = (PFN_vkCmdBindVertexBuffers2)GDPA(dev, "vkCmdBindVertexBuffers2");
    CmdSetPolygonModeEXT_ = (PFN_vkCmdSetPolygonModeEXT)GDPA(dev, "vkCmdSetPolygonModeEXT");
    CmdSetDepthClipEnableEXT_ = g_have_dyn_dclip ? (PFN_vkCmdSetDepthClipEnableEXT)GDPA(dev, "vkCmdSetDepthClipEnableEXT") : NULL;
@@ -3627,6 +3653,12 @@ main(int argc, char **argv)
       if (g_loop < 4) g_loop = 4;
       ok &= test_quad("material_ubo", MODE_UBO);
       g_material = g_hostread = 0;
+   }
+   if (ok && g_only && CASE_ON("material_ubo_template")) {
+      g_material = g_material_template = g_hostread = 1;
+      if (g_loop < 4) g_loop = 4;
+      ok &= test_quad("material_ubo_template", MODE_UBO);
+      g_material = g_material_template = g_hostread = 0;
    }
    if (ok && g_only && CASE_ON("sets8")) ok &= test_quad("sets8", MODE_SETS8);   /* explicit only: the 8-set layout is not in the goldens */
    if (ok && CASE_ON("descupd")) ok &= test_quad("descupd", MODE_DESCUPD);
