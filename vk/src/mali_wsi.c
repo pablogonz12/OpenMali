@@ -61,6 +61,9 @@ VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXlibPresentationSupportKHR(V
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>   /* xcb_poll_for_reply: the non-blocking gate drain */
 #include <xcb/shm.h>
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+#include <X11/Xlib-xcb.h>
+#endif
 #endif
 #if defined(__linux__)
 #include <sys/ipc.h>
@@ -1242,7 +1245,7 @@ mali_x11_shm_drain(struct mali_x11_shm *st, bool force)
 
 #if defined(VK_USE_PLATFORM_XCB_KHR)
 /* Mesa has no completion event for its software PutImage queue. For the
- * supported linear BGRA8 XCB fallback with present-wait enabled, own the
+ * supported linear BGRA8 XCB/Xlib fallback with present-wait enabled, own the
  * final handoff while leaving generic WSI submission and synchronization
  * intact. A checked X request acknowledges delivery to the X server, not
  * physical scanout. Other formats/platforms keep Mesa's existing path. */
@@ -1330,23 +1333,37 @@ static VkResult
 mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
                      struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *ci)
 {
-   if (surface->platform != VK_ICD_WSI_PLATFORM_XCB || !chain->present_wait_enabled ||
-       mali_x11_shm_find(sc) || !chain->release_images ||
+   if (!chain->present_wait_enabled || mali_x11_shm_find(sc) || !chain->release_images ||
        chain->blit.type != WSI_SWAPCHAIN_NO_BLIT || chain->image_info.explicit_sync ||
        (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
         ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB))
       return VK_SUCCESS;
-   VkIcdSurfaceXcb *s = (VkIcdSurfaceXcb *)surface;
-   xcb_connection_t *conn = s->connection;
+   xcb_connection_t *conn;
+   xcb_window_t window;
+   if (surface->platform == VK_ICD_WSI_PLATFORM_XCB) {
+      const VkIcdSurfaceXcb *s = (const VkIcdSurfaceXcb *)surface;
+      conn = s->connection;
+      window = s->window;
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+   } else if (surface->platform == VK_ICD_WSI_PLATFORM_XLIB) {
+      /* Use the same typed conversion as Mesa's X11 WSI. Never reinterpret
+       * Display * as xcb_connection_t *, and do not change event ownership. */
+      const VkIcdSurfaceXlib *s = (const VkIcdSurfaceXlib *)surface;
+      conn = s->dpy ? XGetXCBConnection(s->dpy) : NULL;
+      window = (xcb_window_t)s->window;
+#endif
+   } else {
+      return VK_SUCCESS;
+   }
    if (!conn || xcb_connection_has_error(conn))
       return VK_ERROR_SURFACE_LOST_KHR;
    const xcb_setup_t *setup = xcb_get_setup(conn);
    if (!setup || setup->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST)
       return VK_SUCCESS;
    xcb_get_geometry_reply_t *geom =
-      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, s->window), NULL);
+      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, window), NULL);
    xcb_get_window_attributes_reply_t *attrs =
-      xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, s->window), NULL);
+      xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, window), NULL);
    if (!geom || !attrs) {
       free(geom);
       free(attrs);
@@ -1375,7 +1392,7 @@ mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
       return VK_SUCCESS;
    xcb_gcontext_t gc = xcb_generate_id(conn);
    xcb_generic_error_t *err = xcb_request_check(conn,
-      xcb_create_gc_checked(conn, gc, s->window, XCB_GC_GRAPHICS_EXPOSURES, (uint32_t[]){0}));
+      xcb_create_gc_checked(conn, gc, window, XCB_GC_GRAPHICS_EXPOSURES, (uint32_t[]){0}));
    if (err || xcb_connection_has_error(conn)) {
       free(err);
       return VK_ERROR_SURFACE_LOST_KHR;
@@ -1385,7 +1402,7 @@ mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
    for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
       if (mali_wsi_id_chains[i].sc == sc) {
          mali_wsi_id_chains[i].xput_conn = conn;
-         mali_wsi_id_chains[i].xput_window = s->window;
+         mali_wsi_id_chains[i].xput_window = window;
          mali_wsi_id_chains[i].xput_gc = gc;
          mali_wsi_id_chains[i].xput_depth = depth;
          found = true;

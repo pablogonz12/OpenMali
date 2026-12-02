@@ -17,6 +17,10 @@
  * Without --direct the Vulkan loader is used (VK_DRIVER_FILES selects the ICD). */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_XCB_KHR
+#if defined(HAVE_XLIB_CLIENT)
+#define VK_USE_PLATFORM_XLIB_KHR
+#include <X11/Xlib-xcb.h>
+#endif
 #if defined(HAVE_WAYLAND_CLIENT)
 #define VK_USE_PLATFORM_WAYLAND_KHR 1
 #endif
@@ -683,6 +687,7 @@ main(int argc, char **argv)
    const char *direct = NULL, *expect = NULL, *spv_dir = "shader";
    int pixels = 0, draw = 0, textured = 0, depth = 0, blend = 0, wlfirst = 0, pressup = 0, caps2 = 0, twoconn = 0;
    int present_ids = 0, present_ids_resize = 0, present_ids_capacity = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
+   bool use_xlib = false;
    unsigned win_w = W, win_h = H;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--size") && i + 1 < argc) {
@@ -692,6 +697,7 @@ main(int argc, char **argv)
             return 2;
          }
       } else if (!strcmp(argv[i], "--direct") && i + 1 < argc) direct = argv[++i];
+      else if (!strcmp(argv[i], "--xlib")) use_xlib = true;
       else if (!strcmp(argv[i], "--pixels")) pixels = 1;
       else if (!strcmp(argv[i], "--draw")) draw = 1;
       else if (!strcmp(argv[i], "--textured")) textured = 1;
@@ -710,8 +716,20 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--shm-alive-ms") && i + 1 < argc) shm_alive_ms = atoi(argv[++i]);   /* hold the chain open */
       else if (!strcmp(argv[i], "--shm-gate-hold") && i + 1 < argc) shm_gate_hold = atoi(argv[++i]);   /* xwsi-shm-gate.sh */
       else { fprintf(stderr, "usage: t_vk_xcb [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
-                            "[--size WxH] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
+                            "[--size WxH] [--xlib] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
                             "[--present-ids] [--present-ids-resize] [--present-ids-capacity] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
+   }
+
+#if !defined(HAVE_XLIB_CLIENT)
+   if (use_xlib) {
+      puts("skipped: t_vk_xcb built without Xlib client");
+      return 77;
+   }
+#endif
+   if (use_xlib && (pressup || caps2 || twoconn || wlfirst || present_ids_capacity ||
+                   shm_leak_exit || shm_alive_ms || shm_gate_hold)) {
+      fputs("FAIL --xlib requires the single-window present test\n", stderr);
+      return 2;
    }
 
    void *lib = direct ? dlopen(direct, RTLD_NOW | RTLD_LOCAL) : dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -732,21 +750,37 @@ main(int argc, char **argv)
 #endif
 
    int scr;
-   xcb_connection_t *c = xcb_connect(NULL, &scr);
-   if (xcb_connection_has_error(c)) { printf("skipped: no X server ($DISPLAY)\n"); return 77; }
+   xcb_connection_t *c;
+#if defined(HAVE_XLIB_CLIENT)
+   Display *dpy = NULL;
+   if (use_xlib) {
+      REQ(XInitThreads(), "XInitThreads");
+      dpy = XOpenDisplay(NULL);
+      if (!dpy) { puts("skipped: no X server for Xlib"); return 77; }
+      /* Keep the normal Xlib event owner; Mesa and the ICD share its XCB connection. */
+      scr = DefaultScreen(dpy);
+      c = XGetXCBConnection(dpy);
+   } else
+#endif
+      c = xcb_connect(NULL, &scr);
+   if (!c || xcb_connection_has_error(c)) { puts("skipped: no X server ($DISPLAY)"); return 77; }
 
+   const char *platform_ext = use_xlib ? "VK_KHR_xlib_surface" : "VK_KHR_xcb_surface";
    IPFN(NULL, EnumerateInstanceExtensionProperties);
    uint32_t n = 0;
    CK(EnumerateInstanceExtensionProperties(NULL, &n, NULL));
    VkExtensionProperties *ep = calloc(n + 1, sizeof *ep);
    CK(EnumerateInstanceExtensionProperties(NULL, &n, ep));
-   int has_surf = 0, has_xcb = 0;
+   int has_surf = 0, has_platform = 0;
    for (uint32_t i = 0; i < n; i++) {
       has_surf |= !strcmp(ep[i].extensionName, "VK_KHR_surface");
-      has_xcb |= !strcmp(ep[i].extensionName, "VK_KHR_xcb_surface");
+      has_platform |= !strcmp(ep[i].extensionName, platform_ext);
    }
    free(ep);
-   if (!has_surf || !has_xcb) { printf("skipped: ICD does not advertise VK_KHR_xcb_surface\n"); return 77; }
+   if (!has_surf || !has_platform) {
+      printf("skipped: ICD does not advertise %s\n", platform_ext);
+      return 77;
+   }
 
    const xcb_setup_t *setup = xcb_get_setup(c);
    xcb_screen_iterator_t sit = xcb_setup_roots_iterator(setup);
@@ -767,7 +801,7 @@ main(int argc, char **argv)
    xcb_map_window(c, win);
    xcb_flush(c);
 
-   const char *iexts[] = {"VK_KHR_surface", "VK_KHR_xcb_surface"};
+   const char *iexts[] = {"VK_KHR_surface", platform_ext};
    VkInstance inst;
    CK(((PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance"))(
       &(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -782,6 +816,10 @@ main(int argc, char **argv)
    IPFN(inst, GetPhysicalDeviceQueueFamilyProperties);
    IPFN(inst, GetPhysicalDeviceMemoryProperties);
    IPFN(inst, CreateXcbSurfaceKHR);
+#if defined(HAVE_XLIB_CLIENT)
+   IPFN(inst, CreateXlibSurfaceKHR);
+   IPFN(inst, GetPhysicalDeviceXlibPresentationSupportKHR);
+#endif
    IPFN(inst, GetPhysicalDeviceSurfaceSupportKHR);
    IPFN(inst, GetPhysicalDeviceSurfaceCapabilitiesKHR);
    IPFN(inst, GetPhysicalDeviceSurfaceFormatsKHR);
@@ -812,12 +850,29 @@ main(int argc, char **argv)
    free(qf);
 
    VkSurfaceKHR surf;
-   CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
-                                                             .connection = c, .window = win}, NULL, &surf));
+#if defined(HAVE_XLIB_CLIENT)
+   if (use_xlib) {
+      REQ(CreateXlibSurfaceKHR, "no vkCreateXlibSurfaceKHR");
+      CK(CreateXlibSurfaceKHR(inst, &(VkXlibSurfaceCreateInfoKHR){
+                                 .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+                                 .dpy = dpy, .window = win}, NULL, &surf));
+   } else
+#endif
+      CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){
+                                .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+                                .connection = c, .window = win}, NULL, &surf));
    VkBool32 sup = VK_FALSE;
    CK(GetPhysicalDeviceSurfaceSupportKHR(pd, fam, surf, &sup));
    REQ(sup, "surface not supported by the graphics queue");
-   REQ(GetPhysicalDeviceXcbPresentationSupportKHR(pd, fam, c, s->root_visual), "xcb presentation support is false");
+#if defined(HAVE_XLIB_CLIENT)
+   if (use_xlib) {
+      REQ(GetPhysicalDeviceXlibPresentationSupportKHR &&
+          GetPhysicalDeviceXlibPresentationSupportKHR(pd, fam, dpy, s->root_visual),
+          "Xlib presentation support is false");
+   } else
+#endif
+      REQ(GetPhysicalDeviceXcbPresentationSupportKHR(pd, fam, c, s->root_visual),
+          "xcb presentation support is false");
 
    VkSurfaceCapabilitiesKHR caps;
    CK(GetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps));
@@ -1423,7 +1478,12 @@ main(int argc, char **argv)
    DestroySurfaceKHR(inst, surf, NULL);
    DestroyInstance(inst, NULL);
    xcb_destroy_window(c, win);
-   xcb_disconnect(c);
+#if defined(HAVE_XLIB_CLIENT)
+   if (use_xlib)
+      XCloseDisplay(dpy);
+   else
+#endif
+      xcb_disconnect(c);
    printf(rc ? "FAIL\n" : "PASS\n");
    return rc;
 }
