@@ -5,7 +5,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 icd=${1:-"$root/vk/out/native/mali_icd.json"}
 chrome=${CHROME:-"$HOME/.cache/mali-orchestrator/host-dumps/cef-repro/download/chrome-linux64/chrome"}
 out=${OUT:-"$HOME/.cache/mali-orchestrator/host-dumps/cef-repro"}
-mkdir -p "$out"
+mkdir -p "$out" || exit 2
+out=$(realpath -- "$out") || exit 2
+ui_url=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$out/steam-ui.html") || exit 2
 [[ -f $icd && -x $chrome ]] || { echo "usage: CHROME=/path/to/chrome $0 /path/to/mali_icd.json" >&2; exit 2; }
 cc "$root/vk/tests/host-zink-msaa.c" -o "$out/host-zink-msaa" -lEGL -lGLESv2 || exit 2
 cat > "$out/steam-ui.html" <<'HTML'
@@ -26,13 +28,13 @@ document.getElementById('renderer').textContent='WebGL renderer: '+(ext ? gl.get
 </script>
 HTML
 for arch in v13 v11; do
-  export VK_ICD_FILENAMES="$icd" MALI_BACKEND=fake MALI_FAKE_GPU="$arch" MALI_PIPE_DBG=1
+  export VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" MALI_BACKEND=fake MALI_FAKE_GPU="$arch" MALI_PIPE_DBG=1
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink EGL_PLATFORM=surfaceless
   timeout 120 eglinfo -B >"$out/eglinfo-$arch.log" 2>&1
   timeout 120 "$out/host-zink-msaa" >"$out/msaa-$arch.log" 2>&1
   echo "$arch msaa exit=$?"
   for target in ui gpu; do
-    url="file://$out/steam-ui.html"; [[ $target == gpu ]] && url=chrome://gpu
+    url="$ui_url"; [[ $target == gpu ]] && url=chrome://gpu
     timeout 120 "$chrome" --headless=new --ozone-platform=headless --use-gl=angle \
       --use-angle=gl-egl --enable-gpu-rasterization --ignore-gpu-blocklist \
       --enable-logging=stderr --v=1 --no-sandbox --disable-dev-shm-usage \
@@ -41,6 +43,6 @@ for arch in v13 v11; do
     echo "$arch $target exit=$?"
     [[ $target != ui ]] || grep -o '<pre id="renderer">[^<]*' "$out/$target-$arch.dom" || true
   done
-  grep -hE 'mali_cmd: unsupported|vkEndCommandBuffer failed|GUILTY_CONTEXT_RESET|zink:' \
+  grep -hE 'mali_cmd: unsupported|vkEndCommandBuffer failed|GUILTY_CONTEXT_RESET|final GL error=|zink:' \
     "$out/msaa-$arch.log" "$out/ui-$arch.log" "$out/gpu-$arch.log" | sort -u || true
 done

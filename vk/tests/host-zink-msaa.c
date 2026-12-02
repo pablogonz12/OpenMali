@@ -35,5 +35,5 @@ int main(void) {
  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
  CHECK(glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE);
  glBindFramebuffer(GL_READ_FRAMEBUFFER,fb);glBlitFramebuffer(0,0,64,64,0,0,64,64,GL_COLOR_BUFFER_BIT,GL_NEAREST);
- glFinish(); fprintf(stderr,"final GL error=%x\n",glGetError()); return 0;
+ glFinish(); GLenum err=glGetError(); fprintf(stderr,"final GL error=%x\n",err); return err != GL_NO_ERROR;
 }
