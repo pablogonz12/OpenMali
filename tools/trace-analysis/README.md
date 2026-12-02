@@ -18,6 +18,11 @@ ordinary descriptor writes and uniform-buffer-only update templates,
 command-buffer re-recording/reset, initial buffer bytes and subsequent
 mapped-memory fills, then resolves descriptor values at queue submission.
 Only the selected buffer's initial snapshot extent is tracked.
+Each result includes the last captured descriptor update event and the
+newest mapped snapshot/fill event for each of the 16 vec4 bytes (newest
+first). Partial overwrites can attribute different bytes to different
+events. A capture event is not an individual application CPU store; it
+may represent a whole dirty page or an initial trimmed snapshot.
 No game capture, shaders, assets, or device identifiers are distributed.
 
 Limitations: not a general Vulkan state tracker. Use only for traces

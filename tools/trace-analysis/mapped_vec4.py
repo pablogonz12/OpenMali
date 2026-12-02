@@ -13,6 +13,24 @@ def inspect(trace, buffer_id, image_id, index_count):
     bindings, templates, descriptors, views, commands = {}, {}, {}, {}, {}
     memory = bytearray()
     memory_id = base = None
+    writes = []
+    descriptor_events = {}
+
+    def sources(offset):
+        # Resolve the newest captured write for each of just 16 queried bytes.
+        # Keep interval metadata rather than another 64 MiB shadow buffer.
+        remaining = set(range(16))
+        result = []
+        for event, kind, start, end in reversed(writes):
+            covered = sorted(j for j in remaining if start <= offset+j < end)
+            if covered:
+                result.append({"event": event, "kind": kind, "vec4_bytes": covered})
+                remaining.difference_update(covered)
+            if not remaining:
+                break
+        if remaining:
+            raise ValueError("missing mapped-byte provenance")
+        return result
 
     def blob(a, size):
         root = trace.parent.resolve()
@@ -36,12 +54,14 @@ def inspect(trace, buffer_id, image_id, index_count):
             elif n == "InitBufferCommand" and a["buffer_id"] == buffer_id:
                 memory_id, base = bindings[buffer_id]
                 memory = bytearray(blob(a, a["data_size"]))
+                writes = [(i, n, 0, len(memory))]
             elif n == "FillMemoryCommand" and a["memory_id"] == memory_id:
                 offset = a["offset"] - base
                 data = blob(a, a["size"])
                 lo, hi = max(offset, 0), min(offset + len(data), len(memory))
                 if hi > lo:
                     memory[lo:hi] = data[lo-offset:hi-offset]
+                    writes.append((i, n, lo, hi))
             elif n == "vkCreateImageView":
                 views[a["pView"]] = a["pCreateInfo"]["image"]
             elif n == "vkCreateDescriptorUpdateTemplate":
@@ -56,12 +76,16 @@ def inspect(trace, buffer_id, image_id, index_count):
                 k = 0
                 for e in entries:
                     for j in range(e["descriptorCount"]):
-                        descriptors[a["descriptorSet"], e["dstBinding"], e["dstArrayElement"]+j] = infos[k]
+                        key = (a["descriptorSet"], e["dstBinding"], e["dstArrayElement"]+j)
+                        descriptors[key] = infos[k]
+                        descriptor_events[key] = i
                         k += 1
             elif n == "vkUpdateDescriptorSets":
                 for d in a.get("pDescriptorWrites") or []:
                     for j, info in enumerate(d.get("pImageInfo") or d.get("pBufferInfo") or []):
-                        descriptors[d["dstSet"], d["dstBinding"], d["dstArrayElement"]+j] = info
+                        key = (d["dstSet"], d["dstBinding"], d["dstArrayElement"]+j)
+                        descriptors[key] = info
+                        descriptor_events[key] = i
                 if a.get("descriptorCopyCount"):
                     raise ValueError("descriptor copies not supported")
             elif n in ("vkBeginCommandBuffer", "vkResetCommandBuffer"):
@@ -92,7 +116,9 @@ def inspect(trace, buffer_id, image_id, index_count):
                             if off < 0 or off+16 > len(memory):
                                 raise ValueError("vec4 outside mapped snapshot")
                             yield {"submit": i, "draw": di, "buffer_offset": off,
-                                   "range": size, "vec4": struct.unpack_from("<4f", memory, off)}
+                                   "range": size, "vec4": struct.unpack_from("<4f", memory, off),
+                                   "descriptor_event": descriptor_events[(s1, 9, 3)],
+                                   "mapped_sources": sources(off)}
 
 
 def main():
