@@ -222,7 +222,8 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
    }
    if (f->has_colour && f->ncolour > 1) {
       /* Internal Buffer Offset of RT n = bytes of the tile colour buffer used by RTs 0..n-1 (alloc = bytes per pixel) */
-      const unsigned tpx = f->tile_log2 ? 1u << f->tile_log2 : 1024u;   /* the effective tile the FBD advertises (mali_cmd shrinks it for big RT totals) */
+      const unsigned tl = f->tile_log2 ? f->tile_log2 : (env->arch == 13 ? env->tile_log2 : 10);
+      const unsigned tpx = 1u << tl;   /* match the effective tile advertised by the FBD */
       unsigned off = (f->colour.rt ? f->colour.rt->alloc : 4u) * tpx;
       p.rt_extra_count = f->ncolour - 1;
       for (unsigned n = 0; n < p.rt_extra_count && n < 3; n++) {
@@ -230,10 +231,9 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
          struct kb_fb_rt *x = &p.rt_extra[n];
          x->va = a->va;
          x->row_stride = a->row_stride ? a->row_stride : f->width * 4;
-         /* the FBD packs Internal Buffer Offset as bytes >> 4, so an offset that is not a multiple of 16 would overlap the
-          * previous target (MALI_TILE_LOG2=2 with two 1-byte formats leaves 4 bytes per target). The tile override that can
-          * produce such a layout is refused in mali_cmd.c; refuse here too, where the encoding is */
-         if (off & 0xf)
+         /* The FBD packs Internal Buffer Offset as a 12-bit field in units of
+          * 16 bytes. Reject misaligned or out-of-range offsets, not silent overlap. */
+         if ((off & 0xf) || (off >> 4) > 0xfffu)
             return -EINVAL;
          x->internal_offset = off;
          x->no_store = !a->store && !a->resolve_va;
@@ -310,9 +310,16 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
       for (unsigned n = 0; f->has_colour && n + 1 < f->ncolour && n < 3; n++)
          bpp += f->colour_x[n].rt ? f->colour_x[n].rt->alloc : 4u;
       unsigned al = ((1u << env->tile_log2) * bpp) >> 10;
+      unsigned tl = f->tile_log2 ? f->tile_log2 : env->tile_log2 - (msaa ? 2 : 0);   /* 4x: smaller tile, same bytes (pixels * samples unchanged) */
+      if (f->has_colour && f->ncolour > 1) {
+         /* MRT offsets and allocation must use the same effective tile, not the
+          * queue's unshrunk default. Round up to KiB; never truncate the field. */
+         al = (((1u << tl) * bpp) + 1023u) >> 10;
+         if (al > 0xffu)
+            return -EINVAL;
+      }
       if (!al)
          al = 1;
-      unsigned tl = f->tile_log2 ? f->tile_log2 : env->tile_log2 - (msaa ? 2 : 0);   /* 4x: smaller tile, same bytes (pixels * samples unchanged) */
       w[11] = (w[11] & ~((0xfu << 9) | (0xffu << 24))) | ((tl & 0xfu) << 9) | (al << 24);
    }
    if (getenv("MALI_PIPE_DBG") && f->ncolour > 1) {
