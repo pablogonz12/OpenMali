@@ -20,6 +20,8 @@ MESA=${MESA_SRC:-$D/third_party/mesa}
 TARGET=${MALI_TARGET:-native}
 B=${MESA_BUILD:-$D/third_party/build-vk}
 POLY_BUILD=${POLY_BUILD:-$D/third_party/build-poly}
+# Aliases and trailing slashes must share the same lock identity.
+POLY_BUILD=$(realpath -m -- "$POLY_BUILD")
 [ "${1:-}" = --one-time ] && shift
 [ $# -gt 0 ] && TARGET=$1
 case $TARGET in
