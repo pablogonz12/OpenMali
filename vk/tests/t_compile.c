@@ -333,8 +333,8 @@ test_push256(void)
          struct mali_compiled c;
          char err[256] = "";
          if (mali_compile(&o, &c, err, sizeof err)) { g_fail++; printf("  v%u %s: %s\n", arch, cases[k].f, err); free(s.w); continue; }
-         /* the push block ends at: VS word 10 (byte 40) + 64, FS v13 word 6 (byte 24) + 64, else word 0 + 64 */
-         unsigned push_base = cases[k].st == MALI_STAGE_VERTEX ? 40 : (arch == 13 && cases[k].st == MALI_STAGE_FRAGMENT ? 24 : 0);
+         /* Independent ABI expectation: VS byte 40, v13 FS byte 48, others byte 0. */
+         unsigned push_base = cases[k].st == MALI_STAGE_VERTEX ? 40 : (arch == 13 && cases[k].st == MALI_STAGE_FRAGMENT ? 48 : 0);
          unsigned end = (push_base + 256) / 4;
          CHECK(c.push_const_bytes == 256, "v%u %s: reads the word at offset 252 (push_const_bytes %u)", arch, cases[k].f, c.push_const_bytes);
          CHECK(c.fau_reserved >= end, "v%u %s: fau_reserved %u does not cover the push block (needs %u)", arch, cases[k].f, c.fau_reserved, end);

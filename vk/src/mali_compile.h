@@ -13,6 +13,19 @@ extern "C" {
 
 enum mali_stage { MALI_STAGE_VERTEX = 0, MALI_STAGE_FRAGMENT = 1, MALI_STAGE_COMPUTE = 2 };
 
+/* v13 graphics FAU ABI: blend constants occupy words 0..3, four RT
+ * conversion pairs occupy words 4..11. Keep API pushes outside both. */
+#define MALI_V13_FS_BLEND_FIRST 4u
+#define MALI_V13_FS_BLEND_COUNT 4u
+#define MALI_V13_FS_PUSH_BASE ((MALI_V13_FS_BLEND_FIRST + 2u * MALI_V13_FS_BLEND_COUNT) * 4u)
+
+static inline unsigned
+mali_default_push_base(unsigned arch, enum mali_stage stage)
+{
+   return stage == MALI_STAGE_VERTEX ? 40u :
+          arch == 13 && stage == MALI_STAGE_FRAGMENT ? MALI_V13_FS_PUSH_BASE : 0u;
+}
+
 #define MALI_VARYING_BLOB_MAX 1024
 
 /* VS varying layout, passed to the FS compile so that it reads the varying buffer (LD_VAR_BUF_IMM). Opaque bytes. */
@@ -42,7 +55,7 @@ struct mali_compile_opts {
    unsigned xfb_pc;               /* VS only: push-constant offset of the 4 XFB buffer addresses (app push size) */
    unsigned xfb;                  /* VS only: the pipeline layout reserves 32 B at xfb_pc for them (0 = no XFB) */
    unsigned fau_reserved;         /* 32-bit FAU words owned by the driver; 0 = default (VS 24, FS 8, CS 8) */
-   unsigned push_base;            /* byte offset of the API push constant block inside the FAU table; VS default 40 (words 0-5 viewport, 6 BaseVertex, 7 BaseInstance, 8 DrawIndex), else 0 */
+   unsigned push_base;            /* byte offset of API pushes in the FAU; default from mali_default_push_base() */
    int push_base_set;             /* 0: use the default above */
    const struct mali_varying_blob *link_vs;   /* FS: layout produced by the VS compile; NULL = attribute-descriptor varyings */
    /* VS: the fragment shader that consumes the outputs, so the noperspective bitfield the backend asks for

@@ -718,7 +718,7 @@ mali_meta_preload(struct mali_meta_mem *mem, enum mali_preload_kind kind, const 
    d->gfx.vs_va = g_pre_vs.vs_va;
    d->gfx.fs_va = g_pre[slot].fs_va;
    d->gfx.push_base[0] = 40;
-   d->gfx.push_base[1] = g_dev.arch == 13 ? 24 : 0;
+   d->gfx.push_base[1] = mali_default_push_base(g_dev.arch, MALI_STAGE_FRAGMENT);
    d->gfx.depth_func = 7;   /* ALWAYS */
    uint32_t pc[4] = { src->row[0], src->row[1], src->arg, src->bpp };
    if (kind == MALI_PRELOAD_COLOUR) {

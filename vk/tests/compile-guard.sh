@@ -6,7 +6,7 @@
 # reviewed at. Usage: compile-guard.sh [--bless]. Exit 0 = recorded state matches.
 set -eu
 V=$(cd "$(dirname "$0")/.." && pwd); G=$V/tests/compile-guard.txt
-FILES="src/mali_compile.c src/mali_descriptor_lower.c src/mali_descriptor_lower.h src/mali_pipeline_layout_flat.h"
+FILES="src/mali_compile.c src/mali_compile.h src/mali_descriptor_lower.c src/mali_descriptor_lower.h src/mali_pipeline_layout_flat.h"
 # the version line itself (and its comment) is excluded: bumping it must not change the hash
 cur_ver=$(sed -n 's/^#define MALI_COMPILE_VERSION \([0-9]*\).*/\1/p' "$V/src/mali_compile.c")
 cur_hash=$(cd "$V"; for f in $FILES; do grep -v '^#define MALI_COMPILE_VERSION ' "$f"; done | sha256sum | cut -d' ' -f1)

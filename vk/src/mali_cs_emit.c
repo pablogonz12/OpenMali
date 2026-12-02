@@ -471,8 +471,8 @@ fau:;
    }
    if (v13) {
       for (unsigned i = 0; i < (f->has_colour && f->ncolour > 1 ? f->ncolour : 1u); i++) {
-         ffau[4 + 2 * i] = o->bl23[i][0];   /* RT i at words 4 + 2i (RT0 hardware-proven; RT1..3 unverified, see lane report) */
-         ffau[5 + 2 * i] = o->bl23[i][1];
+         ffau[MALI_V13_FS_BLEND_FIRST + 2 * i] = o->bl23[i][0];   /* RT0 hardware-proven; RT1..3 unverified */
+         ffau[MALI_V13_FS_BLEND_FIRST + 2 * i + 1] = o->bl23[i][1];
       }
    }
    if (g->blend_va && d->fx.blend_en)

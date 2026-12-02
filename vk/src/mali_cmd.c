@@ -277,6 +277,7 @@ mali_cmd_bind_shaders(struct vk_command_buffer *vk, uint32_t stage_count, const 
       } else if (stages[i] == MESA_SHADER_FRAGMENT) {
          cmd->gfx.fs = c;
          cmd->gfx.fs_va = va;
+         cmd->gfx.push_base[1] = mali_default_push_base(c->arch, MALI_STAGE_FRAGMENT);
       } else {
          unsupported(cmd, "stage");
          return;

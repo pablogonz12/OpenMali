@@ -25,6 +25,8 @@
 #include "kbase.h"
 #include "kbase_uapi.h"
 #include "kbase_draw.h"
+#include "kbase_cs.h"
+#include "kbase_cs_v13.h"
 #include "kbase_fb.h"
 #include "kbase_samples.h"
 #if ARCH == 13
@@ -339,6 +341,124 @@ static struct mali_hw make_hw(void)
                               .sync_va = F.sync.gpu_va};
    return hw;
 }
+
+#if ARCH == 13
+/* Inspect the actual emitted FAU and blend descriptor bytes, without kicking
+ * a GPU. The shader metadata is synthetic: this checks packing, not shader
+ * execution or the as-yet-unverified v13 MRT hardware routing. */
+static void
+test_v13_mrt_fau(void)
+{
+   const unsigned base = mali_default_push_base(13, MALI_STAGE_FRAGMENT);
+   const unsigned counts[] = {1, 2, 4};
+   struct mali_imm imm = {80, 0xdecafbadu};
+   for (unsigned k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+      unsigned nrt = counts[k];
+      int before = g_fail;
+      struct fx local = {0};
+      local.ar.bo.size = 64 * 1024;
+      local.ar.bo.cpu = calloc(1, local.ar.bo.size);
+      local.ar.bo.gpu_va = 0x5f10000000ull;
+      CHECK(local.ar.bo.cpu, "MRT FAU scratch arena");
+      if (!local.ar.bo.cpu)
+         return;
+      struct mali_hw hw = make_hw();
+      hw.user = &local;
+      hw.env.heap_desc_ready = true;
+      struct mali_compiled fs = g_fs;
+      fs.fau_count = 96;
+      fs.fau_reserved = 80;
+      fs.nimm = 1;
+      fs.imm = &imm;
+      fs.push_const_bytes = MALI_PUSH_MAX;
+      fs.fs_colour_mask = (1u << nrt) - 1;
+      struct mali_frame f = {.width = 64, .height = 64, .area = {0, 0, 64, 64},
+                             .has_colour = true, .ncolour = nrt, .samples = 1,
+                             .tile_log2 = 8};
+      for (unsigned i = 0; i < nrt; i++) {
+         struct mali_att *att = i ? &f.colour_x[i - 1] : &f.colour;
+         att->va = F.rt.gpu_va + i * 64 * 64 * 4;
+         att->row_stride = 64 * 4;
+         att->store = true;
+      }
+      struct mali_draw d = {.dirty = MALI_D_ALL, .count = 3, .instance_count = 1,
+                            .vp = {0, 0, 64, 64, 0, 1}, .sc = {0, 0, 64, 64},
+                            .sc_set = true};
+      d.gfx.vs = &g_vs;
+      d.gfx.fs = &fs;
+      d.gfx.vs_va = F.shd.gpu_va;
+      d.gfx.fs_va = F.shd.gpu_va + 512;
+      d.gfx.samples = 1;
+      d.gfx.prim = 8;
+      d.gfx.push_base[0] = mali_default_push_base(13, MALI_STAGE_VERTEX);
+      d.gfx.push_base[1] = base;
+      for (unsigned j = 0; j < MALI_PUSH_MAX; j++)
+         d.push[1][j] = (uint8_t)(j ^ 0xa5u);
+      uint64_t *cs = NULL;
+      unsigned n = 0;
+      int rc = mali_frame_add_draw(&f, &d);
+      if (!rc) {
+         kb_arena_begin(&local.ar);
+         rc = mali_frame_build(&hw, &f, &cs, &n);
+      }
+      CHECK(rc == 0, "MRT FAU build nrt=%u: %d", nrt, rc);
+      if (rc)
+         goto cleanup;
+
+      uint32_t regs[128] = {0};
+      bool seen[128] = {0}, ran = false;
+      for (unsigned i = 0; i < n; i++) {
+         unsigned op = cs[i] >> 56, r = (cs[i] >> 48) & 0xff;
+         if (op == KB13_CS_OP_RUN_IDVS2) {
+            ran = true;
+            break;
+         }
+         if (op == KB_CS_OP_MOVE32 && r < 128) {
+            regs[r] = (uint32_t)cs[i];
+            seen[r] = true;
+         } else if (op == KB_CS_OP_MOVE48 && r < 127) {
+            regs[r] = (uint32_t)cs[i];
+            regs[r + 1] = (cs[i] >> 32) & 0xffff;
+            seen[r] = seen[r + 1] = true;
+         }
+      }
+      unsigned fr = KB13_IDVS_FRAGMENT_FAU, br = KB13_IDVS_BLEND_DESC;
+      bool ready = ran && seen[fr] && seen[fr + 1] && seen[br] && seen[br + 1];
+      CHECK(ready, "MRT FAU/blend register setup missing nrt=%u", nrt);
+      if (!ready)
+         goto cleanup;
+      uint64_t fa = regs[fr] | ((uint64_t)regs[fr + 1] << 32);
+      uint64_t ba = (regs[br] | ((uint64_t)regs[br + 1] << 32)) & ~15ull;
+      size_t fbytes = (size_t)(fa >> 56) * 8;
+      fa &= 0x00ffffffffffffffull;
+      uint64_t lo = local.ar.bo.gpu_va, hi = lo + local.ar.bo.size;
+      bool ranges = fa >= lo && fa <= hi && fbytes <= hi - fa &&
+                    fbytes >= base + MALI_PUSH_MAX && fbytes >= (imm.word + 1) * 4 &&
+                    ba >= lo && ba <= hi && nrt * 16 <= hi - ba;
+      CHECK(ranges, "MRT FAU/blend out of bounds nrt=%u", nrt);
+      if (!ranges)
+         goto cleanup;
+      const uint8_t *fp = (const uint8_t *)local.ar.bo.cpu + (fa - lo);
+      const uint8_t *bp = (const uint8_t *)local.ar.bo.cpu + (ba - lo);
+      CHECK(!memcmp(fp + base, d.push[1], MALI_PUSH_MAX),
+            "MRT FAU pushes clobbered nrt=%u base=%u", nrt, base);
+      uint32_t actual_imm;
+      memcpy(&actual_imm, fp + imm.word * 4, 4);
+      CHECK(actual_imm == imm.value, "MRT FAU immediate clobbered nrt=%u", nrt);
+      for (unsigned i = 0; i < nrt; i++) {
+         /* Independent slot expectation, not derived from the encoder macro. */
+         CHECK(!memcmp(fp + 16 + 8 * i, bp + 16 * i + 8, 8),
+               "MRT FAU blend pair differs nrt=%u rt=%u", nrt, i);
+      }
+cleanup:
+      if (g_fail == before)
+         printf("{\"test\":\"v13_mrt_fau\",\"targets\":%u,\"pass\":true}\n", nrt);
+      free(cs);
+      mali_frame_finish(&f);
+      free(local.ar.bo.cpu);
+   }
+}
+#endif
 
 /* Clear words of the RAW (non-blendable) render targets: the packed pixel replicated like pan_pack_raw (mali_render.c raw_special_words) */
 static void
@@ -763,6 +883,9 @@ int main(int argc, char **argv)
    if (extra) {
       uint32_t n0 = F.nsubmit;
       test_provoking(pool, vbh);
+#if ARCH == 13
+      test_v13_mrt_fau();
+#endif
       (void)n0;
    }
 

@@ -414,7 +414,7 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
                  g->vs_plain_va, g->vs_va);
    }
    g->push_base[0] = 40;
-   g->push_base[1] = arch == 13 ? 24 : 0;   /* v13: FAU words 4,5 hold the blend descriptor */
+   g->push_base[1] = mali_default_push_base(arch, MALI_STAGE_FRAGMENT);
    g->depth_func = VK_COMPARE_OP_ALWAYS;
    if (st.ds) {
       g->depth_test = st.ds->depth.test_enable;
