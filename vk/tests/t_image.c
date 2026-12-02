@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* M5 offline tests: format table, image layout, descriptor bytes vs libkbase (hardware-proven). No GPU. Usage: t_image [-v] */
 #include "../src/mali_image.h"
+#include "../src/mali_crc.h"
 #include "../src/mali_rtfmt_tab.h"
 #include "../../libkbase/include/kbase_draw.h"
 
@@ -174,6 +175,29 @@ test_depth(unsigned arch)
    /* the clump format differs per element size; compare address, size, stride, dims only (words 1..7) */
    CHECK(payload[1] == gp[1] && payload[2] == gp[2] && payload[3] == gp[3], "depth plane addr/size words");
    CHECK(((tex.w[0] >> 10) & 0x3fffff) == f.plane[0].hw || f.plane[0].hw == 0, "depth tex hw");
+   CHECK((tex.w[2] & 0xfff) == (0 | (4 << 3) | (4 << 6) | (5 << 9)), "depth RG01 swizzle %03x", tex.w[2] & 0xfff);
+   v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                      VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A };
+   CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "depth identity emit");
+   CHECK((tex.w[2] & 0xfff) == (0 | (4 << 3) | (4 << 6) | (5 << 9)), "depth identity RG01 %03x", tex.w[2] & 0xfff);
+   v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R,
+                                      VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_G };
+   CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "depth mapped emit");
+   CHECK((tex.w[2] & 0xfff) == (5 | (0 << 3) | (5 << 6) | (4 << 9)), "depth mapped %03x", tex.w[2] & 0xfff);
+   d.format = VK_FORMAT_D16_UNORM;
+   CHECK(mali_image_layout_init(arch, &d, &l) == 0, "d16 layout");
+   v.format = d.format;
+   v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                      VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_IDENTITY };
+   CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "d16 rgbi emit");
+   CHECK(((tex.w[2] >> 9) & 7) == 5, "d16 gather alpha must select one");
+   uint32_t sampled_word = tex.w[2];
+   mali_input_attachment_desc(VK_IMAGE_ASPECT_DEPTH_BIT, &tex);
+   CHECK((tex.w[2] & 0xfff) == 0x688, "d16 input descriptor identity %03x", tex.w[2] & 0xfff);
+   CHECK((tex.w[2] & ~0xfffu) == (sampled_word & ~0xfffu), "input descriptor retained non-swizzle bits");
+   tex.w[2] = sampled_word;
+   mali_input_attachment_desc(VK_IMAGE_ASPECT_COLOR_BIT, &tex);
+   CHECK(tex.w[2] == sampled_word, "color input descriptor changed");
 }
 
 static void
@@ -248,6 +272,17 @@ test_sampler(unsigned arch)
    /* bits 21 (round to nearest even) and 26 (clamp integer array index) are genxml defaults libkbase omits */
    cmp_words("sampler", o.w, g, (1u << 21) | (1u << 26));
 
+   /* vkcube capture: nearest, normalised clamp-to-edge on all axes, LOD 0,
+    * compare disabled, opaque white float border. The runtime supplies the border value. */
+   ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+   ci.maxAnisotropy = 1.0f;
+   for (unsigned i = 0; i < 4; i++) s.border_color_value.float32[i] = 1.0f;
+   mali_sampler_pack(arch, &ci, &s, &o);
+   CHECK(o.w[0] == 0x1a899901 && o.w[1] == 0 && o.w[2] == 0 && o.w[3] == 0,
+         "vkcube sampler state %08x %08x %08x %08x", o.w[0], o.w[1], o.w[2], o.w[3]);
+   CHECK(o.w[4] == 0x3f800000 && o.w[5] == 0x3f800000 && o.w[6] == 0x3f800000 && o.w[7] == 0x3f800000,
+         "vkcube border %08x %08x %08x %08x", o.w[4], o.w[5], o.w[6], o.w[7]);
+
    ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
    ci.magFilter = VK_FILTER_LINEAR;
@@ -284,6 +319,12 @@ test_sampler(unsigned arch)
    bcm.components = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R };
    mali_sampler_pack(arch, &ci, &s, &o);
    CHECK(o.w[4] == 4 && o.w[5] == 2 && o.w[6] == 3 && o.w[7] == 4, "one/a->r border %u %u %u %u", o.w[4], o.w[5], o.w[6], o.w[7]);
+   ci.pNext = NULL;
+   ci.addressModeU = ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+   for (unsigned i = 0; i < 4; i++) s.border_color_value.float32[i] = 1.0f;
+   mali_sampler_pack(arch, &ci, &s, &o);
+   CHECK(o.w[4] == 0x3f800000 && o.w[5] == 0x3f800000 &&
+         o.w[6] == 0x3f800000 && o.w[7] == 0x3f800000, "custom float border packed");
 }
 
 static void
@@ -378,9 +419,43 @@ test_afbc_wiring(unsigned arch)
    CHECK(mali_image_plain_layout(arch, &c2, &d2, true, &on) == 0 && on.afbc && on.size == 4 * on.afbc_lay.array_stride, "afbc layers");
 }
 
+static void
+test_crc_groundwork(void)
+{
+   uint32_t stride;
+   uint64_t size;
+   CHECK(mali_crc_layout(11, 1, 1, &stride, &size) && stride == 64 && size == 192, "v11 1x1 CRC layout");
+   CHECK(mali_crc_layout(13, 1, 1, &stride, &size) && stride == 64 && size == 320, "v13 1x1 CRC layout");
+   CHECK(mali_crc_layout(10, 1920, 1080, &stride, &size) && stride == 960 && size == 65344, "v10 1080p CRC layout");
+   for (unsigned arch = 10; arch <= 11; arch++) {
+      CHECK(mali_crc_layout(arch, 1600, 720, &stride, &size) && stride == 832 && size == 38336,
+            "v%u 1600x720 CRC layout", arch);
+      CHECK(mali_crc_layout(arch, 1664, 704, &stride, &size) && stride == 832 && size == 36672,
+            "v%u 1664x704 CRC layout", arch);
+   }
+   CHECK(!mali_crc_layout(11, 0, 1, &stride, &size), "zero width rejected");
+   CHECK(!mali_crc_layout(9, 1, 1, &stride, &size), "unknown arch rejected");
+   CHECK(!mali_crc_layout(11, UINT32_MAX, 1, &stride, &size), "stride overflow rejected");
+   struct mali_crc_candidate c = { .format = VK_FORMAT_R8G8B8A8_UNORM, .width = 64, .height = 32,
+      .framebuffer_width = 64, .framebuffer_height = 32, .samples = 1, .layers = 1,
+      .view_layers = 1, .rt_count = 1, .colour = true };
+   CHECK(mali_crc_eligible(&c), "eligible CRC");
+   const VkFormat formats[] = { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+   for (unsigned i = 0; i < 3; i++) { c.format = formats[i]; CHECK(mali_crc_eligible(&c), "eligible format"); }
+   c.format = VK_FORMAT_R16_SFLOAT; CHECK(!mali_crc_eligible(&c), "format rejected");
+   c.format = VK_FORMAT_R8G8B8A8_UNORM;
+#define REJECT(field, value) do { struct mali_crc_candidate q = c; q.field = value; CHECK(!mali_crc_eligible(&q), #field " rejected"); } while (0)
+   REJECT(samples, 4); REJECT(layers, 2); REJECT(view_layers, 2); REJECT(mip, 1);
+   REJECT(rt_index, 1); REJECT(rt_count, 2); REJECT(colour, false);
+   REJECT(framebuffer_width, 63); REJECT(framebuffer_height, 31);
+   REJECT(external, true); REJECT(imported, true); REJECT(exported, true); REJECT(wsi, true);
+#undef REJECT
+}
+
 int
 main(int argc, char **argv)
 {
+   test_crc_groundwork();
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
    struct timespec t0, t1;

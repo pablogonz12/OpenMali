@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 static int g_fail, g_verbose;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -130,6 +131,24 @@ test_pairing(void)
    free(vs.w); free(fs.w);
 }
 
+static void
+test_helper_threads(void)
+{
+   struct spv plain = load("var.frag.spv"), deriv = load("demote.frag.spv");
+   if (!plain.w || !deriv.w) { free(plain.w); free(deriv.w); return; }
+   for (unsigned arch = 10; arch <= 13; arch++) {
+      if (arch == 12) continue;
+      struct mali_compiled c;
+      if (compile(arch, MALI_STAGE_FRAGMENT, &plain, NULL, "", &c)) { g_fail++; continue; }
+      CHECK(!c.fs_requires_helper_threads, "v%u plain shader requires helpers", arch);
+      mali_compiled_free(&c);
+      if (compile(arch, MALI_STAGE_FRAGMENT, &deriv, NULL, "", &c)) { g_fail++; continue; }
+      CHECK(c.fs_requires_helper_threads, "v%u derivative shader lost helper requirement", arch);
+      mali_compiled_free(&c);
+   }
+   free(plain.w); free(deriv.w);
+}
+
 /* A Private global with a constant initializer (DXVK/dxc `static` variables) used to hit an assert in nir_lower_vars_to_ssa. */
 static void
 test_private_init(void)
@@ -162,6 +181,41 @@ test_bda_frag(void)
       mali_compiled_free(&c);
    }
    free(fs.w);
+}
+
+static void
+test_num_workgroups(void)
+{
+   printf("compute gl_NumWorkGroups\n");
+   struct spv cs = load("num_workgroups.comp.spv");
+   if (!cs.w) return;
+   struct mali_lbinding sb = {MALI_DT_STORAGE_BUFFER, 1, 0, 1, 0, MALI_NO_IMM_SAMPLER};
+   struct mali_compile_layout lay = {0};
+   lay.nsets = 1;
+   lay.set[0] = (struct mali_lset){1, 1, 0, &sb};
+   for (unsigned a = 0; a < 3; a++) {
+      unsigned arch = a == 0 ? 10 : a == 1 ? 11 : 13;
+      pid_t pid = fork();
+      if (pid == 0) {
+         struct mali_compile_opts o = {.arch = arch, .stage = MALI_STAGE_COMPUTE,
+            .spirv = cs.w, .spirv_words = cs.n, .layout = &lay, .cache_dir = ""};
+          struct mali_compiled c;
+          char err[256] = "";
+          int ret = mali_compile(&o, &c, err, sizeof err);
+          if (!ret) {
+             /* The emitter relies on this flag and on three accessible words. */
+             if (!c.cs_num_workgroups || c.fau_count < 3 || c.fau_reserved < 4)
+                ret = 1;
+             mali_compiled_free(&c);
+          }
+         _exit(ret ? 1 : 0);
+      }
+      int status = 0;
+      CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+            WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "v%u gl_NumWorkGroups compile failed or aborted (status %d)", arch, status);
+   }
+   free(cs.w);
 }
 
 static void
@@ -686,7 +740,9 @@ main(int argc, char **argv)
    if (getenv("T_COMPILE_GOLDEN")) test_golden();
    else printf("golden: skipped (stale, T_COMPILE_GOLDEN=1 to run)\n");
    test_pairing();
+   test_helper_threads();
    test_compute();
+   test_num_workgroups();
    test_push256();
    test_private_init();
    test_bda_frag();

@@ -14,6 +14,7 @@
 
 #include "mali_cmd.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_bc.h"
@@ -130,11 +131,12 @@ emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err, const 
    if (cmd->in_render && getenv("MALI_META_DBG"))
       fprintf(stderr, "mali_meta_vk: %s deferred to the end of the render pass\n", op);
    struct mali_meta_mem *mem = mem_of(cmd);
-   if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: emit %u jobs\n", l->n);
+   if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: %s: emit %u jobs\n", op, l->n);
    for (unsigned i = 0; i < l->n; i++) {
       struct mali_frame f;
       memset(&f, 0, sizeof f);
       f.compute = true;
+      f.profile_meta = true;
       int r = mem ? mali_meta_materialize(&l->j[i], mem, &f.disp) : -ENOMEM;
       if (r) {
          fprintf(stderr, "mali_vk: %s: materialize failed (%d) -> %s\n", op, r,
@@ -251,6 +253,7 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_state, CRC_DEAD_COPY);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
@@ -294,6 +297,7 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(ci->srcBuffer);
    struct mali_image *img = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(img->crc_state, CRC_DEAD_COPY);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, img);
@@ -592,6 +596,7 @@ mali_meta_blit_views(VkCommandBuffer h, const VkBlitImageInfo2 *ci, VkFormat src
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_state, CRC_DEAD_BLIT);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
@@ -613,6 +618,7 @@ mali_CmdResolveImage2(VkCommandBuffer h, const VkResolveImageInfo2 *ci)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_state, CRC_DEAD_RESOLVE);
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
@@ -654,6 +660,7 @@ mali_meta_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout lo,
 {
    CMD(h);
    struct mali_image *img = mali_image_from_handle(image);
+   mali_crc_kill(img->crc_state, CRC_DEAD_CLEAR);
    struct mali_meta_list l = { 0 };
    int err = 0;
    const struct mali_plane_layout *p = mali_image_plane_for_aspect(&img->lay, VK_IMAGE_ASPECT_COLOR_BIT);

@@ -3,6 +3,7 @@
  * CPU mapping, write-combined); type 1: HOST_VISIBLE|CACHED (cached CPU mapping, explicit
  * flush/invalidate). The memory is always CPU mapped; vkMapMemory only hands out the pointer. */
 #include "mali_queue.h"
+#include "mali_crc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -140,6 +141,15 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       mem_release(pdev, mem_sz);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   if (mali_crc_on()) {
+      if (pthread_mutex_init(&mem->binding_lock, NULL)) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         p_atomic_dec(&dev->mem_count);
+         mem_release(pdev, mem_sz);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      mem->binding_tracking = true;
+   }
 
    const bool cached = pAllocateInfo->memoryTypeIndex == 1;
    const uint32_t flags = cached ? MALI_BO_CACHED : 0;
@@ -171,6 +181,7 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
                        flags | (export ? MALI_BO_EXPORT : MALI_BO_HOSTLAZY), &mem->bo);
    }
    if (r != 0) {
+      if (mem->binding_tracking) pthread_mutex_destroy(&mem->binding_lock);
       vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
       p_atomic_dec(&dev->mem_count);
       mem_release(pdev, mem_sz);   /* nothing was committed: give the reservation back */
@@ -190,6 +201,13 @@ mali_FreeMemory(VkDevice _device, VkDeviceMemory _mem, const VkAllocationCallbac
 
    if (!mem)
       return;
+   if (mem->binding_tracking) {
+      pthread_mutex_lock(&mem->binding_lock);
+      for (struct mali_mem_binding *b = mem->bindings; b; b = b->next)
+         b->mem = NULL;
+      pthread_mutex_unlock(&mem->binding_lock);
+      pthread_mutex_destroy(&mem->binding_lock);
+   }
    mali_device_pdev(dev)->backend->bo_free(dev->kdev, &mem->bo);
    /* A BO the kbase pool kept is still committed (kbase_bo_free only moves it to the free list), so its charge stays
     * until the pool really frees it or hands it to the next allocation; that is the pool's release callback. */
@@ -212,12 +230,15 @@ mali_MapMemory(VkDevice _device, VkDeviceMemory _mem, VkDeviceSize offset, VkDev
    }
    if (mem->mapped || offset >= mem->vk.size)
       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
-   mem->mapped = true;
    /* GPU-written, CPU-read memory (the software present reads the rendered image straight out of its mapping):
     * clearing host_lazy here means every later fence wait MEM_SYNCs this BO device->CPU (COHERENT_LOCAL is only
     * inner-shareable, so the CPU cache must be told), which is what makes the PutImage readback see the frame. */
-   if (mali_device_pdev(dev)->backend->bo_host_touch)
-      mali_device_pdev(dev)->backend->bo_host_touch(dev->kdev, &mem->bo);
+   if (mali_device_pdev(dev)->backend->bo_host_touch &&
+       mali_device_pdev(dev)->backend->bo_host_touch(dev->kdev, &mem->bo)) {
+      *ppData = NULL;
+      return vk_device_set_lost(&dev->vk, "failed to drain imported memory dependency");
+   }
+   mem->mapped = true;
    *ppData = (char *)mem->bo.cpu + offset;
    return VK_SUCCESS;
 }

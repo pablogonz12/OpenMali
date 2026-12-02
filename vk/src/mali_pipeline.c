@@ -8,10 +8,12 @@
 #include <string.h>
 
 #include "mali_cmd.h"
+#include "mali_blend.h"
 #include "mali_soft.h"
 #include "mali_cs_emit.h"
 #include "mali_entrypoints.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "vk_enum_to_str.h"
 #include "mali_msaa.h"
 #include "mali_gs.h"
@@ -307,7 +309,9 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
          struct mali_fixed fx = {.blend_en = true, .src_c = f[0], .dst_c = f[1], .src_a = f[2], .dst_a = f[3],
                                  .op_c = a->color_blend_op, .op_a = a->alpha_blend_op};
          uint32_t eq; unsigned cm;
-         if (mali_blend_equation(&fx, &eq, &cm))
+         if (mali_blend_equation(&fx, &eq, &cm) ||
+             (p->fs.fs_blend0_type && st.rp && st.rp->color_attachment_count > 0 &&
+              st.rp->color_attachment_formats[0] != VK_FORMAT_UNDEFINED && mali_blend_constants_need_shader(cm)))
             has_blend = true;
       }
       if (has_blend) {
@@ -383,6 +387,9 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    g->push_base[0] = 40;
    g->push_base[1] = arch == 13 ? 24 : 0;   /* v13: FAU words 4,5 hold the blend descriptor */
    g->depth_func = VK_COMPARE_OP_ALWAYS;
+   g->alpha_to_coverage = st.ms && st.ms->alpha_to_coverage_enable;
+   g->sample_mask_set = true;
+   g->sample_mask = st.ms ? st.ms->sample_mask : 0xffff;
    if (st.ds) {
       g->depth_test = st.ds->depth.test_enable;
       g->depth_write = st.ds->depth.write_enable;
@@ -449,7 +456,7 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
          const struct vk_vertex_binding_state *vb = &st.vi->bindings[a->binding];
          const bool inst = vb->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
          /* instance rate: HW has no zero divisor, panvk uses stride 0 (divisor 1). divisor > 1: 1D POT / NPOT divisor attribute */
-         const struct mali_attr cur = {f.hw, a->binding, a->offset, inst && vb->divisor == 0 ? 0 : vb->stride, inst, inst && vb->divisor == 0,
+         const struct mali_attr cur = {f.hw, a->binding, a->offset, vb->stride, inst, inst && vb->divisor == 0,
                                        inst && vb->divisor > 1 ? vb->divisor : 1, (int)a->format};
          /* sparse locations (dEQP vertex_input layout_skip): the shader reads attribute slot = location, so the skipped slots are filled with a copy
           * of this attribute (a valid binding; the shader never reads them) */
@@ -853,6 +860,18 @@ res_image_view(VkImageView h, struct mali_cmd_target *out)
    VkImageAspectFlags a = v->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ? (v->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) : VK_IMAGE_ASPECT_COLOR_BIT;
    int r = target_of(img, a, v->vk.base_mip_level, v->vk.base_array_layer,
                      v->vk.view_type == VK_IMAGE_VIEW_TYPE_3D, out);
+   out->crc_va = 0;
+   out->crc_row_stride = 0;
+   out->crc_state = NULL;
+   if (!r && img->crc_have && !out->is_zs && v->vk.base_mip_level == 0 &&
+       v->vk.base_array_layer == 0 && v->vk.layer_count == 1 &&
+       out->width == img->vk.extent.width && out->height == img->vk.extent.height) {
+      out->crc_va = img->crc_bo.gpu_va + 64;
+      out->crc_row_stride = img->crc_row_stride;
+      out->crc_state = img->crc_state;
+   } else if (!r && img->crc_have && !out->is_zs) {
+      mali_crc_kill(img->crc_state, CRC_DEAD_SUBRESOURCE);
+   }
    /* VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: an SRGB view of a UNORM image (zink paints the window that way: notes/apilog.md,
     * vfmt=50 over ifmt=44) or the reverse renders with the VIEW's encoding, and target_of() above resolved the image's.
     * PanVK takes the colour attachment format from the image view (panvk_vX_cmd_draw.c:159,171; the blend conversion
@@ -883,6 +902,7 @@ res_image(VkImage h, struct mali_cmd_target *out)
    struct mali_image *img = mali_image_from_handle(h);
    if (!img)
       return -EINVAL;
+   mali_crc_kill(img->crc_state, CRC_DEAD_CLEAR); /* image resolver is used by out-of-pass clears */
    int r = target_of(img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, img->vk.image_type == VK_IMAGE_TYPE_3D, out);
    if (!r)
       out->multi = img->lay.d.levels != 1 || img->lay.d.layers != 1 || img->lay.d.type != VK_IMAGE_TYPE_2D || img->lay.d.samples != 1;
