@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # poly.sh — Mesa's src/poly NIR lowering (geometry + tessellation) as a library, for the target build.sh is building.
 #   ./poly.sh [target]           default $MALI_TARGET (native), writes out/<target>/poly/libpoly_nir.a
-#   ./poly.sh --one-time [t]     also (re)creates the host Mesa configure that generates poly's CL half
+#   ./poly.sh --one-time [t]     compatibility alias; always refresh host-generated CL
 #
 # What is Mesa's and what is ours (notes/gs-design.md §5(i), §"Lane 2 step i"):
 #   * Mesa's: every line of src/poly/nir/*.c, src/poly/{geometry.h,prim.h,tessellator.h,tessellator.h} and the CL half —
@@ -20,8 +20,7 @@ MESA=${MESA_SRC:-$D/third_party/mesa}
 TARGET=${MALI_TARGET:-native}
 B=${MESA_BUILD:-$D/third_party/build-vk}
 POLY_BUILD=${POLY_BUILD:-$D/third_party/build-poly}
-one_time=0
-[ "${1:-}" = --one-time ] && { one_time=1; shift; }
+[ "${1:-}" = --one-time ] && shift
 [ $# -gt 0 ] && TARGET=$1
 case $TARGET in
    native|native-san|native-cov) [ -z "${MESA_BUILD:-}" ] && [ -f "$D/third_party/build-vk-x86-x11/build.ninja" ] && B=$D/third_party/build-vk-x86-x11 ;;
@@ -35,20 +34,26 @@ export PATH=$D/third_party/venv/bin:$PATH
 # 1. The host configure that owns the generated CL half. Its -Dtools=asahi is the smallest switch that turns with_poly on
 #    (meson.build:1046: with_poly = gallium-asahi | asahi-vk | tools=asahi | kosmickrisp-vk); nothing of the AgX driver is
 #    requested here — the only targets we ask ninja for are the poly generated headers and libpoly_nir.a itself.
-if [ $one_time = 1 ] || [ ! -f "$POLY_BUILD/src/poly/cl/libpoly.h" ]; then
-   t0=$SECONDS
-   if [ ! -f "$POLY_BUILD/build.ninja" ]; then
-      meson setup "$POLY_BUILD" "$MESA" -Dbuildtype=release -Db_ndebug=false \
-         -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
-         -Dgallium-drivers= -Dvulkan-drivers= -Dtools=asahi -Dllvm=enabled -Dmesa-clc=enabled \
-         -Dvalgrind=disabled -Dlibunwind=disabled >"$POLY_BUILD.setup.log" 2>&1 \
-         || { echo "poly.sh: meson setup $POLY_BUILD failed (see $POLY_BUILD.setup.log)"; exit 1; }
-   fi
-   # 402 edges: libnir.a, libvtn.a, mesa_clc, vtn_bindgen2, libpoly.spv -> libpoly.{cpp,h}, then the 6 archive members.
-   ninja -C "$POLY_BUILD" src/poly/nir/liblibpoly_nir.a >"$POLY_BUILD.build.log" 2>&1 \
-      || { echo "poly.sh: ninja -C $POLY_BUILD src/poly/nir/liblibpoly_nir.a failed (see $POLY_BUILD.build.log)"; exit 1; }
-   echo "poly.sh: host configure built ($((SECONDS - t0)) s): $(stat -c %s "$POLY_BUILD/src/poly/nir/liblibpoly_nir.a") B thin archive, $(wc -l <"$POLY_BUILD/src/poly/cl/libpoly.cpp") lines libpoly.cpp"
+# Multiple worktrees may share the host build. Serialize generation and
+# target compilation so another invocation cannot rewrite generated inputs.
+mkdir -p "$(dirname "$POLY_BUILD")"
+exec 9>"$POLY_BUILD.lock"
+flock -x 9
+t0=$SECONDS
+if [ ! -f "$POLY_BUILD/build.ninja" ]; then
+   meson setup "$POLY_BUILD" "$MESA" -Dbuildtype=release -Db_ndebug=false \
+      -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
+      -Dgallium-drivers= -Dvulkan-drivers= -Dtools=asahi -Dllvm=enabled -Dmesa-clc=enabled \
+      -Dvalgrind=disabled -Dlibunwind=disabled >"$POLY_BUILD.setup.log" 2>&1 \
+      || { echo "poly.sh: meson setup $POLY_BUILD failed (see $POLY_BUILD.setup.log)"; exit 1; }
 fi
+# Always check source dependencies and both generated outputs through Ninja. 402 cold edges: libnir.a, libvtn.a, mesa_clc, vtn_bindgen2, libpoly.spv -> libpoly.{cpp,h}, then the 6 archive members.
+ninja -C "$POLY_BUILD" src/poly/nir/liblibpoly_nir.a >"$POLY_BUILD.build.log" 2>&1 \
+   || { echo "poly.sh: ninja -C $POLY_BUILD src/poly/nir/liblibpoly_nir.a failed (see $POLY_BUILD.build.log)"; exit 1; }
+for generated in libpoly.h libpoly.cpp; do
+   [ -s "$POLY_BUILD/src/poly/cl/$generated" ] || { echo "poly.sh: missing generated $generated"; exit 1; }
+done
+echo "poly.sh: host configure checked ($((SECONDS - t0)) s): $(stat -c %s "$POLY_BUILD/src/poly/nir/liblibpoly_nir.a") B thin archive, $(wc -l <"$POLY_BUILD/src/poly/cl/libpoly.cpp") lines libpoly.cpp"
 
 # 2. The target's flags, exactly as build.sh takes them (one reference compile line + one link line).
 CMDS=$(cd "$B" && ninja -t commands src/panfrost/vulkan/libvulkan_panfrost.so)

@@ -11,12 +11,26 @@ for s in gs sysvals tess vs; do touch "$T/mesa/src/poly/nir/poly_nir_lower_$s.c"
 touch "$T/mesa/src/poly/nir/poly_nir_passthrough_gs.c" "$T/mesa/src/poly/nir/poly_nir.h"
 touch "$T/mesa/src/poly/geometry.h" "$T/host/src/poly/cl/libpoly.cpp" "$T/host/src/poly/cl/libpoly.h"
 touch "$T/host/build.ninja" "$T/build-a/build.ninja" "$T/build-b/build.ninja"
+mkdir -p "$T/mesa/src/poly/cl" "$T/host/src/poly/nir"
+printf 'initial-cl
+' > "$T/mesa/src/poly/cl/geometry.cl"
+printf 'initial-cl
+' > "$T/host/src/poly/cl/libpoly.cpp"
+printf 'initial-cl
+' > "$T/host/src/poly/cl/libpoly.h"
 cat > "$T/bin/ninja" <<'EOF'
 #!/bin/bash
 case "$*" in
    '-t commands '*)
       printf '%s\n' "mockcc -I. -DABI_TAG=$(basename "$PWD") -o example.o -c panvk_instance.c" 'mockcc -o target example.o';;
-   *) exit 0;;
+   '-C '*)
+      printf 'generate %s
+' "$*" >> "$MOCK_LOG"
+      [ "${MOCK_GENERATOR_FAIL:-0}" = 0 ] || exit 7
+      cp "$MESA_SRC/src/poly/cl/geometry.cl" "$POLY_BUILD/src/poly/cl/libpoly.cpp"
+      cp "$MESA_SRC/src/poly/cl/geometry.cl" "$POLY_BUILD/src/poly/cl/libpoly.h"
+      touch "$POLY_BUILD/src/poly/nir/liblibpoly_nir.a";;
+   *) exit 2;;
 esac
 EOF
 cat > "$T/bin/mockcc" <<'EOF'
@@ -26,7 +40,7 @@ args=("$@")
 for ((i=0;i<$#;i++)); do
    if [[ ${args[i]} == -o ]]; then
       # Include the transitive header's content in this stand-in object.
-      { printf '%s\n' "$*"; cat "$MESA_SRC/src/poly/geometry.h"; } > "${args[i+1]}"
+      { printf '%s\n' "$*"; cat "$MESA_SRC/src/poly/geometry.h"; cat "$POLY_BUILD/src/poly/cl/libpoly.cpp"; } > "${args[i+1]}"
       exit
    fi
 done
@@ -60,6 +74,7 @@ run() {
    if [[ $name == flags ]] && ! grep -q -- '-DNEW_ABI=1' "$archive"; then echo 'FAIL stale flags'; fail=1; fi
    if [[ $name == build-tree ]] && ! grep -q -- '-DABI_TAG=build-b' "$archive"; then echo 'FAIL stale build tree'; fail=1; fi
    if [[ $name == transitive-header ]] && ! grep -q 'new-header-content' "$archive"; then echo 'FAIL stale header'; fail=1; fi
+   if [[ $name == changed-cl ]] && ! grep -q 'new-cl-content' "$archive"; then echo 'FAIL stale generated CL'; fail=1; fi
    if [[ $name == unchanged && $digest != "$initial_digest" ]]; then echo 'FAIL unchanged archive bytes'; fail=1; fi
    if [[ $name == initial ]]; then initial_digest=$digest; fi
 }
@@ -78,4 +93,28 @@ run transitive-header 6
 sleep 1
 touch "$MESA_SRC/src/poly/nir/poly_nir_lower_gs.c"
 run direct-source 6
+# A generated header may exist even when the OpenCL source has changed.
+printf 'new-cl-content
+' > "$MESA_SRC/src/poly/cl/geometry.cl"
+run changed-cl 6
+# Missing generated C++ must be recovered even if its header survives.
+rm "$POLY_BUILD/src/poly/cl/libpoly.cpp"
+if bash "$T/vk/poly.sh" native >/dev/null 2>&1 &&
+   grep -q 'new-cl-content' "$POLY_BUILD/src/poly/cl/libpoly.cpp" &&
+   grep -q 'new-cl-content' "$archive"; then
+   echo 'ok missing generated C++ recovered'
+else
+   echo 'FAIL missing generated C++ not recovered'; fail=1
+fi
+# A stale header must not turn a generator failure into a successful build.
+# Restore the stand-in for the old-script negative control if it was missing.
+cp "$MESA_SRC/src/poly/cl/geometry.cl" "$POLY_BUILD/src/poly/cl/libpoly.cpp"
+before=$(grep -c '^compile ' "$MOCK_LOG")
+if MOCK_GENERATOR_FAIL=1 bash "$T/vk/poly.sh" native >/dev/null 2>&1; then
+   echo 'FAIL generation failure accepted'; fail=1
+elif [ "$(grep -c '^compile ' "$MOCK_LOG")" != "$before" ]; then
+   echo 'FAIL target compilation after generation failure'; fail=1
+else
+   echo 'ok generator failure propagated without target compilation'
+fi
 exit "$fail"
