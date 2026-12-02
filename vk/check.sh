@@ -242,6 +242,7 @@ else echo "FAIL  gs refusals name their reason ($gs_n/6)"; echo "$out" | grep "g
 # that is in libvulkan_mali.so. Host-only and white-box: four GS modules through poly_nir_lower_gs(), each checked for the
 # programs it must produce (copy = our vertex program, pre_gs = compute), its index stride and its count words; plus a
 # vertex module, which must be refused with the stage named.
+run "poly archive freshness" 0 bash "$V/tests/t_poly_archive.sh"
 for g in v11 v13; do
    run "gs_lower $g" 0 "$OUT/t_gs_lower" --spv-dir "$V/shader" --arch "${g#v}"
 done

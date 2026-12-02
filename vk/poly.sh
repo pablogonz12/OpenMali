@@ -65,16 +65,14 @@ CXXFLAGS=$(sed -E 's#-std=(c|gnu)[0-9a-z]+#-std=c++17#; s#-Werror=(implicit-func
 CXXFLAGS="$CXXFLAGS -I$MESA/src -I$POLY_BUILD/src -Wno-invalid-offsetof ${POLY_EXTRA_CFLAGS:-}"
 AR=$(command -v llvm-ar || command -v gcc-ar || command -v ar)
 
-# 3. Compile the unmodified sources for this target and archive them. Idempotent: nothing is redone when the archive is
-#    newer than its inputs, so a repeated vk/build.sh costs one stat.
+# 3. Compile the unmodified sources for this target and archive them.
+#    The six objects must use this invocation's flags and transitive headers.
+#    A timestamp check on the listed sources cannot establish that (for example,
+#    POLY_EXTRA_CFLAGS, the Mesa build directory or poly/geometry.h may change).
+#    Rebuild rather than reuse a potentially ABI-incompatible archive.
 SRC="$MESA/src/poly/nir/poly_nir_lower_gs.c $MESA/src/poly/nir/poly_nir_lower_sysvals.c
      $MESA/src/poly/nir/poly_nir_lower_tess.c $MESA/src/poly/nir/poly_nir_lower_vs.c
      $MESA/src/poly/nir/poly_nir_passthrough_gs.c $POLY_BUILD/src/poly/cl/libpoly.cpp"
-newest=$(ls -t $SRC "$MESA/src/poly/nir/poly_nir.h" "$POLY_BUILD/src/poly/cl/libpoly.h" | head -1)
-if [ -f "$OUT/libpoly_nir.a" ] && [ "$OUT/libpoly_nir.a" -nt "$newest" ] && [ ${MALI_POLY_FORCE:-0} != 1 ]; then
-   echo "poly: libpoly_nir.a up to date ($(stat -c %s "$OUT/libpoly_nir.a") B, $TARGET)"
-   echo "$OUT/libpoly_nir.a"; exit 0
-fi
 mkdir -p "$OBJ"
 cd "$B"   # the target build dir's -I paths are relative to it, as in build.sh
 t0=$SECONDS
