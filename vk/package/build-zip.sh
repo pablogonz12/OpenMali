@@ -5,8 +5,8 @@
 # Output: <outdir>/mali-open-<variant>-<YYYYmmdd>.zip   (outdir default: ./dist)
 # a64-* zips are importable in the app. The "native" zip is x86-64, for verify-zip.sh on the laptop ONLY (the app rejects non-aarch64).
 #
-# --bundle: ALSO write mali-open-bundle-<variant>-<date>.zip (manifest.json + android/ + linux/, the "driver pair" format of DriverBundle.kt).
-#   The bundle id is "PanVK-MaliOpen-<date>" on purpose: DriverPairs.isNonAdreno() only accepts ids matching ^PanVK-..., and only then does
+# --bundle: ALSO write mali-open-bundle-<variant>-<date>-<pair-id>.zip (manifest.json + android/ + linux/).
+#   The bundle id starts with "PanVK-MaliOpen-" on purpose: DriverPairs.isNonAdreno() only accepts ids matching ^PanVK-..., and only then does
 #   the app set BL_OPEN_DRIVER=1 and count the open driver as able to draw (DeviceSupport.openDriverActive/canDraw). The android half
 #   (display side) is a stock PanVK adrenotools driver from the --bundle zip; it is only used for display on non-system-Vulkan phones.
 #
@@ -111,11 +111,16 @@ J
       b=$w/bundle; mkdir -p "$b/android" "$b/linux"
       unzip -q -j "$android_zip" libvulkan_panfrost.so meta.json -d "$b/android"
       cp "$w/libvulkan_panfrost.so" "$w/meta.json" "$w/icd.json" "$w/LICENSE" "$w/NOTICE-MESA.txt" "$w/VERSION" "$b/linux/"
-      tag=PanVK-MaliOpen-$date
+      # Stock DroidDeck removes an installed non-Adreno pair on a tag match.
+      # Keep different packages installed side by side, even on the same day.
+      pair_id=$(cd "$b" && sha256sum android/meta.json android/libvulkan_panfrost.so \
+         linux/meta.json linux/libvulkan_panfrost.so | sha256sum)
+      pair_id=${pair_id:0:32}
+      tag=PanVK-MaliOpen-$pair_id
       cat > "$b/manifest.json" <<J
 {"package":"PanVK-MaliOpen","version":"own ICD 0.1.0 ($var)","tag":"$tag","drivers":{"android":{"path":"android"},"linux":{"path":"linux"}}}
 J
-      bn=mali-open-bundle-$var-$date.zip; rm -f "$out/$bn"
+      bn=mali-open-bundle-$var-$date-$pair_id.zip; rm -f "$out/$bn"
       (cd "$b" && zip -q -X -9 -r "$out/$bn" manifest.json android linux)
       echo "$out/$bn  (bundle, id $tag, android half from $(basename "$android_zip"))"
    fi

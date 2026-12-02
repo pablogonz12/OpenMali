@@ -3,7 +3,7 @@
     ./build-zip.sh [-o outdir] [--bundle <PanVK-Android-adrenotools.zip>] [a64-glibc a64-glibc-wsi a64-glibc-wl native]
     ./verify-zip.sh dist/mali-open-<variant>-<date>.zip
 
-Output in `dist/`: `mali-open-<variant>-<date>.zip` (plain Linux driver), `mali-open-bundle-<variant>-<date>.zip` (with `--bundle`),
+Output in `dist/`: `mali-open-<variant>-<date>.zip` (plain Linux driver), `mali-open-bundle-<variant>-<date>-<pair-id>.zip` (with `--bundle`),
 `mali-open-native-TESTONLY-<date>.zip` (x86-64, laptop verification only; the app rejects it).
 Variants: `a64-glibc` (no WSI platform), `a64-glibc-wsi` (**Wayland + X11 WSI, the one to ship**), `a64-glibc-wl` (Wayland only).
 The default is `a64-glibc a64-glibc-wsi`. Steam's CEF/ANGLE web helper and GLX (zink/kopper) are **X11 clients of Xwayland**, so an
@@ -19,8 +19,12 @@ Build inputs come from `../out/<variant>/` (`../cross/build-cross.sh all`, `../b
   `api_version 1.1.274`. Our own `icd.json`, LICENSE etc. in the zip are ignored by the importer (kept for humans and the verifier).
 * Bundle zip: `DriverBundle.install()` needs `manifest.json` + `android/` + `linux/` halves; the Android half must be an adrenotools-style
   driver (`meta.json` with `libraryName`, aarch64 ELF), so `--bundle` copies a stock PanVK Android half (third-party, Mesa MIT). The bundle
-  tag is `PanVK-MaliOpen-<date>` because `DriverPairs.isNonAdreno()` only recognises ids matching `^PanVK-...`; only such bundles make
+  tag is `PanVK-MaliOpen-<pair-id>` because `DriverPairs.isNonAdreno()` recognises that prefix; only recognised bundles make
   `DeviceSupport.openDriverActive()` true (sets `BL_OPEN_DRIVER=1`, counts as able to draw).
+  The pair ID is derived from both halves' libraries and metadata. DroidDeck 0.7.11's `DriverBundle.install()`
+  removes an existing non-Adreno pair with the same tag. Distinct pairs now have distinct tags and filenames
+  even when packaged on the same day. Reimporting the same pair still replaces it. This preserves the older
+  pair as a rollback option; it does not change DroidDeck's selection, restart or removal behavior.
 * Guest session: `SessionService.kt` ~l.944-960: `LinuxVulkanDriver.resolveIcdPath()` -> env `BL_VK_DRIVER=<.../icd.json>`; the runtime's
   loader wrapper turns that into the ICD file. **If `DeviceSupport.vkBridge()` is true (the default on Mali with `/dev/mali0` and no
   system Vulkan), the ICD env is not set at all**: MaliBridge is used and the imported driver is ignored.
@@ -61,6 +65,11 @@ The laptop has no aarch64 loader/qemu, so `ldd` of the aarch64 libs is not runna
 3 exported loader symbols), and for the native TESTONLY zip runs `t_icd` (loader and `--direct`) and `vulkaninfo --summary` with
 `VK_DRIVER_FILES/VK_ICD_FILENAMES` set to the unpacked `icd.json`, `MALI_BACKEND=fake`, `MALI_FAKE_GPU=v11` and `v13`.
 Last result: all three zips pass.
+
+Run the host-only rollback identity regression with
+`bash test-pair-identity.sh <verified-glibc-wsi.so> <flat-android-driver.zip>`.
+It checks the emitted tags against the stock 0.7.11 format, same-day filename coexistence, and stable identity
+for unchanged inputs. It does not import anything or test device rollback.
 
 ## Known limits
 
