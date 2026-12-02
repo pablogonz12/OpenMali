@@ -95,6 +95,11 @@ mali_CreateDevice_impl(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo
    if (!dev)
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const char *async_ext = getenv("MALI_ASYNC_EXT_WAIT");
+   dev->async_ext_wait = async_ext && strcmp(async_ext, "1") == 0;
+   if (dev->async_ext_wait)
+      fprintf(stderr, "mali_vk: MALI_ASYNC_EXT_WAIT=1: foreign fences gate the GPU queue (experimental)\n");
+
    /* Per-arch entry points (files compiled once per PAN_ARCH, from M6 on) win over the
     * arch-independent ones; the runtime adds its vk_common_* defaults last. */
    struct vk_device_dispatch_table dispatch_table;
@@ -116,8 +121,10 @@ mali_CreateDevice_impl(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo
    vk_device_dispatch_table_from_entrypoints(&dispatch_table, &wsi_device_entrypoints, false);
    dispatch_table.CreateSwapchainKHR = mali_wsi_create_swapchain;   /* mali_wsi.c: X11 diagnostics + no-DRI3 fallback */
    dispatch_table.AcquireNextImageKHR = mali_wsi_acquire_next_image;   /* mali_wsi.c: stage trace around the swapchain wait */
+   dispatch_table.AcquireNextImage2KHR = mali_wsi_acquire_next_image2; /* same, on the chain's wsi_device (CR #323 T3) */
    dispatch_table.QueuePresentKHR = mali_wsi_queue_present;           /* mali_wsi.c: stage trace around present */
    dispatch_table.DestroySwapchainKHR = mali_wsi_destroy_swapchain;   /* mali_wsi.c: release the MIT-SHM segment */
+   dispatch_table.WaitForPresentKHR = mali_wsi_wait_for_present;      /* mali_wsi.c: software X11 chains never complete an id */
 
    result = mali_check_device_features(pdev, pCreateInfo);
    if (result != VK_SUCCESS) {

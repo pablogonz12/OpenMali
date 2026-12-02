@@ -7,15 +7,26 @@
  *    change; pinned here so a change is deliberate). Foreign CPU writers must use DMA_BUF_IOCTL_SYNC / implicit fences.
  *  - VkDeviceMemory (HOSTLAZY) is lazy until touched, then synced every submit
  *  - an arch 11 driver-internal BO (NOCOH) is never synced; with MALI_INT_NOCOH=0 it is
+ *  - MALI_SYNC_DIRTY (CPU -> device): only a VkDeviceMemory BO this driver allocated (HOSTLAZY, not exported) whose CPU
+ *    may have written it since the last sync is MEM_SYNCed at a submit. A BO mapped right now is always synced (the CPU
+ *    can write between any two submits); after vkUnmapMemory one more submit covers the writes and then the BO is clean;
+ *    vkFlushMappedMemoryRanges (bo_host_dirty) dirties it again; MALI_SYNC_DIRTY=0 restores one sync per submit; an
+ *    exported (foreign-writer) or driver-internal BO is never skipped.
  *  - M15: per-BO write tracking. A fence wait CSYNCs only BOs marked with bo_wrote; the fake kernel models a
  *    non-coherent GPU (kb_fake_gpu_write writes a shadow that only MEM_SYNC type 2 makes visible), so an
  *    unmarked GPU write reads back as stale data - that is the case the test asserts on purpose first. */
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <errno.h>
 #include "mali_backend.h"
+#include "mali_crc.h"
+#include "internal.h"
+#include "kbase_uapi.h"
 
 extern const struct mali_backend_ops mali_backend_kbase;
 extern unsigned kb_fake_memsync_count(uint64_t va);
@@ -23,28 +34,89 @@ extern unsigned kb_fake_memsync_count(uint64_t va);
  * type 2 (device->CPU) copies it back, so a skipped sync is observable as stale data. */
 extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t len);
 
-/* two-thread stress for the fallback-sweep request (mem_sync_bos): one side stores it, the other claims it. */
-static void *stress_marker(void *a)
+static struct kb_ctx *injected_ctx;
+int __real_kb_fence_wait_observe(struct kb_ctx *, int, int, void (*)(const struct kb_event *, void *), void *);
+int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
+                                 void (*observe)(const struct kb_event *, void *), void *user)
 {
-   struct { struct mali_kdev *k; struct mali_bo *bo; unsigned n; } *s = a;
-   for (unsigned i = 0; i < s->n; i++) {
-      uint32_t v = 0x70000000u | i;
-      kb_fake_gpu_write(s->bo->gpu_va, 0, &v, sizeof v);
-      mali_backend_kbase.bo_wrote(s->k, NULL);
-   }
-   return NULL;
-}
-static void *stress_waiter(void *a)
-{
-   struct { struct mali_kdev *k; struct mali_bo *bo; unsigned n; } *s = a;
-   static volatile uint64_t cnt = 1;
-   for (unsigned i = 0; i < s->n; i++)
-      mali_backend_kbase.wait_counter(s->k, &cnt, 1, 100);
-   return NULL;
+   return __real_kb_fence_wait_observe(injected_ctx ? injected_ctx : ctx, fd, timeout, observe, user);
 }
 
 static int fails;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+/* Exercise only the concurrent request flag. The fake GPU shadow and MEM_SYNC
+ * copies are not thread-safe, so payload writes happen outside these workers.
+ * Each round has one request and two waits: the first races the request,
+ * the second runs after publication. Exactly one sweep must cover the BO. */
+struct sweep_stress {
+   struct mali_kdev *k;
+   struct mali_bo *bo;
+   unsigned rounds, bad_rounds;
+   pthread_barrier_t barrier;
+};
+
+static void *
+stress_marker(void *arg)
+{
+   struct sweep_stress *s = arg;
+   for (unsigned i = 0; i < s->rounds; i++) {
+      pthread_barrier_wait(&s->barrier);
+      mali_backend_kbase.bo_wrote(s->k, NULL);
+      pthread_barrier_wait(&s->barrier);
+   }
+   return NULL;
+}
+
+static void *
+stress_waiter(void *arg)
+{
+   struct sweep_stress *s = arg;
+   volatile uint64_t cnt = 1;
+   for (unsigned i = 0; i < s->rounds; i++) {
+      unsigned before = kb_fake_memsync_count(s->bo->gpu_va);
+      pthread_barrier_wait(&s->barrier);
+      int r1 = mali_backend_kbase.wait_counter(s->k, &cnt, 1, 100);
+      pthread_barrier_wait(&s->barrier);
+      int r2 = mali_backend_kbase.wait_counter(s->k, &cnt, 1, 100);
+      if (r1 || r2 || kb_fake_memsync_count(s->bo->gpu_va) != before + 1)
+         s->bad_rounds++;
+   }
+   return NULL;
+}
+
+struct race_ctx {
+   const struct mali_backend_ops *b;
+   struct mali_kdev *k;
+   struct mali_bo *bo;
+   int event;
+   pthread_barrier_t barrier;
+   int error;
+};
+
+static void *
+race_marker(void *arg)
+{
+   struct race_ctx *c = arg;
+   pthread_barrier_wait(&c->barrier);
+   for (int i = 0; i < 1000; i++) {
+      c->b->bo_import_buffer_reader(c->k, c->bo);
+      c->b->bo_host_touch(c->k, c->bo);
+      c->b->bo_host_unmap(c->k, c->bo);
+   }
+   return NULL;
+}
+
+static void *
+race_waiter(void *arg)
+{
+   struct race_ctx *c = arg;
+   pthread_barrier_wait(&c->barrier);
+   for (int i = 0; i < 1000; i++)
+      if (c->b->fence_wait(c->k, c->event, 10) != 0)
+         c->error = 1;
+   return NULL;
+}
 
 int main(void)
 {
@@ -67,6 +139,102 @@ int main(void)
    int fd = b->bo_export(k, &src);
    if (fd < 0 || b->bo_import(k, fd, 65536, 0, &imp)) { printf("FAIL  bo_export/import\n"); return 1; }
 
+   {
+      struct mali_bo reader;
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      EXPECT(b->has_observable_imports && !b->has_observable_imports(k),
+             "unread import does not need fence import sweep");
+      setenv("MALI_SYNC_IMPORTS_ALWAYS", "1", 1);
+      EXPECT(b->has_observable_imports(k), "always-sync makes unread import observable");
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      if (b->bo_import(k, fd, 65536, 0, &reader)) { printf("FAIL  reader import\n"); return 1; }
+      b->bo_host_touch(k, &reader);
+      EXPECT(b->has_observable_imports(k), "CPU-touched import requires fence sweep");
+      b->bo_host_unmap(k, &reader);
+      EXPECT(b->has_observable_imports(k), "unmapped import retains sticky CPU-reader state");
+      b->bo_free(k, &reader);
+      EXPECT(!b->has_observable_imports(k), "freed CPU reader no longer requires fence sweep");
+   }
+
+   {
+      int event = eventfd(1, EFD_CLOEXEC);
+      struct mali_bo reader, escape;
+      if (b->bo_import(k, fd, 65536, 0, &reader) || b->bo_import(k, fd, 65536, 0, &escape)) {
+         printf("FAIL  profile import allocation\n"); return 1;
+      }
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+      unsigned n = kb_fake_memsync_count(imp.gpu_va);
+      EXPECT(event >= 0, "import test eventfd");
+      if (event >= 0) {
+         EXPECT(b->fence_wait(k, event, 10) == 0, "import blocking wait");
+         EXPECT(kb_fake_memsync_count(imp.gpu_va) == n, "unmapped import skipped on blocking wait");
+         b->bo_host_touch(k, &imp); /* vkMapMemory */
+         n = kb_fake_memsync_count(imp.gpu_va);
+         EXPECT(b->fence_wait(k, event, 10) == 0 && kb_fake_memsync_count(imp.gpu_va) == n + 1,
+                "mapped import synced on blocking wait");
+         unsigned char mapped_value = 0x52;
+         for (int i = 0; i < 3; i++) {
+            mapped_value++;
+            EXPECT(kb_fake_gpu_write(imp.gpu_va, 0, &mapped_value, 1) == 0 &&
+                   b->fence_wait(k, event, 10) == 0 && *(unsigned char *)imp.cpu == mapped_value,
+                   "persistently mapped import sees GPU write after wait %d", i + 1);
+         }
+         b->bo_host_unmap(k, &imp);
+         mapped_value = 0x69;
+         EXPECT(kb_fake_gpu_write(imp.gpu_va, 0, &mapped_value, 1) == 0 &&
+                b->fence_wait(k, event, 10) == 0, "GPU write and wait after unmap");
+         b->bo_host_touch(k, &imp);
+         EXPECT(*(unsigned char *)imp.cpu == mapped_value, "remap sees invalidated import");
+         b->bo_host_unmap(k, &imp);
+         n = kb_fake_memsync_count(imp.gpu_va);
+         EXPECT(b->fence_wait(k, event, 10) == 0 && kb_fake_memsync_count(imp.gpu_va) == n + 1,
+                "previously exposed import remains in sweep");
+
+         const unsigned char value = 0xa7;
+         EXPECT(kb_fake_gpu_write(reader.gpu_va, 0, &value, 1) == 0, "fake GPU writes imported image");
+         n = kb_fake_memsync_count(reader.gpu_va);
+         EXPECT(b->fence_wait(k, event, 10) == 0 && kb_fake_memsync_count(reader.gpu_va) == n,
+                "driver image not synced before first CPU reader");
+         b->bo_host_touch(k, &reader); /* present_image_cpu_sync, after the queue fence */
+         EXPECT(kb_fake_memsync_count(reader.gpu_va) == n + 1 && *(unsigned char *)reader.cpu == value,
+                "driver CPU reader receives fresh imported image");
+
+         setenv("MALI_SYNC_IMPORTS_ALWAYS", "1", 1);
+         n = kb_fake_memsync_count(escape.gpu_va);
+         EXPECT(b->fence_wait(k, event, 10) == 0 && kb_fake_memsync_count(escape.gpu_va) == n + 1,
+                "escape hatch syncs untouched import");
+         n = kb_fake_memsync_count(escape.gpu_va);
+         b->bo_host_touch(k, &escape);
+         EXPECT(kb_fake_memsync_count(escape.gpu_va) == n, "escape hatch adds no lazy ioctl");
+         unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
+         /* BindBufferMemory pins imported index/indirect buffers; app unmap must not lose the reader. */
+         b->bo_import_buffer_reader(k, &escape);
+         b->bo_host_unmap(k, &escape);
+         n = kb_fake_memsync_count(escape.gpu_va);
+         EXPECT(b->fence_wait(k, event, 10) == 0 && kb_fake_memsync_count(escape.gpu_va) == n + 1,
+                "driver indirect buffer stays in sweep after application unmap");
+         struct race_ctx race = {.b = b, .k = k, .bo = &escape, .event = event};
+         pthread_t marker, waiter;
+         pthread_barrier_init(&race.barrier, NULL, 3);
+         int m = pthread_create(&marker, NULL, race_marker, &race);
+         int w = pthread_create(&waiter, NULL, race_waiter, &race);
+         if (m || w) {
+            printf("FAIL  cannot start concurrent test\n");
+            return 1;
+         }
+         pthread_barrier_wait(&race.barrier);
+         pthread_join(marker, NULL);
+         pthread_join(waiter, NULL);
+         pthread_barrier_destroy(&race.barrier);
+         n = kb_fake_memsync_count(escape.gpu_va);
+         EXPECT(!race.error && b->fence_wait(k, event, 10) == 0 &&
+                kb_fake_memsync_count(escape.gpu_va) == n + 1,
+                "concurrent import reader marking and fence sweeps remain tracked");
+         close(event);
+      }
+      b->bo_free(k, &reader);
+      b->bo_free(k, &escape);
+   }
    {  /* hot BO (arena): written only by the frame build, so host_sync leaves it to submit_cs: exactly one MEM_SYNC per CS submit */
       unsigned h0n = kb_fake_memsync_count(hot.gpu_va);
       b->host_sync(k);
@@ -92,8 +260,58 @@ int main(void)
    EXPECT(kb_fake_memsync_count(exp.gpu_va) - e0 >= N, "mapped export (persistent map): synced at each of %d submits (%u)", N, kb_fake_memsync_count(exp.gpu_va) - e0);
    EXPECT(kb_fake_memsync_count(hl.gpu_va) - h0 >= N, "mapped VkDeviceMemory: synced at each of %d submits (%u)", N, kb_fake_memsync_count(hl.gpu_va) - h0);
    EXPECT(kb_fake_memsync_count(expc.gpu_va) - c0 >= 2 * N, "CACHED export: never lazy, synced at each submit (%u)", kb_fake_memsync_count(expc.gpu_va) - c0);
-   EXPECT(kb_fake_memsync_count(imp.gpu_va) - i0 == 0, "imported dma-buf: untracked, no per-submit MEM_SYNC (known gap, pre-existing)");
+   EXPECT(kb_fake_memsync_count(imp.gpu_va) - i0 == 0, "imported dma-buf: no CPU-to-device submit MEM_SYNC");
 
+
+   /* ---- MALI_SYNC_DIRTY: CPU -> device MEM_SYNC only for the BOs the CPU may have written ---- */
+   {
+      struct mali_bo u, ex;
+      /* The policy is read from the environment at every sync, so an inherited MALI_SYNC_DIRTY=0 would make the
+       * default-policy assertions below fail (everything synced). Save the caller's value, run the default policy, then
+       * the =0 case, and restore it (unsetenv when it was unset). */
+      char *env_dirty = getenv("MALI_SYNC_DIRTY") ? strdup(getenv("MALI_SYNC_DIRTY")) : NULL;
+      unsetenv("MALI_SYNC_DIRTY");
+      if (b->bo_alloc(k, 65536, MALI_BO_HOSTLAZY, &u) || b->bo_alloc(k, 65536, MALI_BO_EXPORT, &ex)) {
+         printf("FAIL  bo_alloc dirty\n");
+         return 1;
+      }
+      unsigned d0 = kb_fake_memsync_count(u.gpu_va), x0 = kb_fake_memsync_count(ex.gpu_va);
+      b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == d0, "dirty: an unmapped, never-touched VkDeviceMemory BO is lazy (%u)", kb_fake_memsync_count(u.gpu_va) - d0);
+      for (int i = 0; i < 5; i++) b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == d0, "dirty: nothing written -> skipped at 5 more submits (%u)", kb_fake_memsync_count(u.gpu_va) - d0);
+      b->bo_host_touch(k, &u);   /* vkMapMemory */
+      memset(u.cpu, 0x5a, 64);
+      for (int i = 0; i < 3; i++) b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == d0 + 3, "dirty: a mapped BO is synced at each submit (%u)", kb_fake_memsync_count(u.gpu_va) - d0);
+      b->bo_host_unmap(k, &u);   /* vkUnmapMemory */
+      b->host_sync(k);
+      unsigned after = kb_fake_memsync_count(u.gpu_va);
+      EXPECT(after == d0 + 4, "dirty: the submit after the unmap covers those writes (%u)", after - d0);
+      for (int i = 0; i < 3; i++) b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == after, "dirty: ... and then the BO is clean (%u)", kb_fake_memsync_count(u.gpu_va) - after);
+      b->bo_host_dirty(k, &u);   /* vkFlushMappedMemoryRanges after the unmap */
+      b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == after + 1, "dirty: an explicit flush dirties it again (%u)", kb_fake_memsync_count(u.gpu_va) - after);
+      /* A BO that is dirty for the GPU with the frame still in flight is not lost: the next submit syncs it again (the
+       * flag is only cleared by a sync, and a sync happens before every kick that could need the data). */
+      for (int i = 0; i < 3; i++) { b->host_sync(k); b->submit_cs(k, cs, 0); }
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == after + 1, "dirty: host_sync+submit keeps it clean (%u)", kb_fake_memsync_count(u.gpu_va) - after);
+      /* Exported dma-buf: a foreign CPU writer can map it without telling us, so it keeps the old per-submit sync. */
+      b->bo_host_touch(k, &ex);
+      b->bo_host_unmap(k, &ex);
+      b->host_sync(k);
+      x0 = kb_fake_memsync_count(ex.gpu_va);
+      for (int i = 0; i < 3; i++) b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(ex.gpu_va) == x0 + 3, "dirty: an exported BO is still synced at each submit (%u)", kb_fake_memsync_count(ex.gpu_va) - x0);
+      setenv("MALI_SYNC_DIRTY", "0", 1);
+      unsigned b0 = kb_fake_memsync_count(u.gpu_va);
+      for (int i = 0; i < 3; i++) b->host_sync(k);
+      EXPECT(kb_fake_memsync_count(u.gpu_va) == b0 + 3, "MALI_SYNC_DIRTY=0: one MEM_SYNC per submit again (%u)", kb_fake_memsync_count(u.gpu_va) - b0);
+      if (env_dirty) { setenv("MALI_SYNC_DIRTY", env_dirty, 1); free(env_dirty); } else unsetenv("MALI_SYNC_DIRTY");
+      b->bo_free(k, &u);
+      b->bo_free(k, &ex);
+   }
 
    /* ---- M15: per-BO write tracking for the fence wait (MALI_SYNC_TRACK, MALI_SYNC_ALL) ---- */
    {
@@ -167,26 +385,38 @@ int main(void)
       uint32_t hval = 0x0c0c0c0c;
       b->bo_wrote(k, NULL);                /* the front end could not place a write: sweep at the next wait */
       b->host_sync(k);                     /* op 1: CPU -> device, cannot sweep: must leave the request alone */
-      kb_fake_gpu_write(wb[3].gpu_va, 4, &hval, sizeof hval);
-      b->wait_counter(k, &c3, 1, 100);     /* op 2: must still sweep what bo_wrote(NULL) asked for */
+      EXPECT(kb_fake_gpu_write(wb[3].gpu_va, 4, &hval, sizeof hval) == 0, "fake GPU writes unplaced payload");
+      EXPECT(b->wait_counter(k, &c3, 1, 100) == 0, "device->CPU fallback wait completes");
       memcpy(&seen, wb[3].cpu + 4, sizeof seen);
       EXPECT(seen == 0x0c0c0c0c, "a CPU->device sync does not discard the pending sweep (read 0x%08x)", seen);
 
-      /* (i) two threads: a submit thread requests the fallback sweep while a waiter claims it. Nothing may be lost
-       * and nothing may hang (timed join = the watchdog; a -fsanitize=thread build must see no race on the flag). */
-      struct stress { struct mali_kdev *k; struct mali_bo *bo; unsigned n; } st = {k, &wb[4], 50};
+      /* (i) Race request publication with a sweep, then drain the request
+       * after both workers reach the barrier. Fail closed on any join error:
+       * another wait could otherwise hang behind a stalled worker. */
+      struct sweep_stress st = {.k = k, .bo = &wb[4], .rounds = 1000};
       pthread_t mth, wth;
-      pthread_create(&mth, NULL, stress_marker, &st);
-      pthread_create(&wth, NULL, stress_waiter, &st);
+      if (pthread_barrier_init(&st.barrier, NULL, 2) ||
+          pthread_create(&mth, NULL, stress_marker, &st) ||
+          pthread_create(&wth, NULL, stress_waiter, &st)) {
+         fprintf(stderr, "FAIL  cannot start fallback sweep stress\n");
+         return 1;
+      }
       struct timespec dl;
-      clock_gettime(CLOCK_REALTIME, &dl);   /* pthread_timedjoin_np's clock */
+      if (clock_gettime(CLOCK_REALTIME, &dl))
+         return 1;
       dl.tv_sec += 60;
-      int j1 = pthread_timedjoin_np(mth, NULL, &dl), j2 = pthread_timedjoin_np(wth, NULL, &dl);
-      EXPECT(j1 == 0 && j2 == 0, "two-thread sweep stress finished (watchdog 60 s, joins %d/%d)", j1, j2);
+      int j1 = pthread_timedjoin_np(mth, NULL, &dl);
+      int j2 = pthread_timedjoin_np(wth, NULL, &dl);
+      if (j1 || j2) {
+         fprintf(stderr, "FAIL  fallback sweep stress timed join %d/%d\n", j1, j2);
+         return 1;
+      }
+      pthread_barrier_destroy(&st.barrier);
+      EXPECT(st.bad_rounds == 0, "exactly one sweep per request in %u concurrent rounds (%u bad)", st.rounds, st.bad_rounds);
       uint32_t last = 0xfacade11;
-      kb_fake_gpu_write(wb[4].gpu_va, 8, &last, sizeof last);
+      EXPECT(kb_fake_gpu_write(wb[4].gpu_va, 8, &last, sizeof last) == 0, "fake GPU writes after worker joins");
       b->bo_wrote(k, NULL);
-      b->wait_counter(k, &c3, 1, 100);
+      EXPECT(b->wait_counter(k, &c3, 1, 100) == 0, "final fallback sweep completes");
       memcpy(&seen, wb[4].cpu + 8, sizeof seen);
       EXPECT(seen == last, "after the stress the last unplaced write is swept (0x%08x)", seen);
 
@@ -249,6 +479,43 @@ int main(void)
    b->bo_wrote(k, &exp);
    b->wait_counter(k, &cnt, 1, 100);
    EXPECT(kb_fake_memsync_count(exp.gpu_va) > before, "mapped export: device->CPU invalidate after a counter wait, once the GPU wrote it");
+   if (getenv("MALI_PROF")) {
+      for (int i = 0; i < 200; i++) {
+         b->host_sync(k);
+         b->submit_cs(k, cs, 0);
+      }
+      int event = eventfd(1, EFD_CLOEXEC);
+      EXPECT(event >= 0, "profile eventfd available");
+      if (event >= 0) {
+         struct mali_wait_prof start = mali_wait_prof;
+         unsigned imports = kb_fake_memsync_count(imp.gpu_va);
+         for (int i = 0; i < 200; i++) {
+            b->fence_wait(k, event, 0);
+            b->fence_wait(k, event, 10);
+         }
+         EXPECT(mali_wait_prof.fence_calls - start.fence_calls == 400 &&
+                mali_wait_prof.kb_calls - start.kb_calls == 200,
+                "profile counts polls, blocking waits and kernel waits");
+         EXPECT(kb_fake_memsync_count(imp.gpu_va) - imports == 200,
+                "only blocking waits sync imports");
+         close(event);
+      }
+   }
+   {
+      int p[2], fence = eventfd(0, EFD_CLOEXEC);
+      if (pipe(p) != 0 || fence < 0) { printf("FAIL  OOM injection descriptors\n"); return 1; }
+      struct kb_ctx fake = {.fd = p[0]};
+      struct base_csf_notification n = {.type = BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR};
+      n.payload.csg_error.handle = 7;
+      n.payload.csg_error.error.error_type = BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM;
+      EXPECT(write(p[1], &n, sizeof n) == sizeof n, "write OOM notification");
+      injected_ctx = &fake;
+      EXPECT(!atomic_load(&mali_crc_off), "CRC initially enabled");
+      EXPECT(b->fence_wait(k, fence, 10) == -EIO, "fatal OOM fails the fence wait");
+      EXPECT(atomic_load(&mali_crc_off), "fatal OOM disables process-wide CRC");
+      injected_ctx = NULL;
+      close(p[0]); close(p[1]); close(fence);
+   }
    b->device_destroy(k);
    printf("{\"test\":\"t_memsync\",\"pass\":%s}\n", fails ? "false" : "true");
    return fails != 0;
