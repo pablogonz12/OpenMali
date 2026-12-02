@@ -1,20 +1,99 @@
 /* SPDX-License-Identifier: MIT */
 /* M5: image layout, plane/texture packers, VkImage and VkImageView. See mali_image.h. */
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_msaa.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "util/macros.h"
 #include "vk_alloc.h"
+#include "vk_internal_exts.h"
 #include "vk_log.h"
 #include "vk_util.h"
 
 static inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 static inline uint32_t minify(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1; }
 static inline uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+bool mali_crc_enabled;
+static atomic_uint_fast64_t crc_dead_counts[CRC_DEAD_COUNT];
+
+/* Caller holds binding_lock; use subtraction rather than potentially
+ * overflowing offset + size. A previous overlap stays disqualified. */
+void
+mali_binding_add_locked(struct mali_memory *mem, struct mali_mem_binding *b,
+                        uint64_t off, uint64_t size, struct mali_crc_state **image_crc)
+{
+   b->mem = mem;
+   b->offset = off;
+   b->size = size;
+   b->image_crc = image_crc;
+   for (struct mali_mem_binding *p = mem->bindings; p; p = p->next) {
+      bool overlap = off <= p->offset ? p->offset - off < size : off - p->offset < p->size;
+      if (!overlap) continue;
+      b->aliased = p->aliased = true;
+      if (p->image_crc)
+         mali_crc_kill(*p->image_crc, CRC_DEAD_ALIAS);
+   }
+   b->next = mem->bindings;
+   mem->bindings = b;
+}
+
+void
+mali_binding_remove(struct mali_mem_binding *b)
+{
+   struct mali_memory *mem = b->mem;
+   if (!mem) return;
+   pthread_mutex_lock(&mem->binding_lock);
+   struct mali_mem_binding **p = &mem->bindings;
+   while (*p && *p != b) p = &(*p)->next;
+   if (*p) *p = b->next;
+   b->mem = NULL;
+   b->next = NULL;
+   pthread_mutex_unlock(&mem->binding_lock);
+}
+
+void
+mali_crc_kill_locked(struct mali_crc_state *s, enum mali_crc_dead_reason reason)
+{
+   if (s && !atomic_exchange(&s->dead, true) && getenv("MALI_PROF"))
+      atomic_fetch_add(&crc_dead_counts[reason], 1);
+}
+
+void
+mali_crc_kill(struct mali_crc_state *s, enum mali_crc_dead_reason reason)
+{
+   if (!s) return;
+   pthread_mutex_lock(&s->lock);
+   mali_crc_kill_locked(s, reason);
+   pthread_mutex_unlock(&s->lock);
+}
+
+void
+mali_crc_dead_print(void)
+{
+   static const char *const names[CRC_DEAD_COUNT] = {
+      "intersect", "partial", "mrt", "subresource", "meta", "copy",
+      "blit", "resolve", "clear", "storage", "soft", "other", "alias"
+   };
+   fputs("PROF/crc", stderr);
+   for (unsigned i = 0; i < CRC_DEAD_COUNT; i++)
+      fprintf(stderr, " dead_by_%s=%llu", names[i], (unsigned long long)atomic_load(&crc_dead_counts[i]));
+   fputc('\n', stderr);
+}
+
+__attribute__((constructor))
+static void
+crc_init(void)
+{
+   const char *e = getenv("MALI_CRC");
+   mali_crc_enabled = e && strcmp(e, "1") == 0;
+}
 
 /* ---- layout ---- */
 
@@ -32,7 +111,10 @@ mali_image_layout_init(unsigned arch, const struct mali_image_desc *d, struct ma
    struct mali_fmt f;
    if (!mali_format_get(arch, d->format, &f)) return -EINVAL;
    if (!d->extent.width || !d->extent.height || !d->extent.depth || !d->levels || !d->layers) return -EINVAL;
-   if (d->samples != 1 && d->samples != 4) return -EINVAL;
+   /* A sample count the device does not advertise must not be accepted: the limits, VkImageFormatProperties and pipeline
+    * creation all read mali_experimental_msaa(), so an image created at 4x while 1x is advertised lets an app (zink/CEF)
+    * build a 4x attachment and hit a refusal later, in the middle of a render pass (notes/ms-stencil-load.md). */
+   if (d->samples != 1 && (d->samples != 4 || !mali_experimental_msaa())) return -EINVAL;
    if (f.ycbcr && (d->type != VK_IMAGE_TYPE_2D || d->samples != 1 || d->levels != 1 || d->layers != 1 || (d->extent.width | d->extent.height) & 1))
       return -EINVAL;   /* NV12: 2D, one level and layer, even extent (4:2:0) */
    if (d->type == VK_IMAGE_TYPE_1D && (d->extent.height != 1 || d->extent.depth != 1)) return -EINVAL;
@@ -224,8 +306,16 @@ mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_
    const unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx), h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
    const unsigned z0 = d->type == VK_IMAGE_TYPE_3D ? minify(d->extent.depth, v->base_level) : 1;
    unsigned swz = 0x688;   /* identity RGBA */
-   if (!v->storage)
-      swz = swz_sel(v->swizzle.r, 0) | (swz_sel(v->swizzle.g, 1) << 3) | (swz_sel(v->swizzle.b, 2) << 6) | (swz_sel(v->swizzle.a, 3) << 9);
+   if (!v->storage) {
+      unsigned sel[4] = { swz_sel(v->swizzle.r, 0), swz_sel(v->swizzle.g, 1),
+                          swz_sel(v->swizzle.b, 2), swz_sel(v->swizzle.a, 3) };
+      if (v->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         const unsigned expand[4] = { 0, 4, 4, 5 };
+         for (unsigned i = 0; i < 4; i++)
+            if (sel[i] < 4) sel[i] = expand[sel[i]];
+      }
+      swz = sel[0] | (sel[1] << 3) | (sel[2] << 6) | (sel[3] << 9);
+   }
    const bool interleave = d->tiled || vf.compressed;
    tex->w[0] = 2u | (dim << 4) | (hw << 10);
    tex->w[1] = (w0 - 1) | ((h0 - 1) << 16);
@@ -357,6 +447,33 @@ image_layout(unsigned arch, const VkImageCreateInfo *ci, struct mali_image_layou
    return 0;
 }
 
+/* Honour the plane layout of an explicit dma-buf import (VkImageDrmFormatModifierExplicitCreateInfoEXT) when the spec
+ * allows it. A linear DRM format modifier has no tiling, so any row pitch that is at least the minimal one is a legal
+ * description of the plane and the exporter picks it: X11's DRI3 pixmap_from_buffer, another GPU's GBM buffer and
+ * zink's winsys-handle import all hand us a pitch they chose, and refusing it kills the import outright (zink logs
+ * "ZINK: vkCreateImage failed (VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)" and the swapchain or dmabuf
+ * never exists). Adopt that pitch for a one-mip plane, keeping what the hardware needs: a row pitch that is a multiple
+ * of 64 B (the same alignment our own linear layout uses) and no smaller than an unpadded row. Everything else stays
+ * refused (a smaller pitch, a misaligned pitch, a mip chain, a BC/ETC2 layout, which has a second region behind it). */
+static int
+adopt_explicit_pitch(struct mali_image_layout *lay, uint64_t pitch, bool is_bc)
+{
+   struct mali_plane_layout *p = &lay->plane[0];
+   struct mali_slice *s = &p->slice[0];
+   if (is_bc || lay->d.levels != 1 || pitch < s->row_stride || (pitch & 63) || pitch > UINT32_MAX)
+      return -EINVAL;
+   if (pitch == s->row_stride)
+      return 0;
+   const uint64_t rows = (uint64_t)lay->d.extent.height;
+   s->row_stride = (uint32_t)pitch;
+   s->surface_stride = align_up(pitch * rows, 64);
+   s->size = s->surface_stride * lay->d.extent.depth * lay->d.samples;
+   p->array_stride = align_up(s->size, 64);
+   p->size = p->array_stride * lay->d.layers;
+   lay->size = p->offset + p->size;
+   return 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *alloc, VkImage *out)
 {
@@ -393,7 +510,7 @@ mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationC
       vk_image_destroy(&dev->vk, alloc, &img->vk);
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
-   if (has_explicit && lay.plane[0].slice[0].row_stride != explicit_pitch) {
+   if (has_explicit && adopt_explicit_pitch(&lay, explicit_pitch, is_bc) != 0) {
       vk_image_destroy(&dev->vk, alloc, &img->vk);
       return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
    }
@@ -402,6 +519,9 @@ mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationC
    if (is_bc) img->bc_lay = bc;
    img->lay = lay;
    img->arch = dev_arch(dev);
+   img->crc_preinitialized = ci->initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED;
+   img->crc_wsi = vk_find_struct_const(ci->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
+                  vk_find_struct_const(ci->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
    if (ci->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) img->vk.drm_format_mod = mali_wsi_modifier;   /* M14: linear only */
    *out = mali_image_to_handle(img);
    return VK_SUCCESS;
@@ -413,6 +533,13 @@ mali_DestroyImage(VkDevice _dev, VkImage h, const VkAllocationCallbacks *alloc)
    VK_FROM_HANDLE(mali_device, dev, _dev);
    VK_FROM_HANDLE(mali_image, img, h);
    if (!img) return;
+   if (img->binding.mem) mali_binding_remove(&img->binding);
+   if (img->crc_state) {
+      pthread_mutex_destroy(&img->crc_state->lock);
+      free(img->crc_state);
+   }
+   if (img->crc_have)
+      mali_device_pdev(dev)->backend->bo_free(dev->kdev, &img->crc_bo);
    vk_image_destroy(&dev->vk, alloc, &img->vk);
 }
 
@@ -461,14 +588,69 @@ mali_BindImageMemory2(VkDevice _dev, uint32_t n, const VkBindImageMemoryInfo *b)
       VK_FROM_HANDLE(mali_memory, mem, b[i].memory);
       const VkBindMemoryStatus *st = vk_find_struct_const(b[i].pNext, BIND_MEMORY_STATUS);
       if (!mem) {
-         /* Swapchain-aliased images (BindImageMemorySwapchainInfoKHR) are not supported: wsi_common has no lookup in
-          * this Mesa. FEATURE_NOT_PRESENT is not a permitted vkBindImageMemory2 result, so use VK_ERROR_UNKNOWN. Report it instead of returning success with an unbound image. */
+         /* Swapchain-aliased binds (VkBindImageMemorySwapchainInfoKHR, memory == VK_NULL_HANDLE) are not implemented:
+            wsi_common has no lookup in this Mesa, and a NULL memory without that struct is the same failure. Fail with
+            VK_ERROR_UNKNOWN (FEATURE_NOT_PRESENT is not a permitted vkBindImageMemory2 result) instead of returning
+            VK_SUCCESS for an image that stayed unbound, and report it per bind (VkBindMemoryStatus, VK_KHR_maintenance6)
+            so the binds after this one still get their own result. */
          if (st && st->pResult) *st->pResult = VK_ERROR_UNKNOWN;
          res = VK_ERROR_UNKNOWN;
          continue;
       }
       if (st && st->pResult) *st->pResult = VK_SUCCESS;
       img->mem = mem;
+      if (mem->binding_tracking) {
+         mali_binding_remove(&img->binding);
+         pthread_mutex_lock(&mem->binding_lock);
+         mali_binding_add_locked(mem, &img->binding, b[i].memoryOffset,
+                                 align_up(img->lay.size, img->lay.alignment), &img->crc_state);
+         if (img->binding.aliased) mali_crc_kill(img->crc_state, CRC_DEAD_ALIAS);
+      }
+      const struct vk_image *v = &img->vk;
+      uint32_t stride;
+      uint64_t size;
+      bool fmt = v->format == VK_FORMAT_R8G8B8A8_UNORM || v->format == VK_FORMAT_R8G8B8A8_SRGB ||
+                 v->format == VK_FORMAT_B8G8R8A8_UNORM || v->format == VK_FORMAT_B8G8R8A8_SRGB;
+      /* Barriers do not touch image bytes, so even UNDEFINED transitions leave
+       * the checksum describing memory (or zero). Later writes use CRC or kill
+       * it. Alias ranges are tracked; external, WSI, linear and PREINITIALIZED
+       * images cannot qualify, excluding untracked host/external writes. */
+      if (mali_crc_on() && !img->crc_preinitialized && !img->binding.aliased && !img->crc_have && fmt && v->image_type == VK_IMAGE_TYPE_2D &&
+          v->samples == 1 && v->array_layers == 1 && v->mip_levels == 1 &&
+          (v->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !v->external_handle_types &&
+          !(v->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
+          /* Host writes to an opaque OPTIMAL image layout are not a Vulkan
+           * image-writing operation; overlapping bindings are tracked by range. */
+          !(v->create_flags & (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                               VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) &&
+          v->tiling == VK_IMAGE_TILING_OPTIMAL && !img->crc_wsi &&
+          !mem->vk.import_handle_type && !mem->vk.export_handle_types && mem->bo.dmabuf_fd < 0 &&
+          v->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !img->bc &&
+          (img->arch == 10 || img->arch == 11) &&
+          mali_crc_layout(img->arch, v->extent.width, v->extent.height, &stride, &size) &&
+          size <= SIZE_MAX &&
+          mali_device_pdev(dev)->backend->bo_alloc(dev->kdev, size, MALI_BO_COH, &img->crc_bo) == 0) {
+         memset(img->crc_bo.cpu, 0, size);
+         img->crc_row_stride = stride;
+         img->crc_have = true;
+         {
+            struct mali_crc_state *s = calloc(1, sizeof *s);
+            if (s) {
+               if (pthread_mutex_init(&s->lock, NULL) == 0) {
+                  atomic_init(&s->dead, false);
+                  img->crc_state = s;
+               } else {
+                  free(s);
+               }
+            }
+            if (!img->crc_state) {
+               mali_device_pdev(dev)->backend->bo_free(dev->kdev, &img->crc_bo);
+               img->crc_have = false;
+            }
+         }
+      }
+      if (mem->binding_tracking)
+         pthread_mutex_unlock(&mem->binding_lock);
       img->mem_off = b[i].memoryOffset;
       img->va = mem->bo.gpu_va + b[i].memoryOffset;
    }
@@ -485,7 +667,11 @@ static void
 subres_layout(const struct mali_image_layout *lay, const VkImageSubresource *s, VkSubresourceLayout *o)
 {
    const struct mali_plane_layout *p = mali_image_plane_for_aspect(lay, s->aspectMask);
-   if (!p && (s->aspectMask & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)) p = &lay->plane[0];   /* M14: modifier LINEAR has one memory plane */
+   if (!p) {
+      /* DRM modifier images report memory planes, not format aspects: MEMORY_PLANE_n maps to layout plane n. */
+      for (unsigned i = 0; i < lay->nplanes; i++)
+         if (s->aspectMask & (VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT << i)) { p = &lay->plane[i]; break; }
+   }
    memset(o, 0, sizeof *o);
    if (!p || s->mipLevel >= lay->d.levels) return;
    const struct mali_slice *sl = &p->slice[s->mipLevel];
@@ -602,6 +788,15 @@ mali_DestroyImageView(VkDevice _dev, VkImageView h, const VkAllocationCallbacks 
    vk_image_view_destroy(&dev->vk, alloc, &v->vk);
 }
 
+void
+mali_input_attachment_desc(VkImageAspectFlags aspect, struct mali_hw_desc *desc)
+{
+   /* Keep the pre-expansion descriptor for depth/stencil input loads; sampled
+    * images still use the expanded descriptor. */
+   if (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+      desc->w[2] = (desc->w[2] & ~0xfffu) | 0x688u;
+}
+
 int
 mali_image_view_desc(VkImageView h, VkDescriptorType type, struct mali_hw_desc *out)
 {
@@ -609,6 +804,8 @@ mali_image_view_desc(VkImageView h, VkDescriptorType type, struct mali_hw_desc *
    if (!v) return -EINVAL;
    view_refresh(v);
    *out = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? v->storage : v->tex;
+   if (type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+      mali_input_attachment_desc(v->vd.aspect, out);
    return 0;
 }
 

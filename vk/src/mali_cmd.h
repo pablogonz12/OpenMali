@@ -19,12 +19,41 @@
 #include "mali_cs_emit.h"
 #include "mali_event.h"
 #include "mali_private.h"
+#include "mali_pixel_hist.h"
 
 #define MALI_CMD_WROTE_MAX 64
+
+struct mali_cmd_buffer;
+struct mali_cmd_profile {
+   double setup, marks, prepare, indirect, graphics, compute, ops, concat, submit;
+   unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
+   uint64_t pixel_passes, pixel_area, pixel_fb, pixel_load, pixel_clear, pixel_dontcare, pixel_msaa;
+   unsigned pixel_big_w, pixel_big_h, pixel_fb_w, pixel_fb_h;
+   struct mali_pixel_hist pixel_hist;
+   uint64_t preload_modes[MALI_PF_NMODES], preload_px_intersect, preload_px_always;
+};
+static inline void
+mali_profile_preload(struct mali_cmd_profile *p, const struct mali_frame *f, uint64_t area)
+{
+   if (!f->has_colour || f->colour.clear || f->colour.dont_care || f->profile_colour_dontcare)
+      return;
+   enum mali_pf_mode mode = mali_preload_mode(f);
+   p->preload_modes[mode]++;
+   if (mode == MALI_PF_INTERSECT)
+      p->preload_px_intersect += area;
+   else
+      p->preload_px_always += area;
+}
+extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
+/* The reason is copied when retained for rate limiting. */
+void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);
 
 /* A render target or depth image as the command buffer needs it. */
 struct mali_cmd_target {
    uint64_t va;
+   uint64_t crc_va;
+   uint32_t crc_row_stride;
+   struct mali_crc_state *crc_state;
    uint32_t row_stride;
    unsigned width, height;
    const struct mali_rtfmt *rt;   /* colour: NULL = R8G8B8A8_UNORM */
@@ -33,6 +62,7 @@ struct mali_cmd_target {
    bool has_s;      /* the view has a stencil aspect: s_va / s_row_stride name the S8 plane */
    uint64_t s_va;
    uint32_t s_row_stride;
+   uint32_t s_surface_stride;
    unsigned samples;     /* image sample count (1 or 4) */
    uint32_t surface_stride;   /* bytes per sample plane (MSAA images: samples consecutive) */
    bool multi;      /* image has more than one level/layer/sample or is not 2D: vkCmdClearColorImage takes the M12 compute path */
@@ -86,6 +116,7 @@ struct mali_cmd_buffer {
    unsigned ndyn;                       /* dynamic buffer descriptors (offset applied), table-0 entry MALI_DYN_BUF_START + i */
    uint32_t dyn_desc[MALI_MAX_DYN][8];
    uint64_t ib_va;       /* bound index buffer, offset applied (0 = none) */
+   bool ib_null;         /* explicitly bound VK_NULL_HANDLE, not an unmapped buffer */
    uint32_t ib_bytes;
    const uint8_t *ib_cpu;   /* CPU view of ib_va (NULL = unmapped) */
    unsigned ib_size;     /* bytes per index */
@@ -113,6 +144,24 @@ mali_cmd_buffer_from_vk(struct vk_command_buffer *cmd)
    return container_of(cmd, struct mali_cmd_buffer, vk);
 }
 
+/* These records read application data while building the command stream,
+ * rather than in the GPU stream behind its semaphore waits. */
+static inline bool
+mali_cmd_has_cpu_reads(const struct mali_cmd_buffer *cmd)
+{
+   for (unsigned i = 0; i < cmd->nframes; i++) {
+      if (cmd->frames[i].any_ind_cpu || cmd->frames[i].poly_cpu)
+         return true;
+      /* MALI_IND_CPU=1 intentionally suppresses the intra-command drain, but
+       * does not make its CPU argument read safe across foreign gates. */
+      if (cmd->frames[i].any_ind)
+         for (unsigned j = 0; j < cmd->frames[i].ndraws; j++)
+            if (cmd->frames[i].draws[j].ind && !cmd->frames[i].draws[j].ind_va)
+               return true;
+   }
+   return false;
+}
+
 /* M12/M13 hooks (mali_cmd.c): append a finished frame / an ops frame; ops recorded inside a render pass are deferred until it ends. */
 void mali_cmd_push_frame(struct mali_cmd_buffer *cmd, const struct mali_frame *f);
 /* Same, but a frame recorded while a render pass is open is queued and pushed when the pass ends: transfer work
@@ -134,6 +183,9 @@ void mali_CmdBeginTransformFeedbackEXT(VkCommandBuffer h, uint32_t first_counter
 void mali_CmdEndTransformFeedbackEXT(VkCommandBuffer h, uint32_t first_counter_buffer, uint32_t counter_buffer_count,
                                      const VkBuffer *counter_buffers, const VkDeviceSize *counter_buffer_offsets);
 void mali_cmd_mark_image_written(struct mali_cmd_buffer *cmd, VkImage i);
+bool mali_resolve_1x_clamp(VkImageResolve2 *region, const int32_t area[4],
+                           uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh);
+void mali_resolve_1x_slices(VkImageResolve2 *region, bool src3d, bool dst3d);
 
 /* Install as dev->vk.command_buffer_ops (vk_common_Create/Allocate/Free/ResetCommandPool and Begin/End then work as is). */
 extern const struct vk_command_buffer_ops mali_cmd_ops;
@@ -166,6 +218,8 @@ VKAPI_ATTR void VKAPI_CALL mali_CmdDrawIndirectCount(VkCommandBuffer, VkBuffer, 
 VKAPI_ATTR void VKAPI_CALL mali_CmdDrawIndexedIndirectCount(VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL mali_CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL mali_CmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL mali_CmdDrawMultiEXT(VkCommandBuffer, uint32_t, const VkMultiDrawInfoEXT *, uint32_t, uint32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL mali_CmdDrawMultiIndexedEXT(VkCommandBuffer, uint32_t, const VkMultiDrawIndexedInfoEXT *, uint32_t, uint32_t, uint32_t, const int32_t *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdBeginRendering(VkCommandBuffer, const VkRenderingInfo *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdEndRendering(VkCommandBuffer);
 VKAPI_ATTR void VKAPI_CALL mali_CmdClearColorImage(VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t,
@@ -174,5 +228,9 @@ VKAPI_ATTR void VKAPI_CALL mali_CmdClearDepthStencilImage(VkCommandBuffer, VkIma
                                                           uint32_t, const VkImageSubresourceRange *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdClearAttachments(VkCommandBuffer, uint32_t, const VkClearAttachment *, uint32_t,
                                                     const VkClearRect *);
+
+/* Region of the deferred MSAA resolve (colour attachment storeOp STORE with a resolve): source = attachment view
+ * subresource, destination = resolve view subresource, rect = the pass's render area. */
+void mali_resolve_region(const struct mali_frame *f, VkImageResolve2 *r);
 
 #endif

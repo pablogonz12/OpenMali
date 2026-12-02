@@ -540,11 +540,27 @@ fs_mrt4(void *u, const float vary[MALI_SOFT_VARY][4], const uint8_t *push, unsig
 static const char key_mrt_vs, key_mrt_fs, key_grad_vs, key_grad_fs;
 static const struct mali_soft_program PROG_MRT = {.name = "mrt", .vs = vs_gradient, .fs = fs_colour, .fs_mrt = fs_mrt4};
 
+/* independentBlend: every attachment has a different colour and its own blend state. The FS reads its push block (the
+ * first float is added to RT2's blue), so a pass that loses the FS push constants also fails this case. */
+static void
+fs_blend4(void *u, const float vary[MALI_SOFT_VARY][4], const uint8_t *push, unsigned x, unsigned y, float out[MALI_SOFT_MRT][4])
+{
+   (void)u; (void)vary; (void)x; (void)y;
+   float add;
+   memcpy(&add, push, sizeof add);
+   out[0][0] = 0.8f; out[0][1] = 0.1f; out[0][2] = 0.4f; out[0][3] = 1.0f;
+   out[1][0] = 0.2f; out[1][1] = 0.6f; out[1][2] = 0.9f; out[1][3] = 0.5f;
+   out[2][0] = 0.7f; out[2][1] = 0.7f; out[2][2] = 0.2f + add; out[2][3] = 1.0f;
+   out[3][0] = 0.0f; out[3][1] = 0.9f; out[3][2] = 0.3f; out[3][3] = 1.0f;
+}
+static const char key_blend_vs, key_blend_fs;
+static const struct mali_soft_program PROG_BLEND = {.name = "mrt-blend", .vs = vs_gradient, .fs = fs_colour, .fs_mrt = fs_blend4};
+
 /* A rectangle in NDC [x0,x1]x[y0,y1] (y = -1 is row 0), two triangles, vertex colour c (or the gradient's own colours when
  * c == NULL: the corner colours differ so every 32x32 tile of a covered area has its own value). */
 static int
 hand_quad(struct mali_frame *f, const struct mali_hw *hw, const void *vskey, const void *fskey, float x0, float y0,
-          float x1, float y1, const float *c)
+          float x1, float y1, const float *c, const struct mali_fixed *fx, float fspush)
 {
    uint64_t va;
    float (*v)[8] = hw->alloc(hw->user, 6 * sizeof *v, 64, &va);
@@ -566,6 +582,8 @@ hand_quad(struct mali_frame *f, const struct mali_hw *hw, const void *vskey, con
    d.sc[2] = (int32_t)f->width; d.sc[3] = (int32_t)f->height;
    d.vb_va[0] = va; d.vb_size[0] = 6 * sizeof *v;
    d.count = 6; d.instance_count = 1;
+   if (fx) d.fx = *fx;   /* fixed state for the pass (independentBlend case) */
+   memcpy(d.push[1], &fspush, sizeof fspush);   /* the FS push block this case's fragment program reads */
    CHECK(mali_frame_add_draw(f, &d) == 0, "add draw");
    return 1;
 }
@@ -582,7 +600,7 @@ hand_target(const struct scene *s, struct mali_att *a)
 static int
 hand_frame(const struct scene *const *rt, unsigned n, const struct mali_att *attrs, int32_t ax, int32_t ay,
            int32_t aw, int32_t ah, const struct mali_soft_program *prog, const void *vk, const void *fk,
-           float qx0, float qy0, float qx1, float qy1, const float *col)
+           float qx0, float qy0, float qx1, float qy1, const float *col, const struct mali_fixed *fx, float fspush)
 {
    const struct mali_hw *hw = mali_soft_device_hw(dev);
    CHECK(hw, "device hw context");
@@ -596,7 +614,7 @@ hand_frame(const struct scene *const *rt, unsigned n, const struct mali_att *att
    }
    f.area[0] = ax; f.area[1] = ay; f.area[2] = aw; f.area[3] = ah;
    mali_soft_bind_program(vk, fk, prog);
-   if (!hand_quad(&f, hw, vk, fk, qx0, qy0, qx1, qy1, col)) { mali_frame_finish(&f); return 0; }
+   if (!hand_quad(&f, hw, vk, fk, qx0, qy0, qx1, qy1, col, fx, fspush)) { mali_frame_finish(&f); return 0; }
    const bool ok = mali_soft_frame(hw, &f);
    mali_frame_finish(&f);
    CHECK(ok, "soft frame: %s", mali_soft_last()->why);
@@ -607,6 +625,99 @@ static int
 near4(const float c[4], float r, float g, float b)
 {
    return fabsf(c[0] - r) < 0.02f && fabsf(c[1] - g) < 0.02f && fabsf(c[2] - b) < 0.02f;
+}
+
+/* An n-vertex draw of `prim` over explicit NDC positions and one flat colour per vertex, the same 32-byte vertex and CPU
+ * program hand_quad uses. The caller picks the vertex order: a fan's triangles share vertex 0, so only the order decides
+ * which n-2 triangles exist. */
+static int
+hand_prim(struct mali_frame *f, const struct mali_hw *hw, const void *vskey, const void *fskey, unsigned prim,
+          unsigned n, const float (*px)[2], const float (*cc)[4])
+{
+   uint64_t va;
+   float (*v)[8] = hw->alloc(hw->user, n * sizeof *v, 64, &va);
+   CHECK(v, "alloc vertex buffer");
+   for (unsigned i = 0; i < n; i++) {
+      v[i][0] = px[i][0]; v[i][1] = px[i][1]; v[i][2] = 0.5f; v[i][3] = 1;
+      memcpy(&v[i][4], cc[i], 4 * sizeof(float));
+   }
+   struct mali_draw d;
+   memset(&d, 0, sizeof d);
+   d.gfx.vs = vskey; d.gfx.fs = fskey; d.gfx.prim = prim; d.gfx.nattr = 2;
+   d.gfx.attr[0] = (struct mali_attr){.binding = 0, .offset = 0, .stride = 32, .vk_format = VK_FORMAT_R32G32B32A32_SFLOAT};
+   d.gfx.attr[1] = (struct mali_attr){.binding = 0, .offset = 16, .stride = 32, .vk_format = VK_FORMAT_R32G32B32A32_SFLOAT};
+   d.vp[2] = (float)f->width; d.vp[3] = (float)f->height; d.vp[5] = 1.0f;
+   d.sc[2] = (int32_t)f->width; d.sc[3] = (int32_t)f->height;
+   d.vb_va[0] = va; d.vb_size[0] = n * sizeof *v;
+   d.count = n; d.instance_count = 1;
+   CHECK(mali_frame_add_draw(f, &d) == 0, "add draw");
+   return 1;
+}
+
+/* One pass with a single `prim` draw of n explicit vertices over the whole render area, CLEARed first. */
+static int
+hand_prim_frame(const struct scene *rt, const float clear[4], unsigned prim, unsigned n, const float (*px)[2],
+                const float (*cc)[4], const struct mali_soft_program *prog, const void *vk, const void *fk)
+{
+   const struct mali_hw *hw = mali_soft_device_hw(dev);
+   CHECK(hw, "device hw context");
+   struct mali_frame f;
+   memset(&f, 0, sizeof f);
+   f.width = rt->w; f.height = rt->h; f.samples = 1; f.has_colour = true; f.ncolour = 1;
+   f.colour.clear = true;
+   for (unsigned i = 0; i < 4; i++) f.colour.clear_color[i] = clear[i];
+   CHECK(hand_target(rt, &f.colour), "target");
+   f.area[0] = 0; f.area[1] = 0; f.area[2] = (int32_t)rt->w; f.area[3] = (int32_t)rt->h;
+   mali_soft_bind_program(vk, fk, prog);
+   if (!hand_prim(&f, hw, vk, fk, prim, n, px, cc)) { mali_frame_finish(&f); return 0; }
+   const bool ok = mali_soft_frame(hw, &f);
+   mali_frame_finish(&f);
+   CHECK(ok, "soft frame: %s", mali_soft_last()->why);
+   return 1;
+}
+
+/* TRIANGLE_FAN is n-2 triangles, all sharing vertex 0: i=0 gives (0,1,2), i=1 gives (0,2,3) (mali_soft.c's own expansion,
+ * and the arithmetic the tiler applies itself to draw mode 12 — the driver hands the topology through unchanged,
+ * mali_cmd.c:551-562 → mali_cs_emit.c:616-628, exactly like panvk's translate_prim, panvk_vX_cmd_draw.c:853-854).
+ *   4 vertices in perimeter order TL,TR,BR,BL: (TL,TR,BR) above the main diagonal + (TL,BR,BL) below it = the whole quad;
+ *   3 vertices TL,TR,BL: their triangle only, the other half stays the clear colour.
+ * The last block repeats the X4's own vertex sequence, TL,TR,BL,BL,TR,BR (vk/shader/quad.vert): its fan triangles are
+ * (TL,TR,BL) and (TL,TR,BR), which leave the wedge below BOTH diagonals uncovered. That wedge is what the X4 printed as
+ * black at 92.50 (75 % of 123.33) — the geometry of that vertex order, not a triangle the driver lost: the second
+ * triangle is the one that paints the top-right and bottom-right area, and it is there. */
+static int
+case_fan(void)
+{
+   struct scene s;
+   const float z[4] = {0, 0, 0, 1};
+   CHECK(scene_init(&s, 128, 128, VK_FORMAT_R8G8B8A8_UNORM, 0, z, 1.0f), "init");
+   const float clear[4] = {0, 0, 1, 1}, green[4] = {0, 1, 0, 1};
+   const float gc[6][4] = {{0, 1, 0, 1}, {0, 1, 0, 1}, {0, 1, 0, 1}, {0, 1, 0, 1}, {0, 1, 0, 1}, {0, 1, 0, 1}};
+   float c[4];
+
+   /* 4-vertex fan, perimeter order: two triangles, the whole quad (y = -1 is row 0). */
+   const float p4[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+   CHECK(hand_prim_frame(&s, clear, 12, 4, p4, gc, &PROG_MRT, &key_mrt_vs, &key_mrt_fs), "4-vertex fan");
+   readpx(&s, 20, 20, c);   CHECK(near4(c, 0, 1, 0), "4-vertex fan: top-left %f,%f,%f, triangle (0,1,2) missing", c[0], c[1], c[2]);
+   readpx(&s, 110, 20, c);  CHECK(near4(c, 0, 1, 0), "4-vertex fan: top-right %f,%f,%f, triangle (0,1,2) missing", c[0], c[1], c[2]);
+   readpx(&s, 20, 110, c);  CHECK(near4(c, 0, 1, 0), "4-vertex fan: bottom-left %f,%f,%f, triangle (0,2,3) missing", c[0], c[1], c[2]);
+   readpx(&s, 110, 110, c); CHECK(near4(c, 0, 1, 0), "4-vertex fan: bottom-right %f,%f,%f, triangle (0,2,3) missing", c[0], c[1], c[2]);
+
+   /* 3-vertex fan: one triangle, and the region beyond its diagonal keeps the clear colour. */
+   const float p3[3][2] = {{-1, -1}, {1, -1}, {-1, 1}};
+   CHECK(hand_prim_frame(&s, clear, 12, 3, p3, gc, &PROG_MRT, &key_mrt_vs, &key_mrt_fs), "3-vertex fan");
+   readpx(&s, 20, 20, c);   CHECK(near4(c, 0, 1, 0), "3-vertex fan: inside %f,%f,%f, the triangle is missing", c[0], c[1], c[2]);
+   readpx(&s, 110, 110, c); CHECK(near4(c, 0, 0, 1), "3-vertex fan: outside %f,%f,%f, expected the clear colour", c[0], c[1], c[2]);
+
+   /* The X4's sequence (quad.vert's six positions) as a fan: the bottom-centre wedge stays clear, everything above the
+    * two diagonals is painted. This is the 92.50 picture, reproduced on the CPU before any phone. */
+   const float p6[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {-1, 1}, {1, -1}, {1, 1}};
+   CHECK(hand_prim_frame(&s, clear, 12, 6, p6, gc, &PROG_MRT, &key_mrt_vs, &key_mrt_fs), "6-vertex fan (X4 sequence)");
+   readpx(&s, 110, 10, c);  CHECK(near4(c, 0, 1, 0), "X4 fan: top-right %f,%f,%f, triangle (0,1,2) missing", c[0], c[1], c[2]);
+   readpx(&s, 10, 110, c);  CHECK(near4(c, 0, 1, 0), "X4 fan: bottom-left %f,%f,%f, triangle (0,4,5) missing", c[0], c[1], c[2]);
+   readpx(&s, 64, 120, c);  CHECK(near4(c, 0, 0, 1), "X4 fan: the bottom-centre wedge %f,%f,%f must be clear (it is outside every triangle of that order)", c[0], c[1], c[2]);
+   scene_free(&s);
+   return 1;
 }
 
 /* Two-pass MRT. Pass 1 draws the left half into RT0 (RGBA8) and RT1 (RGBA16F), both CLEARed and stored. Pass 2 draws the
@@ -623,9 +734,9 @@ case_mrt(void)
    const struct scene *rt[2] = {&a, &b};
    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
    struct mali_att p1[2] = {{.clear = true, .clear_color = {0.2f, 0.2f, 0.2f, 1}}, {.clear = true, .clear_color = {0, 0, 0.5f, 1}}};
-   CHECK(hand_frame(rt, 2, p1, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, -1, -1, 0, 1, red), "pass 1");
+   CHECK(hand_frame(rt, 2, p1, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, -1, -1, 0, 1, red, NULL, 0.0f), "pass 1");
    struct mali_att p2[2] = {{.dont_care = true, .no_store = true}, {0}};   /* RT1: LOAD */
-   CHECK(hand_frame(rt, 2, p2, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, -1, -1, 1, 0, green), "pass 2");
+   CHECK(hand_frame(rt, 2, p2, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, -1, -1, 1, 0, green, NULL, 0.0f), "pass 2");
    float c[4];
    /* RT0 after pass 2 = after pass 1: red left half, grey right half, pass 2's green nowhere */
    readpx(&a, 20, 100, c); CHECK(near4(c, 1, 0, 0), "RT0 bottom-left %f,%f,%f, expected red (pass 1)", c[0], c[1], c[2]);
@@ -656,12 +767,12 @@ case_mrt4(void)
    /* pre-fill RT3 with a CLEAR pass of its own, then use it as LOAD */
    const struct scene *one[1] = {&s[3]};
    struct mali_att pre = {.clear = true, .clear_color = {0.25f, 0.5f, 0.75f, 1}};
-   CHECK(hand_frame(one, 1, &pre, 0, 0, 64, 64, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 0, 0, z), "prefill");
+   CHECK(hand_frame(one, 1, &pre, 0, 0, 64, 64, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 0, 0, z, NULL, 0.0f), "prefill");
    const struct scene *rt[4] = {&s[0], &s[1], &s[2], &s[3]};
    struct mali_att at[4] = {{.clear = true, .clear_color = {0, 0, 0, 1}}, {.clear = true, .clear_color = {0, 0, 0, 1}},
                             {.clear = true, .clear_color = {0, 0, 0, 1}}, {0}};
    const float col[4] = {1, 0.25f, 0.5f, 1};
-   CHECK(hand_frame(rt, 4, at, 0, 0, 64, 64, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 1, 1, col), "4-RT pass");
+   CHECK(hand_frame(rt, 4, at, 0, 0, 64, 64, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 1, 1, col, NULL, 0.0f), "4-RT pass");
    float c[4];
    readpx(&s[0], 48, 48, c); CHECK(near4(c, 1, 0.25f, 0.5f), "RT0 %f,%f,%f", c[0], c[1], c[2]);
    readpx(&s[1], 48, 48, c); CHECK(near4(c, 0, 0.75f, 0.5f), "RT1 (BGRA8, inverse) %f,%f,%f", c[0], c[1], c[2]);
@@ -672,6 +783,82 @@ case_mrt4(void)
    tilemap("mrt4-rt1-bgra8", &s[1]);
    tilemap("mrt4-rt2-rgba16f", &s[2]);
    tilemap("mrt4-rt3-load-rgba32f", &s[3]);
+   for (unsigned i = 0; i < 4; i++) scene_free(&s[i]);
+   return 1;
+}
+
+/* independentBlend (advertised in mali_physical_device.c) with four attachments. Each attachment is CLEARed and drawn to a
+ * different colour; RT1..RT3 each blend with their own state: RT1 ADD ONE/ONE on RGB only, RT2 CONSTANT_COLOR /
+ * CONSTANT_ALPHA with constants RT0 does not have, RT3 REVERSE_SUBTRACT with the write mask R|B (G keeps its clear). RT1
+ * is RGBA16F, so its bytes per pixel differ from RT0's: an address or a row stride taken from RT0 cannot pass. Applying
+ * attachment 0's state to all of them (the behaviour before this case) gives RT1 0.2,0.6,0.9; RT2 0.7,0.7,0.25 and RT3
+ * 0,0.9,0.3 instead of the values below. */
+static int
+case_blend(void)
+{
+   struct scene s[4];
+   const float z[4] = {0, 0, 0, 1};
+   const VkFormat fm[4] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT,
+                           VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+   for (unsigned i = 0; i < 4; i++)
+      CHECK(scene_init(&s[i], 64, 64, fm[i], 0, z, 1.0f), "init rt%u", i);
+   CHECK(s[1].pitch > s[0].pitch, "RT1 must be larger per row than RT0 (8 vs 4 bytes/px): %u vs %u", s[1].pitch, s[0].pitch);
+   const struct scene *rt[4] = {&s[0], &s[1], &s[2], &s[3]};
+   struct mali_att at[4] = {
+      {.clear = true, .clear_color = {0.10f, 0.20f, 0.30f, 1}},
+      {.clear = true, .clear_color = {0.50f, 0.25f, 0.125f, 1}},
+      {.clear = true, .clear_color = {0.05f, 0.15f, 0.25f, 1}},
+      {.clear = true, .clear_color = {0.90f, 0.90f, 0.90f, 1}},
+   };
+   struct mali_fixed fx;
+   memset(&fx, 0, sizeof fx);
+   fx.set = true;
+   fx.wmask = 0xf;                        /* RT0: no blend, all channels */
+   fx.xatt[0] = (struct mali_fx_att){.en = true, .wmask = 0x7,
+                                     .src_c = VK_BLEND_FACTOR_ONE, .dst_c = VK_BLEND_FACTOR_ONE,
+                                     .src_a = VK_BLEND_FACTOR_ONE, .dst_a = VK_BLEND_FACTOR_ONE,
+                                     .op_c = VK_BLEND_OP_ADD, .op_a = VK_BLEND_OP_ADD};
+   fx.xatt[1] = (struct mali_fx_att){.en = true, .wmask = 0xf,
+                                     .src_c = VK_BLEND_FACTOR_CONSTANT_COLOR, .dst_c = VK_BLEND_FACTOR_ZERO,
+                                     .src_a = VK_BLEND_FACTOR_CONSTANT_ALPHA, .dst_a = VK_BLEND_FACTOR_ZERO,
+                                     .op_c = VK_BLEND_OP_ADD, .op_a = VK_BLEND_OP_ADD,
+                                     .bconst = {0.5f, 0.25f, 0.125f, 0.5f}};
+   fx.xatt[2] = (struct mali_fx_att){.en = true, .wmask = 0x5,
+                                     .src_c = VK_BLEND_FACTOR_ONE, .dst_c = VK_BLEND_FACTOR_ONE,
+                                     .src_a = VK_BLEND_FACTOR_ONE, .dst_a = VK_BLEND_FACTOR_ONE,
+                                     .op_c = VK_BLEND_OP_REVERSE_SUBTRACT, .op_a = VK_BLEND_OP_ADD};
+   const float vc[4] = {0, 0, 0, 0};      /* unused by fs_blend4 */
+   CHECK(hand_frame(rt, 4, at, 0, 0, 64, 64, &PROG_BLEND, &key_blend_vs, &key_blend_fs, 0, 0, 1, 1, vc, &fx, 0.05f),
+         "4-RT independentBlend pass");
+   float c[4];
+   readpx(&s[0], 32, 32, c); CHECK(near4(c, 0.8f, 0.1f, 0.4f), "RT0 (no blend) %f,%f,%f", c[0], c[1], c[2]);
+   readpx(&s[1], 32, 32, c);
+   CHECK(near4(c, 0.7f, 0.85f, 1.025f), "RT1 (ADD ONE/ONE) %f,%f,%f, expected dst+src = 0.7,0.85,1.025", c[0], c[1], c[2]);
+    readpx(&s[2], 32, 32, c);
+    CHECK(near4(c, 0.35f, 0.175f, 0.03125f), "RT2 (CONSTANT_COLOR) %f,%f,%f, expected 0.35,0.175,0.03125", c[0], c[1], c[2]);
+    CHECK(fabsf(c[2] - 8.0f / 255.0f) < 0.002f, "RT2 blue %f: fragment push data lost", c[2]);
+   CHECK(fabsf(c[3] - 0.5f) < 0.02f, "RT2 alpha %f, expected CONSTANT_ALPHA 0.5", c[3]);
+   readpx(&s[3], 32, 32, c);
+   CHECK(near4(c, 0.9f, 0.9f, 0.6f), "RT3 (REVERSE_SUBTRACT, mask R|B) %f,%f,%f, expected 0.9,0.9,0.6", c[0], c[1], c[2]);
+   tilemap("mrt-blend-rt1-rgba16f", &s[1]);
+    tilemap("mrt-blend-rt2-constant", &s[2]);
+    tilemap("mrt-blend-rt3-subtract", &s[3]);
+    /* MIN/MAX ignore the factors, including on alpha, on both RT0 and RT1. */
+    fx.blend_en = true;
+    fx.src_c = fx.dst_c = fx.src_a = fx.dst_a = VK_BLEND_FACTOR_ZERO;
+    fx.op_c = VK_BLEND_OP_MIN; fx.op_a = VK_BLEND_OP_MAX;
+    fx.xatt[0] = (struct mali_fx_att){.en = true, .wmask = 0xf,
+                                      .src_c = VK_BLEND_FACTOR_ZERO, .dst_c = VK_BLEND_FACTOR_ZERO,
+                                      .src_a = VK_BLEND_FACTOR_ZERO, .dst_a = VK_BLEND_FACTOR_ZERO,
+                                      .op_c = VK_BLEND_OP_MAX, .op_a = VK_BLEND_OP_MIN};
+    CHECK(hand_frame(rt, 4, at, 0, 0, 64, 64, &PROG_BLEND, &key_blend_vs, &key_blend_fs, 0, 0, 1, 1, vc, &fx, 0.05f),
+          "MIN/MAX pass");
+    readpx(&s[0], 32, 32, c);
+    CHECK(near4(c, 0.10f, 0.10f, 0.30f) && fabsf(c[3] - 1.0f) < 0.01f,
+          "RT0 MIN RGB MAX alpha %f,%f,%f,%f", c[0], c[1], c[2], c[3]);
+    readpx(&s[1], 32, 32, c);
+    CHECK(near4(c, 0.50f, 0.60f, 0.90f) && fabsf(c[3] - 0.5f) < 0.01f,
+          "RT1 MAX RGB MIN alpha %f,%f,%f,%f", c[0], c[1], c[2], c[3]);
    for (unsigned i = 0; i < 4; i++) scene_free(&s[i]);
    return 1;
 }
@@ -687,9 +874,9 @@ case_load(void)
    const struct scene *rt[1] = {&s};
    const float green[4] = {0, 1, 0, 1}, red[4] = {1, 0, 0, 1};
    struct mali_att clr = {.clear = true, .clear_color = {0, 0, 1, 1}}, load = {0};
-   CHECK(hand_frame(rt, 1, &clr, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 0, 0, green), "clear pass");
-   CHECK(hand_frame(rt, 1, &load, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, -0.25f, -1, 0.25f, 1, green), "stripe pass");
-   CHECK(hand_frame(rt, 1, &load, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 1, 1, red), "partial pass");
+   CHECK(hand_frame(rt, 1, &clr, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 0, 0, green, NULL, 0.0f), "clear pass");
+   CHECK(hand_frame(rt, 1, &load, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, -0.25f, -1, 0.25f, 1, green, NULL, 0.0f), "stripe pass");
+   CHECK(hand_frame(rt, 1, &load, 0, 0, 128, 128, &PROG_MRT, &key_mrt_vs, &key_mrt_fs, 0, 0, 1, 1, red, NULL, 0.0f), "partial pass");
    float c[4];
    readpx(&s, 10, 10, c); CHECK(near4(c, 0, 0, 1), "outside both quads %f,%f,%f, expected the cleared blue (LOAD lost it)", c[0], c[1], c[2]);
    readpx(&s, 64, 20, c); CHECK(near4(c, 0, 1, 0), "stripe %f,%f,%f, expected green from the second pass", c[0], c[1], c[2]);
@@ -709,8 +896,8 @@ case_halves(void)
    CHECK(scene_init(&s, 128, 128, VK_FORMAT_R8G8B8A8_UNORM, 0, z, 1.0f), "init");
    const struct scene *rt[1] = {&s};
    struct mali_att first = {.clear = true, .clear_color = {0.1f, 0.1f, 0.1f, 1}}, second = {0};
-   CHECK(hand_frame(rt, 1, &first, 0, 0, 128, 64, &PROG_GRAD, &key_grad_vs, &key_grad_fs, -1, -1, 1, 1, NULL), "rows 0..63");
-   CHECK(hand_frame(rt, 1, &second, 0, 64, 128, 64, &PROG_GRAD, &key_grad_vs, &key_grad_fs, -1, -1, 1, 1, NULL), "rows 64..127");
+   CHECK(hand_frame(rt, 1, &first, 0, 0, 128, 64, &PROG_GRAD, &key_grad_vs, &key_grad_fs, -1, -1, 1, 1, NULL, NULL, 0.0f), "rows 0..63");
+   CHECK(hand_frame(rt, 1, &second, 0, 64, 128, 64, &PROG_GRAD, &key_grad_vs, &key_grad_fs, -1, -1, 1, 1, NULL, NULL, 0.0f), "rows 64..127");
    float c[4];
    for (unsigned y = 4; y < 128; y += 20) {
       readpx(&s, 100, y, c);
@@ -721,6 +908,26 @@ case_halves(void)
    CHECK(fabsf(lo[1] - hi[1]) < 0.05f, "rows 63/64 of one gradient differ by %f in G: a seam at the half boundary", fabsf(lo[1] - hi[1]));
    tilemap("halves", &s);
    scene_free(&s);
+   return 1;
+}
+
+/* A single command buffer can build many frames before any submission: none
+ * of the TLS addresses recorded by those frames may be freed on growth. */
+static int
+case_tls_growth(void)
+{
+   const struct mali_hw *hw = mali_soft_device_hw(dev);
+   CHECK(hw && hw->tls && hw->va_cpu, "TLS and address resolver");
+   uint64_t va[11];
+   for (unsigned i = 0; i < 11; i++) {
+      uint8_t *p = hw->tls(hw->user, (size_t)4096 << i, &va[i]);
+      CHECK(p, "TLS allocation %u", i);
+      *p = (uint8_t)(i + 1);
+   }
+   for (unsigned i = 0; i < 11; i++) {
+      const uint8_t *p = hw->va_cpu(hw->user, va[i], 1);
+      CHECK(p && *p == i + 1, "TLS allocation %u freed before submission", i);
+   }
    return 1;
 }
 
@@ -768,8 +975,11 @@ main(int argc, char **argv)
    if (!only || !strcmp(only, "render-area")) ok &= case_render_area();
    if (!only || !strcmp(only, "mrt")) ok &= case_mrt();
    if (!only || !strcmp(only, "mrt4")) ok &= case_mrt4();
+   if (!only || !strcmp(only, "mrt-blend")) ok &= case_blend();
    if (!only || !strcmp(only, "load")) ok &= case_load();
    if (!only || !strcmp(only, "halves")) ok &= case_halves();
+   if (!only || !strcmp(only, "fan")) ok &= case_fan();
+   if (!only || !strcmp(only, "tls-growth")) ok &= case_tls_growth();
    p_DeviceWaitIdle(dev);
    printf("%s\n", ok && !g_fail ? "PASS" : "FAILED");
    return ok && !g_fail ? 0 : 1;
