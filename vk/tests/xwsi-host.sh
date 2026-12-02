@@ -42,6 +42,7 @@ for size in 33x17 800x600; do
    MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --present-ids --size \$size >"$W/xput-\$size.log" 2>&1; echo \$? >"$W/xput-\$size.rc"
 done
 MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --present-ids-resize >"$W/xput-resize.log" 2>&1; echo \$? >"$W/xput-resize.rc"
+MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --present-ids-capacity --size 32x32 >"$W/xput-capacity.log" 2>&1; echo \$? >"$W/xput-capacity.rc"
 
 if command -v glxinfo >/dev/null; then
    MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_KOPPER_DRI2=1 timeout 60 glxinfo -B >"$W/glx.log" 2>&1; echo \$? >"$W/glx.rc"
@@ -62,14 +63,16 @@ fi
 [ "$(cat "$W/pids.rc")" = 0 ] && grep -q '^PASS' "$W/pids.log" \
    || { echo "FAIL: --present-ids: vkWaitForPresentKHR on the software chain"; grep -E "FAIL|WaitForPresent" "$W/pids.log" | head -3; exit 1; }
 echo "present ids: vkWaitForPresentKHR completes on the software path (was VK_TIMEOUT on every frame)"
-for case in 33x17 800x600 resize; do
+for case in 33x17 800x600 resize capacity; do
    [ "$(cat "$W/xput-$case.rc")" = 0 ] && grep -q '^PASS' "$W/xput-$case.log" &&
       grep -q 'x11 xput: checked handoff for present IDs' "$W/xput-$case.log" ||
       { echo "FAIL: checked PutImage present IDs ($case)"; tail -15 "$W/xput-$case.log"; exit 1; }
 done
 grep -q 'PASS resize: old ID complete, rejected ID out of date' "$W/xput-resize.log" ||
    { echo "FAIL: resize receipt not verified"; exit 1; }
-echo "PutImage present IDs: odd-width, large window and resize rejection PASS"
+grep -q 'PASS capacity: 16 live chains, 16 refusals, slot reused' "$W/xput-capacity.log" ||
+   { echo "FAIL: present ID capacity recovery not verified"; exit 1; }
+echo "PutImage present IDs: odd-width, large window, resize and capacity recovery PASS"
 
 [ "$(cat "$W/nodri3.rc")" = 0 ] && grep -q '^PASS' "$W/nodri3.log" && ! grep -q 'SUBOPTIMAL' "$W/nodri3.log" \
    && grep -qE "present path: shm=[01] dri3=0 \(software\)" "$W/nodri3.log" \

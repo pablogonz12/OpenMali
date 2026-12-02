@@ -682,7 +682,7 @@ main(int argc, char **argv)
 {
    const char *direct = NULL, *expect = NULL, *spv_dir = "shader";
    int pixels = 0, draw = 0, textured = 0, depth = 0, blend = 0, wlfirst = 0, pressup = 0, caps2 = 0, twoconn = 0;
-   int present_ids = 0, present_ids_resize = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
+   int present_ids = 0, present_ids_resize = 0, present_ids_capacity = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
    unsigned win_w = W, win_h = H;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--size") && i + 1 < argc) {
@@ -705,12 +705,13 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--expect-name") && i + 1 < argc) expect = argv[++i];
       else if (!strcmp(argv[i], "--present-ids")) present_ids = 1;
       else if (!strcmp(argv[i], "--present-ids-resize")) present_ids = present_ids_resize = 1;
+      else if (!strcmp(argv[i], "--present-ids-capacity")) present_ids = present_ids_capacity = 1;
       else if (!strcmp(argv[i], "--shm-leak-exit")) shm_leak_exit = 1;   /* xwsi-shm-leak.sh: no destroy, _exit(0) */
       else if (!strcmp(argv[i], "--shm-alive-ms") && i + 1 < argc) shm_alive_ms = atoi(argv[++i]);   /* hold the chain open */
       else if (!strcmp(argv[i], "--shm-gate-hold") && i + 1 < argc) shm_gate_hold = atoi(argv[++i]);   /* xwsi-shm-gate.sh */
       else { fprintf(stderr, "usage: t_vk_xcb [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
                             "[--size WxH] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
-                            "[--present-ids] [--present-ids-resize] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
+                            "[--present-ids] [--present-ids-resize] [--present-ids-capacity] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
    }
 
    void *lib = direct ? dlopen(direct, RTLD_NOW | RTLD_LOCAL) : dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -888,8 +889,7 @@ main(int argc, char **argv)
    if (ext.width == 0xFFFFFFFFu) ext = (VkExtent2D){win_w, win_h};
    uint32_t want = caps.minImageCount + 1;
    if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
-   VkSwapchainKHR sc;
-   CK(CreateSwapchainKHR(dev, &(VkSwapchainCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+   VkSwapchainCreateInfoKHR swap_ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
                                                           .surface = surf, .minImageCount = want,
                                                           .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
                                                           .imageExtent = ext, .imageArrayLayers = 1,
@@ -898,7 +898,59 @@ main(int argc, char **argv)
                                                           .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
                                                           .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
                                                           .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-                                                          .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE}, NULL, &sc));
+                                                          .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+   VkSwapchainKHR sc;
+   if (present_ids_capacity) {
+      /* Independent windows/surfaces keep every successful creation valid.
+       * Force a 17th chain to fail repeatedly, release a slot, then prove
+       * it can be reused. No images are acquired on these temporary chains. */
+      enum { CAPACITY = 16 };
+      xcb_window_t windows[CAPACITY + 1] = {0};
+      VkSurfaceKHR surfaces[CAPACITY + 1] = {0};
+      VkSwapchainKHR chains[CAPACITY] = {0};
+      for (unsigned i = 0; i <= CAPACITY; ++i) {
+         windows[i] = xcb_generate_id(c);
+         uint32_t attributes[] = {s->black_pixel, 1};
+         xcb_generic_error_t *error = xcb_request_check(c,
+            xcb_create_window_checked(c, XCB_COPY_FROM_PARENT, windows[i], s->root,
+                                      0, 0, ext.width, ext.height, 0,
+                                      XCB_WINDOW_CLASS_INPUT_OUTPUT, s->root_visual,
+                                      XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT,
+                                      attributes));
+         if (error) {
+            free(error);
+            REQ(false, "create capacity window");
+         }
+         xcb_map_window(c, windows[i]);
+         CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){
+               .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+               .connection = c, .window = windows[i]}, NULL, &surfaces[i]));
+      }
+      VkSwapchainCreateInfoKHR trial = swap_ci;
+      for (unsigned i = 0; i < CAPACITY; ++i) {
+         trial.surface = surfaces[i];
+         CK(CreateSwapchainKHR(dev, &trial, NULL, &chains[i]));
+      }
+      trial.surface = surfaces[CAPACITY];
+      for (unsigned i = 0; i < CAPACITY; ++i) {
+         VkSwapchainKHR refused = VK_NULL_HANDLE;
+         VkResult result = CreateSwapchainKHR(dev, &trial, NULL, &refused);
+         REQ(result == VK_ERROR_TOO_MANY_OBJECTS && refused == VK_NULL_HANDLE,
+             "capacity refusal must leave no chain");
+      }
+      DestroySwapchainKHR(dev, chains[0], NULL);
+      chains[0] = VK_NULL_HANDLE;
+      CK(CreateSwapchainKHR(dev, &trial, NULL, &chains[0]));
+      for (unsigned i = 0; i < CAPACITY; ++i)
+         DestroySwapchainKHR(dev, chains[i], NULL);
+      for (unsigned i = 0; i <= CAPACITY; ++i) {
+         DestroySurfaceKHR(inst, surfaces[i], NULL);
+         xcb_destroy_window(c, windows[i]);
+      }
+      xcb_flush(c);
+      puts("PASS capacity: 16 live chains, 16 refusals, slot reused");
+   }
+   CK(CreateSwapchainKHR(dev, &swap_ci, NULL, &sc));
    uint32_t ni = 0;
    CK(GetSwapchainImagesKHR(dev, sc, &ni, NULL));
    REQ(ni >= want, "fewer swapchain images than requested");
