@@ -83,6 +83,7 @@ static int g_inst;   /* share_inst: per-instance attribute pipeline; 1 = firstIn
 static int g_dxvk;   /* dxvk_frame: second pipeline (cull back + alpha blend) and six dynamic states so the draw loop can churn state like DXVK */
 static int g_material; /* opt-in fragment UBO array + nonzero offset regression */
 static int g_material_template; /* strided descriptor-template update */
+static int g_material_sparse; /* consecutive update across absent binding numbers */
 static int g_dyn;   /* many_draws: dynamic-UBO descriptor offset per draw (the mdbench triangle shape) */
 static PFN_vkCmdSetPolygonModeEXT CmdSetPolygonModeEXT_;
 static PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT_;   /* blitreplay: depthClipEnable via the dynamic state, if the extension is there */
@@ -263,7 +264,7 @@ scene_create(struct scene *s, int depth)
    if (mode == MODE_TEX) { vsn = "tex.vert.spv"; fsn = "tex.frag.spv"; }
    if (mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) fsn = "ubo.frag.spv";
    if (mode == MODE_SETS8) fsn = "sets8.frag.spv";
-   if (g_material) fsn = "material_ubo.frag.spv";
+   if (g_material) fsn = g_material_sparse ? "material_sparse.frag.spv" : "material_ubo.frag.spv";
    if (mode == MODE_PUSHFS) fsn = "pc.frag.spv";
    s->vs = load_spv(vsn);
    s->fs = load_spv(fsn);
@@ -277,8 +278,12 @@ scene_create(struct scene *s, int depth)
    if (mode == MODE_TEX || mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) {
       VkDescriptorSetLayoutBinding lb = {.binding = g_material ? 9 : 0, .descriptorCount = g_material ? 4 : 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
          .descriptorType = mode == MODE_TEX ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : g_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+      VkDescriptorSetLayoutBinding sparse[2] = {lb, lb};
+      sparse[0].descriptorCount = 3;
+      sparse[1].binding = 12;
+      sparse[1].descriptorCount = 1;
       VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                             .bindingCount = 1, .pBindings = &lb};
+         .bindingCount = g_material_sparse ? 2 : 1, .pBindings = g_material_sparse ? sparse : &lb};
       CHECK(CreateDescriptorSetLayout(dev, &dli, NULL, &s->dsl) == VK_SUCCESS, "dsl");
       for (unsigned i = 0; i < 8; i++) s->dsl8[i] = s->dsl;
       VkDescriptorSetLayout *l8 = s->dsl8;
@@ -513,6 +518,15 @@ scene_create(struct scene *s, int depth)
                                             {s->ubo[2], 0, 96}, {s->ubo[0], 256, 96}};
          VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->dset[0], .dstBinding = 9,
             .descriptorCount = 4, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = infos};
+         if (g_material_sparse) {
+            /* Initialize both bindings separately. A broken spill now reads
+             * defined blue poison, not an uninitialized descriptor. */
+            w.descriptorCount = 3;
+            UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+            w.dstBinding = 12;
+            w.descriptorCount = 1;
+            w.pBufferInfo = &infos[1];
+         }
          UpdateDescriptorSets(dev, 1, &w, 0, NULL);
          VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s->ubomem, .size = VK_WHOLE_SIZE};
          CHECK(FlushMappedMemoryRanges(dev, 1, &range) == VK_SUCCESS, "flush material UBO");
@@ -3165,13 +3179,26 @@ test_quad(const char *name, int mode)
          .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, .descriptorSetLayout = s.dsl};
       CHECK(CreateDescriptorUpdateTemplate(dev, &ti, NULL, &templ) == VK_SUCCESS, "material template");
    }
+   if (g_material_sparse) {
+      if (!scene_draw(&s, 1, one, f)) return 0;
+      if (!g_fake) {
+         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s.colmem, .size = VK_WHOLE_SIZE};
+         CHECK(InvalidateMappedMemoryRanges(dev, 1, &range) == VK_SUCCESS, "invalidate sparse control");
+         const uint8_t *l = s.px + 128 * s.pitch + 64 * 4, *r = s.px + 128 * s.pitch + 192 * 4;
+         CHECK(count_cov(&s) == W * H && near3(l, 0, 0, 255, 2) && near3(r, 0, 0, 255, 2) &&
+               l[3] == 255 && r[3] == 255, "sparse initial blue control");
+      }
+   }
    for (int i = 0; i < g_loop; i++) {
       if (g_material) {
          VkDescriptorBufferInfo bi = {s.ubo[(i & 1) ? 2 : 0], 256, 96};
-         VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s.dset[0], .dstBinding = 9, .dstArrayElement = 3,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi};
+         VkDescriptorBufferInfo infos[2] = {{s.ubo[(i & 1) ? 0 : 2], 256, 96}, bi};
+         VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s.dset[0], .dstBinding = 9,
+            .dstArrayElement = g_material_sparse ? 2 : 3, .descriptorCount = g_material_sparse ? 2 : 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = g_material_sparse ? infos : &bi};
          if (g_material_template) {
             struct material_data data = {.entries = {{{s.ubo[1], 0, 96}, {0, 0}}, {bi, {0, 0}}}};
+            if (g_material_sparse) data.entries[0].info = infos[0];
             UpdateDescriptorSetWithTemplate(dev, s.dset[0], templ, &data);
          } else UpdateDescriptorSets(dev, 1, &w, 0, NULL);
       }
@@ -3192,7 +3219,13 @@ test_quad(const char *name, int mode)
       CHECK(cov == (uint32_t)expect, "%s iteration %d coverage %u expect %.0f", name, i, cov, expect);
       const uint8_t *c = s.px + 128 * s.pitch + 128 * 4;
       if (mode == MODE_PUSHFS) CHECK(near3(c, 191, 64, 128, 2), "pc colour %u,%u,%u,%u", c[0], c[1], c[2], c[3]);
-      if (g_material) {
+      if (g_material_sparse) {
+         const uint8_t *l = s.px + 128 * s.pitch + 64 * 4, *r = s.px + 128 * s.pitch + 192 * 4;
+         CHECK(((i & 1) ? near3(l, 64, 128, 191, 2) : near3(l, 0, 255, 0, 2)) && l[3] == 255,
+               "sparse iteration %d first binding colour %u,%u,%u,%u", i, l[0], l[1], l[2], l[3]);
+         CHECK(((i & 1) ? near3(r, 0, 255, 0, 2) : near3(r, 64, 128, 191, 2)) && r[3] == 255,
+               "sparse iteration %d spilled binding colour %u,%u,%u,%u", i, r[0], r[1], r[2], r[3]);
+      } else if (g_material) {
          CHECK((i & 1) ? near3(c, 0, 255, 0, 2) : near3(c, 64, 128, 191, 2),
                "material iteration %d colour %u,%u,%u,%u", i, c[0], c[1], c[2], c[3]);
       } else if (mode == MODE_UBO) CHECK(near3(c, 64, 128, 191, 2), "ubo colour %u,%u,%u,%u", c[0], c[1], c[2], c[3]);
@@ -3527,7 +3560,7 @@ main(int argc, char **argv)
    if (CreateDevice(pd, &di, NULL, &dev) != VK_SUCCESS) { printf("{\"fail\":\"CreateDevice\"}\n"); return 1; }
 #define LOAD(n) n = (PFN_vk##n)GDPA(dev, "vk" #n); if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
    DEV_FNS(LOAD)
-   if (g_only && CASE_ON("material_ubo_template")) {
+   if (g_only && (CASE_ON("material_ubo_template") || CASE_ON("material_sparse_template"))) {
       LOAD(CreateDescriptorUpdateTemplate)
       LOAD(UpdateDescriptorSetWithTemplate)
       LOAD(DestroyDescriptorUpdateTemplate)
@@ -3659,6 +3692,13 @@ main(int argc, char **argv)
       if (g_loop < 4) g_loop = 4;
       ok &= test_quad("material_ubo_template", MODE_UBO);
       g_material = g_material_template = g_hostread = 0;
+   }
+   if (ok && g_only && (CASE_ON("material_sparse") || CASE_ON("material_sparse_template"))) {
+      g_material = g_material_sparse = g_hostread = 1;
+      g_material_template = CASE_ON("material_sparse_template");
+      if (g_loop < 4) g_loop = 4;
+      ok &= test_quad(g_only, MODE_UBO);
+      g_material = g_material_sparse = g_material_template = g_hostread = 0;
    }
    if (ok && g_only && CASE_ON("sets8")) ok &= test_quad("sets8", MODE_SETS8);   /* explicit only: the 8-set layout is not in the goldens */
    if (ok && CASE_ON("descupd")) ok &= test_quad("descupd", MODE_DESCUPD);

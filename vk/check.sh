@@ -238,6 +238,8 @@ for g in v11 v13; do
    run "vk_draw sets8 $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only sets8
    run "vk_draw material_ubo $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only material_ubo
    run "vk_draw material_ubo_template $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only material_ubo_template
+   run "vk_draw material_sparse $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only material_sparse
+   run "vk_draw material_sparse_template $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only material_sparse_template
    run "vk_draw reset $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --loop 1000 --loop-reset
    run "vk_draw blitreplay $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only blitreplay
 done
@@ -432,6 +434,8 @@ run "vk_draw many v10"  0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only m
 run "vk_draw sets8 v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only sets8
 run "vk_draw material_ubo v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only material_ubo
 run "vk_draw material_ubo_template v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only material_ubo_template
+run "vk_draw material_sparse v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only material_sparse
+run "vk_draw material_sparse_template v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only material_sparse_template
 run "vk_draw reset v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --loop 1000 --loop-reset
 run "vk_draw blitreplay v10" 0 $F "$OUT/t_vk_draw" $DL --spv-dir "$V/shader" --only blitreplay
 run "vk_ref v10"        0 $F "$OUT/t_vk_ref" $DL --spv-dir "$V/shader"
