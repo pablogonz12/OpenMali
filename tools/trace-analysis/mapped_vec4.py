@@ -64,13 +64,20 @@ def inspect(trace, buffer_id, image_id, index_count):
                     writes.append((i, n, lo, hi))
             elif n == "vkCreateImageView":
                 views[a["pView"]] = a["pCreateInfo"]["image"]
-            elif n == "vkCreateDescriptorUpdateTemplate":
+            elif n in ("vkCreateDescriptorUpdateTemplate", "vkCreateDescriptorUpdateTemplateKHR"):
                 templates[a["pDescriptorUpdateTemplate"]] = a["pCreateInfo"]["pDescriptorUpdateEntries"]
-            elif n == "vkUpdateDescriptorSetWithTemplate":
+            elif n in ("vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR"):
                 entries = templates.get(a["descriptorUpdateTemplate"], [])
-                if not entries or any(e["descriptorType"] != "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER" for e in entries):
-                    continue
-                infos = a["pData"].get("bufferInfos", [])
+                if not entries:
+                    raise ValueError("missing descriptor template")
+                types = {e["descriptorType"] for e in entries}
+                if types == {"VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER"}:
+                    field = "bufferInfos"
+                elif types == {"VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER"}:
+                    field = "imageInfos"
+                else:
+                    raise ValueError("unsupported descriptor template types")
+                infos = a["pData"].get(field) or []
                 if len(infos) != sum(e["descriptorCount"] for e in entries):
                     raise ValueError("template count mismatch")
                 k = 0

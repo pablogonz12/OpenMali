@@ -73,6 +73,54 @@ class TraceTest(unittest.TestCase):
                 {"event": 2, "kind": "InitBufferCommand", "vec4_bytes": list(range(16))},
             ])
 
+            # The image selector is also late-bound. A template update
+            # replacing the atlas after recording must not leave a stale match.
+            image_template = {"function": {"name": "vkCreateDescriptorUpdateTemplate",
+                "args": {"pDescriptorUpdateTemplate": 19, "pCreateInfo": {
+                    "pDescriptorUpdateEntries": [{"dstBinding": 128,
+                        "dstArrayElement": 0, "descriptorCount": 1,
+                        "descriptorType": "VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER"}]}}}}
+            image_update = {"function": {"name": "vkUpdateDescriptorSetWithTemplate",
+                "args": {"descriptorSet": 2, "descriptorUpdateTemplate": 19,
+                    "pData": {"imageInfos": [{"imageView": 8}], "bufferInfos": []}}}}
+            alternate_view = {"function": {"name": "vkCreateImageView",
+                "args": {"pView": 8, "pCreateInfo": {"image": 13}}}}
+            changed = rows[:13] + [image_template, alternate_view, image_update] + rows[13:]
+            trace.write_text("\n".join(json.dumps(dict(row, index=i))
+                                       for i, row in enumerate(changed, 1)))
+            self.assertEqual(list(inspect(trace, 10, 12, 99)), [])
+            self.assertEqual(len(list(inspect(trace, 10, 13, 99))), 1)
+
+            # A descriptor initialized only through a template must match too.
+            changed = [row for row in changed if row is not rows[3]]
+            trace.write_text("\n".join(json.dumps(dict(row, index=i))
+                                       for i, row in enumerate(changed, 1)))
+            self.assertEqual(len(list(inspect(trace, 10, 13, 99))), 1)
+
+            image_template["function"]["name"] += "KHR"
+            image_update["function"]["name"] += "KHR"
+            def write_changed():
+                trace.write_text(chr(10).join(json.dumps(dict(row, index=i))
+                                             for i, row in enumerate(changed, 1)))
+            write_changed()
+            self.assertEqual(len(list(inspect(trace, 10, 13, 99))), 1)
+
+            image_update["function"]["args"]["pData"]["imageInfos"] = []
+            write_changed()
+            with self.assertRaisesRegex(ValueError, "template count"):
+                list(inspect(trace, 10, 13, 99))
+            image_update["function"]["args"]["pData"]["imageInfos"] = [{"imageView": 8}]
+            entries = image_template["function"]["args"]["pCreateInfo"]["pDescriptorUpdateEntries"]
+            entries[0]["descriptorType"] = "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE"
+            write_changed()
+            with self.assertRaisesRegex(ValueError, "unsupported descriptor template"):
+                list(inspect(trace, 10, 13, 99))
+            entries[0]["descriptorType"] = "VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER"
+            image_update["function"]["args"]["descriptorUpdateTemplate"] = 20
+            write_changed()
+            with self.assertRaisesRegex(ValueError, "missing descriptor template"):
+                list(inspect(trace, 10, 13, 99))
+
             rows[9]["function"]["args"]["pData"]["bufferInfos"][0]["range"] = 79
             trace.write_text("\n".join(map(json.dumps, rows)))
             with self.assertRaisesRegex(ValueError, "range"):
