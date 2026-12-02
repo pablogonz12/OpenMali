@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Inspect the mapped vec4 at submission of selected indexed draws.
+Scope: converted GFXReconstruct JSONL, ordinary graphics UBO and image
+descriptors. This is not a GPU write-history or replay oracle."""
+import argparse
+import json
+import struct
+from pathlib import Path
+
+
+def inspect(trace, buffer_id, image_id, index_count):
+    bindings, templates, descriptors, views, commands = {}, {}, {}, {}, {}
+    memory = bytearray()
+    memory_id = base = None
+
+    def blob(a, size):
+        root = trace.parent.resolve()
+        path = (root / a["data"]).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("blob outside trace directory")
+        data = path.read_bytes()
+        if len(data) != size:
+            raise ValueError("blob size mismatch")
+        return data
+
+    with trace.open() as stream:
+        for line in stream:
+            r = json.loads(line)
+            f = r.get("function") or r.get("meta") or {}
+            n, a, i = f.get("name"), f.get("args", {}), r.get("index")
+            if f.get("return", "VK_SUCCESS") != "VK_SUCCESS":
+                continue
+            if n == "vkBindBufferMemory":
+                bindings[a["buffer"]] = (a["memory"], a["memoryOffset"])
+            elif n == "InitBufferCommand" and a["buffer_id"] == buffer_id:
+                memory_id, base = bindings[buffer_id]
+                memory = bytearray(blob(a, a["data_size"]))
+            elif n == "FillMemoryCommand" and a["memory_id"] == memory_id:
+                offset = a["offset"] - base
+                data = blob(a, a["size"])
+                lo, hi = max(offset, 0), min(offset + len(data), len(memory))
+                if hi > lo:
+                    memory[lo:hi] = data[lo-offset:hi-offset]
+            elif n == "vkCreateImageView":
+                views[a["pView"]] = a["pCreateInfo"]["image"]
+            elif n == "vkCreateDescriptorUpdateTemplate":
+                templates[a["pDescriptorUpdateTemplate"]] = a["pCreateInfo"]["pDescriptorUpdateEntries"]
+            elif n == "vkUpdateDescriptorSetWithTemplate":
+                entries = templates.get(a["descriptorUpdateTemplate"], [])
+                if not entries or any(e["descriptorType"] != "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER" for e in entries):
+                    continue
+                infos = a["pData"].get("bufferInfos", [])
+                if len(infos) != sum(e["descriptorCount"] for e in entries):
+                    raise ValueError("template count mismatch")
+                k = 0
+                for e in entries:
+                    for j in range(e["descriptorCount"]):
+                        descriptors[a["descriptorSet"], e["dstBinding"], e["dstArrayElement"]+j] = infos[k]
+                        k += 1
+            elif n == "vkUpdateDescriptorSets":
+                for d in a.get("pDescriptorWrites") or []:
+                    for j, info in enumerate(d.get("pImageInfo") or d.get("pBufferInfo") or []):
+                        descriptors[d["dstSet"], d["dstBinding"], d["dstArrayElement"]+j] = info
+                if a.get("descriptorCopyCount"):
+                    raise ValueError("descriptor copies not supported")
+            elif n in ("vkBeginCommandBuffer", "vkResetCommandBuffer"):
+                commands[a["commandBuffer"]] = ({}, [])
+            elif n == "vkCmdBindDescriptorSets" and a["pipelineBindPoint"] == "VK_PIPELINE_BIND_POINT_GRAPHICS":
+                sets, _ = commands.setdefault(a["commandBuffer"], ({}, []))
+                for j, ds in enumerate(a["pDescriptorSets"]):
+                    sets[a["firstSet"]+j] = ds
+            elif n == "vkCmdDrawMultiIndexedEXT" and any(
+                x["indexCount"] == index_count for x in a.get("pIndexInfo", [])
+            ):
+                sets, draws = commands.setdefault(a["commandBuffer"], ({}, []))
+                draws.append((i, sets.get(1), sets.get(2)))
+            elif n == "vkQueueSubmit":
+                for sub in a.get("pSubmits") or []:
+                    for cb in sub.get("pCommandBuffers") or []:
+                        for di, s1, s2 in commands.get(cb, ({}, []))[1]:
+                            sampler = descriptors.get((s2, 128, 0), {})
+                            if views.get(sampler.get("imageView")) != image_id:
+                                continue
+                            u = descriptors.get((s1, 9, 3), {})
+                            if u.get("buffer") != buffer_id:
+                                continue
+                            off = u["offset"] + 64
+                            size = u["range"]
+                            if not isinstance(size, int) or size < 80:
+                                raise ValueError("vec4 outside explicit descriptor range")
+                            if off < 0 or off+16 > len(memory):
+                                raise ValueError("vec4 outside mapped snapshot")
+                            yield {"submit": i, "draw": di, "buffer_offset": off,
+                                   "range": size, "vec4": struct.unpack_from("<4f", memory, off)}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("trace", type=Path)
+    for name in ("buffer-id", "image-id", "index-count"):
+        p.add_argument("--"+name, type=int, required=True)
+    a = p.parse_args()
+    count = 0
+    for result in inspect(a.trace, a.buffer_id, a.image_id, a.index_count):
+        print(json.dumps(result))
+        count += 1
+    if not count:
+        p.exit(1, "no matching submitted draws\n")
+
+
+if __name__ == "__main__":
+    main()
