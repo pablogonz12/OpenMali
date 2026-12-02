@@ -16,6 +16,7 @@
 #   icd.json               reference ICD manifest (relative library_path); the app writes its own with an absolute path
 #   LICENSE, NOTICE-MESA.txt, VERSION, NEEDED.txt (readelf NEEDED + ldd), SHA256SUMS, README.txt
 set -euo pipefail
+export LC_ALL=C
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P"); MESA=$V/../third_party/mesa
 out=$P/dist
 android_zip=
@@ -110,18 +111,29 @@ J
    if [ -n "$android_zip" ] && [ $arch = aarch64 ]; then
       b=$w/bundle; mkdir -p "$b/android" "$b/linux"
       unzip -q -j "$android_zip" libvulkan_panfrost.so meta.json -d "$b/android"
+      android_entries=$(unzip -Z1 "$android_zip")
+      if grep -qxF 'libdrm_full.so' <<<"$android_entries"; then
+         unzip -q -j "$android_zip" libdrm_full.so -d "$b/android"
+      fi
+      android_dynamic=$(readelf -d "$b/android/libvulkan_panfrost.so")
+      if grep -q 'Shared library: \[libdrm_full\.so\]' <<<"$android_dynamic" &&
+         [ ! -f "$b/android/libdrm_full.so" ]; then
+         echo "$var: missing Android dependency libdrm_full.so in --bundle input" >&2
+         exit 1
+      fi
       cp "$w/libvulkan_panfrost.so" "$w/meta.json" "$w/icd.json" "$w/LICENSE" "$w/NOTICE-MESA.txt" "$w/VERSION" "$b/linux/"
       # Stock DroidDeck removes an installed non-Adreno pair on a tag match.
       # Keep different packages installed side by side, even on the same day.
-      pair_id=$(cd "$b" && sha256sum android/meta.json android/libvulkan_panfrost.so \
+      pair_id=$(cd "$b" && sha256sum android/meta.json android/*.so \
          linux/meta.json linux/libvulkan_panfrost.so | sha256sum)
       pair_id=${pair_id:0:32}
       tag=PanVK-MaliOpen-$pair_id
       cat > "$b/manifest.json" <<J
-{"package":"PanVK-MaliOpen","version":"own ICD 0.1.0 ($var)","tag":"$tag","drivers":{"android":{"path":"android"},"linux":{"path":"linux"}}}
+{"package":"PanVK-MaliOpen","version":"own ICD 0.1.0 ($var, $src_id, ${pair_id:0:8})","tag":"$tag","drivers":{"android":{"path":"android"},"linux":{"path":"linux"}}}
 J
+      (cd "$b" && sha256sum manifest.json android/* linux/* > SHA256SUMS)
       bn=mali-open-bundle-$var-$date-$pair_id.zip; rm -f "$out/$bn"
-      (cd "$b" && zip -q -X -9 -r "$out/$bn" manifest.json android linux)
+      (cd "$b" && zip -q -X -9 -r "$out/$bn" manifest.json SHA256SUMS android linux)
       echo "$out/$bn  (bundle, id $tag, android half from $(basename "$android_zip"))"
    fi
    rm -rf "$w"; trap - EXIT

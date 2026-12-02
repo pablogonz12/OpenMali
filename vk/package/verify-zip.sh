@@ -3,8 +3,10 @@
 # Unpack a mali-open zip into a scratch dir and check it the way DroidDeck's importer would (LinuxVulkanDriverManager.adopt):
 # meta.json kind, library name allowlist, ELF class, "libc.so.6" string. A native (x86-64, TESTONLY) zip is additionally run through
 # the system Vulkan loader on the fake backend (v11 and v13) with t_icd and vulkaninfo.
+# For an OpenMali release pair, also check the manifest, Android ABI, packaged helper and hashes covering both halves.
 #   ./verify-zip.sh <zip> [--t-icd path]      default t_icd: ../out/native/t_icd
 set -uo pipefail
+export LC_ALL=C
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P")
 [ $# -ge 1 ] || { echo "usage: verify-zip.sh <zip> [--t-icd path]"; exit 2; }
 zip=$(realpath "$1"); shift
@@ -18,10 +20,45 @@ scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 unzip -q "$zip" -d "$scratch" || { echo "FAIL  unzip"; exit 1; }
 cd "$scratch" || exit 1   # scratch dir is ours; nothing in it is executed except via explicit paths below
 
-for f in meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION SHA256SUMS; do
+if [ -f manifest.json ]; then
+   jq -e '(.tag | type == "string" and length <= 64 and test("^PanVK-MaliOpen-[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")) and
+      .package == "PanVK-MaliOpen" and (.version | type == "string" and length > 0) and
+      .drivers.android.path == "android" and .drivers.linux.path == "linux"' manifest.json >/dev/null ||
+      { bad "pair manifest"; exit "$fail"; }
+   ok "pair manifest"
+   jq -e '.libraryName == "libvulkan_panfrost.so" and
+      (.kind != "linux-vulkan-icd" and .kind != "wayland-game-driver")' android/meta.json >/dev/null &&
+      ok "Android metadata" || bad "Android metadata"
+   android_so=android/libvulkan_panfrost.so
+   android_dynamic=$(readelf -d "$android_so")
+   if readelf -h "$android_so" | grep -q 'Machine:.*AArch64' &&
+      grep -q 'Shared library: \[libc\.so\]' <<<"$android_dynamic" &&
+      ! grep -aqF 'libc.so.6' "$android_so"; then
+      ok "Android AArch64 Bionic ELF"
+   else
+      bad "Android library is not an AArch64 Bionic ELF"
+   fi
+   if grep -q 'Shared library: \[libdrm_full\.so\]' <<<"$android_dynamic" &&
+      [ ! -f android/libdrm_full.so ]; then
+      bad "missing Android dependency libdrm_full.so"
+   fi
+   if [ -f android/libdrm_full.so ]; then
+      readelf -h android/libdrm_full.so | grep -q 'Machine:.*AArch64' &&
+         ok "Android libdrm_full.so AArch64 ELF" || bad "Android libdrm_full.so is not AArch64"
+   fi
+   # Recompute the complete list instead of trusting paths or coverage supplied by the ZIP.
+   sha256sum manifest.json android/* linux/* | cmp -s - SHA256SUMS &&
+      ok "pair SHA256SUMS" || bad "pair SHA256SUMS"
+   cd linux || exit 1
+   jq -e '.variant == "a64-glibc-wsi" and .arch == "aarch64" and .testOnly == false and .libc == "glibc"' meta.json >/dev/null ||
+      { bad "release pair requires the a64-glibc-wsi Linux variant"; exit "$fail"; }
+else
+   sha256sum -c --quiet SHA256SUMS 2>/dev/null && ok "SHA256SUMS" || bad "SHA256SUMS"
+fi
+
+for f in meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION; do
    [ -f "$f" ] && ok "has $f" || bad "missing $f"
 done
-sha256sum -c --quiet SHA256SUMS 2>/dev/null && ok "SHA256SUMS" || bad "SHA256SUMS"
 
 kind=$(jq -r .kind meta.json 2>/dev/null); lib=$(jq -r .libraryName meta.json 2>/dev/null)
 [ "$kind" = linux-vulkan-icd ] && ok "meta kind=$kind" || bad "meta kind=$kind"

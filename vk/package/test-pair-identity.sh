@@ -37,10 +37,11 @@ second=$(build_tag "$w/second" "$android_zip")
 }
 
 cp "$so" "$staged"
-unzip -q -j "$android_zip" libvulkan_panfrost.so meta.json -d "$w/android"
+unzip -q -j "$android_zip" meta.json -d "$w/android"
 jq '.description = "different Android payload"' "$w/android/meta.json" > "$w/android/new.json"
 mv "$w/android/new.json" "$w/android/meta.json"
-(cd "$w/android" && zip -q "$w/changed.zip" libvulkan_panfrost.so meta.json)
+install -m 0644 "$android_zip" "$w/changed.zip"
+(cd "$w/android" && zip -q "$w/changed.zip" meta.json)
 third=$(build_tag "$w/third" "$w/changed.zip")
 [ "$first" != "$third" ] || { echo "FAIL: Android half did not change pair identity" >&2; exit 1; }
 again=$(build_tag "$w/again" "$android_zip")

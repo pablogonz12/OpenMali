@@ -1,7 +1,7 @@
 # Packaging the own Vulkan driver for DroidDeck / MediaDeck
 
     ./build-zip.sh [-o outdir] [--bundle <PanVK-Android-adrenotools.zip>] [a64-glibc a64-glibc-wsi a64-glibc-wl native]
-    ./verify-zip.sh dist/mali-open-<variant>-<date>.zip
+   ./verify-zip.sh <plain-linux-zip-or-a64-glibc-wsi-pair-zip>
 
 Output in `dist/`: `mali-open-<variant>-<date>.zip` (plain Linux driver), `mali-open-bundle-<variant>-<date>-<pair-id>.zip` (with `--bundle`),
 `mali-open-native-TESTONLY-<date>.zip` (x86-64, laptop verification only; the app rejects it).
@@ -25,6 +25,8 @@ Build inputs come from `../out/<variant>/` (`../cross/build-cross.sh all`, `../b
   removes an existing non-Adreno pair with the same tag. Distinct pairs now have distinct tags and filenames
   even when packaged on the same day. Reimporting the same pair still replaces it. This preserves the older
   pair as a rollback option; it does not change DroidDeck's selection, restart or removal behavior.
+  Supply a flat Android PanVK ZIP for the target GPU. If that driver links `libdrm_full.so`, the input must
+  contain the matching helper at the root; it is copied byte for byte with the Android driver, not built by OpenMali.
 * Guest session: `SessionService.kt` ~l.944-960: `LinuxVulkanDriver.resolveIcdPath()` -> env `BL_VK_DRIVER=<.../icd.json>`; the runtime's
   loader wrapper turns that into the ICD file. **If `DeviceSupport.vkBridge()` is true (the default on Mali with `/dev/mali0` and no
   system Vulkan), the ICD env is not set at all**: MaliBridge is used and the imported driver is ignored.
@@ -65,6 +67,11 @@ The laptop has no aarch64 loader/qemu, so `ldd` of the aarch64 libs is not runna
 3 exported loader symbols), and for the native TESTONLY zip runs `t_icd` (loader and `--direct`) and `vulkaninfo --summary` with
 `VK_DRIVER_FILES/VK_ICD_FILENAMES` set to the unpacked `icd.json`, `MALI_BACKEND=fake`, `MALI_FAKE_GPU=v11` and `v13`.
 Last result: all three zips pass.
+
+For an `a64-glibc-wsi` pair, the verifier also checks the fixed manifest paths, Android AArch64/Bionic ELF and
+`libdrm_full.so` dependency, and recomputes the checksum list covering the manifest and both halves. This is
+an integrity check, not a signature, an Android linker run, or a stock-app acceptance test.
+`bash test-pair-archive.sh <flat-panvk-android.zip>` exercises a real ARM64 input that needs the helper.
 
 Run the host-only rollback identity regression with
 `bash test-pair-identity.sh <verified-glibc-wsi.so> <flat-android-driver.zip>`.
