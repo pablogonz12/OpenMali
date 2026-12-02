@@ -387,6 +387,12 @@ struct mali_wsi_id_chain {
    bool failed;    /* the last present of this chain was rejected: a waiter must not block forever (CR #335 :324) */
    uint64_t done;
    uint64_t delegated;  /* highest ID passed to Mesa, not a completion */
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+   xcb_connection_t *xput_conn;
+   xcb_window_t xput_window;
+   xcb_gcontext_t xput_gc;
+   uint8_t xput_depth;
+#endif
 };
 static struct mali_wsi_id_chain mali_wsi_id_chains[16];
 static pthread_mutex_t mali_wsi_id_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -411,10 +417,23 @@ mali_wsi_id_add(VkSwapchainKHR sc, bool sw)
 static void
 mali_wsi_id_remove(VkSwapchainKHR sc)
 {
+   struct mali_wsi_id_chain removed = {0};
    pthread_mutex_lock(&mali_wsi_id_lock);
    for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
-      if (mali_wsi_id_chains[i].sc == sc) mali_wsi_id_chains[i] = (struct mali_wsi_id_chain){0};
+      if (mali_wsi_id_chains[i].sc == sc) {
+         removed = mali_wsi_id_chains[i];
+         mali_wsi_id_chains[i] = (struct mali_wsi_id_chain){0};
+         break;
+      }
    pthread_mutex_unlock(&mali_wsi_id_lock);
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+   if (removed.xput_conn && removed.xput_gc) {
+      xcb_free_gc(removed.xput_conn, removed.xput_gc);
+      xcb_flush(removed.xput_conn);
+   }
+#else
+   (void)removed;
+#endif
 }
 
 static bool
@@ -1220,6 +1239,177 @@ mali_x11_shm_drain(struct mali_x11_shm *st, bool force)
    (void)st; (void)force;
 #endif
 }
+
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+/* Mesa has no completion event for its software PutImage queue. For the
+ * supported linear BGRA8 XCB fallback with present-wait enabled, own the
+ * final handoff while leaving generic WSI submission and synchronization
+ * intact. A checked X request acknowledges delivery to the X server, not
+ * physical scanout. Other formats/platforms keep Mesa's existing path. */
+static VkResult
+mali_x11_xput_present(struct wsi_swapchain *chain, uint32_t image_index,
+                       uint64_t present_id, const VkPresentRegionKHR *damage)
+{
+   (void)damage; /* presenting the full image is permitted */
+   VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)chain;
+   struct mali_wsi_id_chain state = {0};
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         state = mali_wsi_id_chains[i];
+         break;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+   xcb_connection_t *conn = state.xput_conn;
+   if (!conn || !state.xput_gc || xcb_connection_has_error(conn))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   if (image_index >= chain->image_count)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   struct wsi_image *img = chain->get_wsi_image(chain, image_index);
+   const uint32_t w = chain->image_info.create.extent.width;
+   const uint32_t h = chain->image_info.create.extent.height;
+   const uint32_t stride = img ? img->row_pitches[0] : 0;
+   if (!img || !img->cpu_map || !w || !h || h > INT16_MAX + 1u ||
+       stride % 4 || stride / 4 < w || stride / 4 > UINT16_MAX ||
+       (uint64_t)stride * h > img->sizes[0])
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* The generic WSI path has already submitted the semaphore waits.
+    * Check its image fence too, even in a mixed-mode present. */
+   VkResult r = chain->wsi->WaitForFences(chain->device, 1,
+                                         &chain->fences[image_index], true, UINT64_MAX);
+   if (r != VK_SUCCESS)
+      return r;
+   present_image_cpu_sync(mali_device_from_handle(chain->device),
+                          mali_image_from_handle(img->image), image_index);
+
+   xcb_get_geometry_reply_t *geom =
+      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, state.xput_window), NULL);
+   if (!geom)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   const bool same = geom->width == w && geom->height == h && geom->depth == state.xput_depth;
+   free(geom);
+   if (!same)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* Preserve row pitch, including padding (clipped by the window).
+    * Reserve the extra BIG-REQUESTS length word, and split by whole rows. */
+   const uint64_t max_req = (uint64_t)xcb_get_maximum_request_length(conn) * 4;
+   const uint64_t overhead = sizeof(xcb_put_image_request_t) + 4;
+   if (max_req <= overhead || (max_req - overhead) / stride == 0)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   uint64_t rows = (max_req - overhead) / stride;
+   if (rows > UINT32_MAX / stride)
+      rows = UINT32_MAX / stride;
+   for (uint32_t y = 0; y < h;) {
+      const uint32_t n = rows < h - y ? (uint32_t)rows : h - y;
+      xcb_void_cookie_t cookie =
+         xcb_put_image_checked(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, state.xput_window,
+                               state.xput_gc, stride / 4, n, 0, (int16_t)y, 0,
+                               state.xput_depth, n * stride,
+                               (const uint8_t *)img->cpu_map + (size_t)y * stride);
+      xcb_generic_error_t *err = xcb_request_check(conn, cookie);
+      if (err || xcb_connection_has_error(conn)) {
+         free(err);
+         return VK_ERROR_SURFACE_LOST_KHR;
+      }
+      y += n;
+   }
+   /* The server has acknowledged every stripe. Releasing the image is now
+    * safe; a failed release must not manufacture a successful receipt. */
+   r = chain->release_images(chain, 1, &image_index);
+   if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
+      mali_wsi_id_done(sc, present_id);
+   if (mali_wsi_debug())
+      fprintf(stderr, "mali_vk: x11 xput acknowledged id=%llu result=%d\n",
+              (unsigned long long)present_id, (int)r);
+   return r;
+}
+
+static VkResult
+mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
+                     struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *ci)
+{
+   if (surface->platform != VK_ICD_WSI_PLATFORM_XCB || !chain->present_wait_enabled ||
+       mali_x11_shm_find(sc) || !chain->release_images ||
+       chain->blit.type != WSI_SWAPCHAIN_NO_BLIT || chain->image_info.explicit_sync ||
+       (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
+        ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB))
+      return VK_SUCCESS;
+   VkIcdSurfaceXcb *s = (VkIcdSurfaceXcb *)surface;
+   xcb_connection_t *conn = s->connection;
+   if (!conn || xcb_connection_has_error(conn))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   const xcb_setup_t *setup = xcb_get_setup(conn);
+   if (!setup || setup->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST)
+      return VK_SUCCESS;
+   xcb_get_geometry_reply_t *geom =
+      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, s->window), NULL);
+   xcb_get_window_attributes_reply_t *attrs =
+      xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, s->window), NULL);
+   if (!geom || !attrs) {
+      free(geom);
+      free(attrs);
+      return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   uint8_t depth = geom->depth;
+   bool pixmap32 = false, bgra = false;
+   for (xcb_format_iterator_t f = xcb_setup_pixmap_formats_iterator(setup);
+        f.rem; xcb_format_next(&f))
+      if (f.data->depth == depth && f.data->bits_per_pixel == 32 && f.data->scanline_pad == 32)
+         pixmap32 = true;
+   for (xcb_screen_iterator_t scr = xcb_setup_roots_iterator(setup);
+        scr.rem; xcb_screen_next(&scr))
+      for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(scr.data);
+           d.rem; xcb_depth_next(&d))
+         if (d.data->depth == depth)
+            for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data);
+                 v.rem; xcb_visualtype_next(&v))
+               if (v.data->visual_id == attrs->visual &&
+                   v.data->red_mask == 0xff0000 && v.data->green_mask == 0xff00 &&
+                   v.data->blue_mask == 0xff)
+                  bgra = true;
+   free(geom);
+   free(attrs);
+   if (!pixmap32 || !bgra || (depth != 24 && depth != 32))
+      return VK_SUCCESS;
+   xcb_gcontext_t gc = xcb_generate_id(conn);
+   xcb_generic_error_t *err = xcb_request_check(conn,
+      xcb_create_gc_checked(conn, gc, s->window, XCB_GC_GRAPHICS_EXPOSURES, (uint32_t[]){0}));
+   if (err || xcb_connection_has_error(conn)) {
+      free(err);
+      return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   bool found = false;
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         mali_wsi_id_chains[i].xput_conn = conn;
+         mali_wsi_id_chains[i].xput_window = s->window;
+         mali_wsi_id_chains[i].xput_gc = gc;
+         mali_wsi_id_chains[i].xput_depth = depth;
+         found = true;
+         break;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+   if (!found) {
+      xcb_free_gc(conn, gc);
+      xcb_flush(conn);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   chain->queue_present = mali_x11_xput_present;
+   fprintf(stderr, "mali_vk: x11 xput: checked handoff for present IDs\n");
+   return VK_SUCCESS;
+}
+#else
+static VkResult
+mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
+                     struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *ci)
+{
+   (void)sc; (void)surface; (void)chain; (void)ci;
+   return VK_SUCCESS;
+}
+#endif
 
 /* The one place that may wait on the server, and only because the app is asking for an image it would otherwise
  * reuse while the server is reading it: poll the connection and drain answered gates until the oldest one is in (or
@@ -2126,6 +2316,14 @@ mali_wsi_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *ci,
          r = VK_ERROR_TOO_MANY_OBJECTS;
       } else {
          mali_x11_shm_create(*out, surface, chain, ci);
+         r = mali_x11_xput_enable(*out, surface, chain, ci);
+         if (r != VK_SUCCESS) {
+            mali_wsi_id_remove(*out);
+            mali_x11_shm_destroy(*out);
+            mali_wsi_x11_chain_remove(*out);
+            wsi_DestroySwapchainKHR(device, *out, alloc);
+            *out = VK_NULL_HANDLE;
+         }
       }
    }
    struct wsi_swapchain *created = NULL;

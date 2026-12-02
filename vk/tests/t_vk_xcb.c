@@ -682,7 +682,7 @@ main(int argc, char **argv)
 {
    const char *direct = NULL, *expect = NULL, *spv_dir = "shader";
    int pixels = 0, draw = 0, textured = 0, depth = 0, blend = 0, wlfirst = 0, pressup = 0, caps2 = 0, twoconn = 0;
-   int present_ids = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
+   int present_ids = 0, present_ids_resize = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
    unsigned win_w = W, win_h = H;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--size") && i + 1 < argc) {
@@ -704,12 +704,13 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--spv-dir") && i + 1 < argc) spv_dir = argv[++i];
       else if (!strcmp(argv[i], "--expect-name") && i + 1 < argc) expect = argv[++i];
       else if (!strcmp(argv[i], "--present-ids")) present_ids = 1;
+      else if (!strcmp(argv[i], "--present-ids-resize")) present_ids = present_ids_resize = 1;
       else if (!strcmp(argv[i], "--shm-leak-exit")) shm_leak_exit = 1;   /* xwsi-shm-leak.sh: no destroy, _exit(0) */
       else if (!strcmp(argv[i], "--shm-alive-ms") && i + 1 < argc) shm_alive_ms = atoi(argv[++i]);   /* hold the chain open */
       else if (!strcmp(argv[i], "--shm-gate-hold") && i + 1 < argc) shm_gate_hold = atoi(argv[++i]);   /* xwsi-shm-gate.sh */
       else { fprintf(stderr, "usage: t_vk_xcb [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
                             "[--size WxH] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
-                            "[--present-ids] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
+                            "[--present-ids] [--present-ids-resize] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
    }
 
    void *lib = direct ? dlopen(direct, RTLD_NOW | RTLD_LOCAL) : dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -751,9 +752,17 @@ main(int argc, char **argv)
    for (int i = 0; i < scr; i++) xcb_screen_next(&sit);
    xcb_screen_t *s = sit.data;
    xcb_window_t win = xcb_generate_id(c);
-   uint32_t vals[2] = {s->black_pixel, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+   uint32_t vals[3] = {s->black_pixel, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY, 0};
+   uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+   if (present_ids_resize) {
+      /* Avoid the window manager redirecting ConfigureWindow. Only the
+       * synthetic resize test needs a directly controlled X11 window. */
+      vals[2] = vals[1];
+      vals[1] = 1;
+      mask |= XCB_CW_OVERRIDE_REDIRECT;
+   }
    xcb_create_window(c, XCB_COPY_FROM_PARENT, win, s->root, 0, 0, win_w, win_h, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, s->root_visual,
-                     XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
+                     mask, vals);
    xcb_map_window(c, win);
    xcb_flush(c);
 
@@ -1188,6 +1197,16 @@ main(int argc, char **argv)
                                            .pWaitSemaphores = &acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1,
                                            .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &done[idx]},
                      fence));
+      if (present_ids_resize && f == 1) {
+         uint32_t changed_width = ext.width + 1;
+         xcb_generic_error_t *err = xcb_request_check(
+            c, xcb_configure_window_checked(c, win, XCB_CONFIG_WINDOW_WIDTH, &changed_width));
+         REQ(!err, "configure window for present-ID resize");
+         free(err);
+         xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(c, xcb_get_geometry(c, win), NULL);
+         REQ(geom && geom->width != ext.width, "window resize did not take effect");
+         free(geom);
+      }
       VkResult pres = VK_SUCCESS;
       const uint64_t pid = (uint64_t)f + 1;
       VkPresentIdKHR pids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = NULL, .swapchainCount = 1,
@@ -1197,6 +1216,17 @@ main(int argc, char **argv)
                                                  .waitSemaphoreCount = 1,
                                                  .pWaitSemaphores = &done[idx], .swapchainCount = 1, .pSwapchains = &sc,
                                                  .pImageIndices = &idx, .pResults = &pres});
+      if (present_ids_resize && f == 1) {
+         REQ(r == VK_ERROR_OUT_OF_DATE_KHR && pres == VK_ERROR_OUT_OF_DATE_KHR,
+             "resized window must reject the new present");
+         REQ(WaitForPresentKHR(dev, sc, pid - 1, 0) == VK_SUCCESS,
+             "resize must preserve previously acknowledged present");
+         REQ(WaitForPresentKHR(dev, sc, pid, 0) == VK_ERROR_OUT_OF_DATE_KHR,
+             "rejected present must not report completion");
+         CK(WaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+         puts("PASS resize: old ID complete, rejected ID out of date");
+         break;
+      }
       if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "FAIL present frame %d = %d\n", f, (int)r); return 1; }
       REQ(pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR, "per-swapchain present result");
       if (present_ids) {
