@@ -126,6 +126,90 @@ class TraceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "range"):
                 list(inspect(trace, 10, 12, 99))
 
+    def test_tracked_command_lifetime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "trace.jsonl"
+            (root / "init").write_bytes(bytes(256))
+
+            def event(name, result=None, **args):
+                f = {"name": name, "args": args}
+                if result is not None:
+                    f["return"] = result
+                return {"function": f}
+
+            def alloc(pool, cb):
+                return event("vkAllocateCommandBuffers",
+                             pAllocateInfo={"commandPool": pool},
+                             pCommandBuffers=[cb])
+
+            def record(cb, count=99):
+                return [
+                    event("vkBeginCommandBuffer", commandBuffer=cb),
+                    event("vkCmdBindDescriptorSets", commandBuffer=cb,
+                          pipelineBindPoint="VK_PIPELINE_BIND_POINT_GRAPHICS",
+                          firstSet=1, pDescriptorSets=[1, 2]),
+                    event("vkCmdDrawMultiIndexedEXT", commandBuffer=cb,
+                          pIndexInfo=[{"indexCount": count}]),
+                    event("vkEndCommandBuffer", commandBuffer=cb),
+                ]
+
+            def submit(*cbs):
+                return event("vkQueueSubmit",
+                             pSubmits=[{"pCommandBuffers": list(cbs)}])
+
+            init = event("InitBufferCommand", buffer_id=10, data_size=256, data="init")
+            base = [
+                event("vkBindBufferMemory", buffer=10, memory=11, memoryOffset=0),
+                {"meta": init["function"]},
+                event("vkCreateImageView", pView=7, pCreateInfo={"image": 12}),
+                event("vkUpdateDescriptorSets", pDescriptorWrites=[
+                    {"dstSet": 1, "dstBinding": 9, "dstArrayElement": 3,
+                     "pBufferInfo": [{"buffer": 10, "offset": 0, "range": 96}]},
+                    {"dstSet": 2, "dstBinding": 128, "dstArrayElement": 0,
+                     "pImageInfo": [{"imageView": 7}]},
+                ]),
+                alloc(20, 3), alloc(21, 4),
+            ]
+            recorded = base + record(3) + record(4)
+
+            def run(rows):
+                trace.write_text("\n".join(json.dumps(dict(row, index=i))
+                                           for i, row in enumerate(rows, 1)))
+                return list(inspect(trace, 10, 12, 99))
+
+            self.assertEqual(len(run(recorded + [submit(3, 4)])), 2)
+            failed = event("vkResetCommandPool", "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+                           commandPool=20)
+            self.assertEqual(len(run(recorded + [failed, submit(3, 4)])), 2)
+            reset = event("vkResetCommandPool", commandPool=20)
+            self.assertEqual(len(run(recorded + [reset, submit(4)])), 1)
+            with self.assertRaisesRegex(ValueError, "command buffer.*not executable"):
+                run(recorded + [reset, submit(3)])
+            self.assertEqual(len(run(recorded + [reset] + record(3, 100)
+                                     + [submit(3, 4)])), 1)
+            free = event("vkFreeCommandBuffers", commandPool=20, pCommandBuffers=[3])
+            destroy = event("vkDestroyCommandPool", commandPool=20)
+            individual = event("vkResetCommandBuffer", commandBuffer=3)
+            for transition in (free, destroy, individual):
+                with self.subTest(transition=transition):
+                    self.assertEqual(len(run(recorded + [transition, submit(4)])), 1)
+                    with self.assertRaisesRegex(ValueError, "command buffer.*not executable"):
+                        run(recorded + [transition, submit(3)])
+            for retire in (free, destroy):
+                self.assertEqual(len(run(recorded + [retire, alloc(22, 3)]
+                                         + record(3) + [submit(3, 4)])), 2)
+                with self.assertRaisesRegex(ValueError, "command buffer.*not executable"):
+                    run(recorded + [retire, alloc(22, 3), submit(3)])
+            with self.assertRaisesRegex(ValueError, "command buffer.*not executable"):
+                run(base + record(3)[:-1] + [submit(3)])
+            with self.assertRaisesRegex(ValueError, "command buffer.*not recording"):
+                run(base + [event("vkEndCommandBuffer", commandBuffer=3)])
+            with self.assertRaisesRegex(ValueError, "command buffer.*freed"):
+                run(recorded + [free] + record(3))
+            with self.assertRaisesRegex(ValueError, "command buffer.*freed"):
+                run(recorded + [free, individual])
+
 
 if __name__ == "__main__":
     unittest.main()

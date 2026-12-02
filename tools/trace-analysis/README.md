@@ -16,7 +16,8 @@ graphics set 1 binding 9 element 3, explicit UBO range, vec4 at byte 64,
 graphics set 2 binding 128 element 0 and indexed multi-draw. It follows
 ordinary descriptor writes and homogeneous uniform-buffer or combined-image-
 sampler update templates (core and KHR forms),
-command-buffer re-recording/reset, initial buffer bytes and subsequent
+command-buffer allocation, re-recording, end, reset/free and command-pool
+reset/destruction, initial buffer bytes and subsequent
 mapped-memory fills, then resolves descriptor values at queue submission.
 Only the selected buffer's initial snapshot extent is tracked.
 Each result includes the last captured descriptor update event and the
@@ -30,10 +31,14 @@ Limitations: not a general Vulkan state tracker. Use only for traces
 where the relevant descriptor sets and objects are not freed/reused,
 the selected descriptors are not dynamically offset, and no mixed
 templates, descriptor copies, secondary command buffers, push
-descriptors, pool resets, queue-submit2 or GPU writes affect the selected
+descriptors, descriptor-pool resets, queue-submit2 or GPU writes affect the selected
 draw. The diagnostic rejects missing or unsupported template types and inconsistent
 converted template array counts rather than keeping stale descriptor values.
-The tool does not validate Vulkan object lifetimes or synchronization,
+For command buffers with captured allocation/lifetime metadata, submission
+requires a completed recording; successful reset/free invalidates the old
+recording. Legacy synthetic inputs without allocation metadata retain the
+limited begin/reset behavior. The tool does not validate general Vulkan
+object lifetimes, pending execution or synchronization,
 or establish that an update between recording and submission is legal.
 The synthetic test exercises event attribution, not Vulkan conformance.
 The observed bytes are capture-layer mapped data, not proof of actual GPU

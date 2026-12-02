@@ -15,6 +15,11 @@ def inspect(trace, buffer_id, image_id, index_count):
     memory_id = base = None
     writes = []
     descriptor_events = {}
+    command_pools, command_states = {}, {}
+
+    def invalidate(cb, state):
+        commands.pop(cb, None)
+        command_states[cb] = state
 
     def sources(offset):
         # Resolve the newest captured write for each of just 16 queried bytes.
@@ -95,8 +100,43 @@ def inspect(trace, buffer_id, image_id, index_count):
                         descriptor_events[key] = i
                 if a.get("descriptorCopyCount"):
                     raise ValueError("descriptor copies not supported")
-            elif n in ("vkBeginCommandBuffer", "vkResetCommandBuffer"):
-                commands[a["commandBuffer"]] = ({}, [])
+            elif n == "vkAllocateCommandBuffers":
+                for cb in a["pCommandBuffers"]:
+                    command_pools[cb] = a["pAllocateInfo"]["commandPool"]
+                    invalidate(cb, "initial")
+            elif n == "vkFreeCommandBuffers":
+                for cb in a.get("pCommandBuffers") or []:
+                    command_pools.pop(cb, None)
+                    invalidate(cb, "freed")
+            elif n in ("vkResetCommandPool", "vkDestroyCommandPool"):
+                pool = a["commandPool"]
+                for cb, owner in list(command_pools.items()):
+                    if owner == pool:
+                        if n == "vkDestroyCommandPool":
+                            command_pools.pop(cb)
+                            invalidate(cb, "freed")
+                        else:
+                            invalidate(cb, "initial")
+            elif n == "vkBeginCommandBuffer":
+                cb = a["commandBuffer"]
+                if command_states.get(cb) == "freed":
+                    raise ValueError(f"command buffer {cb} freed before begin")
+                commands[cb] = ({}, [])
+                if cb in command_states:
+                    command_states[cb] = "recording"
+            elif n == "vkEndCommandBuffer":
+                cb = a["commandBuffer"]
+                if cb in command_states:
+                    if command_states[cb] != "recording":
+                        raise ValueError(f"command buffer {cb} not recording at end")
+                    command_states[cb] = "executable"
+            elif n == "vkResetCommandBuffer":
+                cb = a["commandBuffer"]
+                if command_states.get(cb) == "freed":
+                    raise ValueError(f"command buffer {cb} freed before reset")
+                commands.pop(cb, None)
+                if cb in command_states:
+                    command_states[cb] = "initial"
             elif n == "vkCmdBindDescriptorSets" and a["pipelineBindPoint"] == "VK_PIPELINE_BIND_POINT_GRAPHICS":
                 sets, _ = commands.setdefault(a["commandBuffer"], ({}, []))
                 for j, ds in enumerate(a["pDescriptorSets"]):
@@ -109,6 +149,8 @@ def inspect(trace, buffer_id, image_id, index_count):
             elif n == "vkQueueSubmit":
                 for sub in a.get("pSubmits") or []:
                     for cb in sub.get("pCommandBuffers") or []:
+                        if cb in command_states and command_states[cb] != "executable":
+                            raise ValueError(f"command buffer {cb} not executable at submit")
                         for di, s1, s2 in commands.get(cb, ({}, []))[1]:
                             sampler = descriptors.get((s2, 128, 0), {})
                             if views.get(sampler.get("imageView")) != image_id:
