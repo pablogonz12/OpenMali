@@ -5,8 +5,8 @@
   extract  primary sources (vk.xml, Vulkan-Profiles, Mesa tree, ANGLE, gpuinfo profiles) -> data/refs.json
   ours     `vulkaninfo --json` capture of our driver                                    -> data/ours-<gpu>.json
   gen      data/*.json -> vk/FEATURE-MATRIX-VULKAN.md + data/gaps.json
-  check    a fresh `vulkaninfo --json` capture against data/ours-<gpu>.json: fails (exit 1) when the driver
-           stops advertising an extension, a feature bit or a format feature bit that the matrix says it has.
+  check    a fresh `vulkaninfo --json` capture against data/ours-<gpu>.json: fails on regressions or unexpected
+           coverage gaps. Use --require-complete-features with a pinned, comparable vulkaninfo probe.
 
 Only `extract` needs the downloaded sources; everything else runs from the committed data/ directory.
 See tools/feature-matrix/README.md for the exact commands.
@@ -898,9 +898,18 @@ def cmd_gen(a):
 
 
 # ------------------------------------------------------------------------------------------------- check
+# The Ubuntu CI vulkaninfo omitted these two fields because it did not know their structs (e3fde929).
+LEGACY_VULKANINFO_FEATURE_STRUCTS = {
+    "shaderExpectAssume": ("VkPhysicalDeviceShaderExpectAssumeFeatures",
+                           "VkPhysicalDeviceShaderExpectAssumeFeaturesKHR", "VkPhysicalDeviceVulkan14Features"),
+    "unifiedImageLayouts": ("VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR",),
+}
+
+
 def cmd_check(a):
     base = load(os.path.join(DATA, "ours-%s.json" % a.gpu))
-    now = summarise_vulkaninfo(load(a.vulkaninfo))
+    probe = load(a.vulkaninfo)
+    now = summarise_vulkaninfo(probe)
     identity = ("vendorID", "deviceID", "deviceName", "driverName")
     for label, data in (("baseline", base), ("probe", now)):
         if (not data["extensions"] or not data["features"] or not data["formats"]
@@ -914,11 +923,11 @@ def cmd_check(a):
                   (a.gpu, k, now["id"][k], base["id"][k]))
             return 1
     lost = []
-    lost += ["extension %s" % e for e in base["extensions"] if e not in now["extensions"] and e not in a.ignore]
-    # A feature the probe does not report at all comes from a vulkaninfo too old to know its struct (CI's distro
-    # vulkan-tools); the owning extension and apiVersion are still checked. Reported as false is a regression.
-    unreported = [f for f, v in base["features"].items() if v and f not in now["features"]]
-    lost += ["feature %s" % f for f, v in base["features"].items() if v and f in now["features"] and not now["features"][f]]
+    required_extensions = sorted(set(base["extensions"]) - set(a.ignore))
+    lost += ["extension %s" % e for e in required_extensions if e not in now["extensions"]]
+    required_features = [f for f, supported in base["features"].items() if supported]
+    unreported = sorted(f for f in required_features if f not in now["features"])
+    lost += ["feature %s" % f for f in required_features if now["features"].get(f) is False]
     for fm, bits in base["formats"].items():
         for b in bits:
             if b not in now["formats"].get(fm, []):
@@ -933,11 +942,22 @@ def cmd_check(a):
             print("   " + l)
         print("   (if this is intended, re-capture with `feature_matrix.py ours` and regenerate the matrix)")
         return 1
-    msg = "feature-matrix %s: all %d extensions, %d feature bits, %d format bits still advertised" % (
-        a.gpu, len(base["extensions"]), sum(1 for v in base["features"].values() if v),
+    if unreported:
+        reported_structs = probe["capabilities"]["device"]["features"].keys()
+        unexpected = [f for f in unreported if f not in LEGACY_VULKANINFO_FEATURE_STRUCTS
+                      or not reported_structs.isdisjoint(LEGACY_VULKANINFO_FEATURE_STRUCTS[f])]
+        if a.require_complete_features or unexpected:
+            print("feature-matrix %s: incomplete feature coverage; unreported baseline features: %s" % (
+                a.gpu, ", ".join(unreported)))
+            return 1
+        coverage = "compatibility pass (incomplete feature coverage)"
+    else:
+        coverage = "complete pass"
+    msg = "feature-matrix %s: %s; verified %d extensions, %d/%d baseline feature bits, %d format bits" % (
+        a.gpu, coverage, len(required_extensions), len(required_features) - len(unreported), len(required_features),
         sum(len(v) for v in base["formats"].values()))
     if unreported:
-        msg += "; %d feature bit(s) not reported by this vulkaninfo, not checked: %s" % (len(unreported), ", ".join(unreported[:8]))
+        msg += "; unreported baseline features: " + ", ".join(unreported)
     if gained:
         msg += "; %d new item(s) not yet in the matrix (re-capture): %s" % (len(gained), ", ".join(gained[:8]))
     print(msg)
@@ -969,6 +989,8 @@ def main():
     c.add_argument("--gpu", required=True, choices=GPUS)
     c.add_argument("--vulkaninfo", required=True)
     c.add_argument("--ignore", action="append", default=[], help="extension that may legitimately be absent")
+    c.add_argument("--require-complete-features", action="store_true",
+                   help="for a pinned comparable probe: fail on any unreported baseline feature, including legacy omissions")
     a = ap.parse_args()
     return {"extract": cmd_extract, "ours": cmd_ours, "gen": cmd_gen, "check": cmd_check}[a.cmd](a) or 0
 
