@@ -33,10 +33,10 @@ Effort: S < 1 day, M 1-3 days, L > 3 days. "HW" = Mali can do it (PanVK is the o
 | vk11.samplerYcbcrConversion | hard (immutable NV12 sampler in the composite layout, ycbcr variants of the compute shaders) | | | | **have, NV12 only** (round 2, see below); `t_compile ycbcr` (lowering) and `t_vk_feat ycbcr` (pixels, smoke set) | done |
 | EXT_physical_device_drm | soft (warns only) | | | | **have when the GPU node is also published as a DRM node**: we report the `st_rdev` of the char device that backs `/dev/mali0` (in the guest `/dev/dri/renderD113`/`renderD105` are aliases of it: same `rdev`; `BL_DRM_STANDIN=/dev/mali0`). No alias, no extension (`/dev/dri/card0` is 226:0, a different device). Same values PanVK reports on this ROM (10:288 on poco-x8: mali0's rdev). Primary only for a `card*` alias, which the guest has none of. `t_vk_drm` | done |
 | KHR_maintenance5 | **hard for zink** (see the zink section) | | soft | soft | **have** (round 4): module-less stages, `vkCmdBindIndexBuffer2KHR`; `t_vk_feat maint5` | done |
-| EXT_vertex_attribute_divisor, EXT_custom_border_color | | | soft | soft | **have**: custom border colour (`t_vk_feat cbc`), divisor with `vertexAttributeInstanceRateDivisor` = false (only divisor 0/1; `t_vk_feat divisor`) | done |
-| EXT_extended_dynamic_state 1/2/3 | | | soft | soft | missing; each dynamic state must be read in the `mali_cmd.c` snapshot | M (1,2) / M (3) |
+| EXT_vertex_attribute_divisor, EXT_custom_border_color | | | soft | soft | **have**: custom border colour (`t_vk_feat cbc`), divisor including values greater than 1 (`t_vk_feat divisor`); `supportsNonZeroFirstInstance` remains false | done |
+| EXT_extended_dynamic_state 1/2/3 | | | soft | soft | advertised; state 3 exposes polygonMode only | partial |
 | EXT_shader_stencil_export, EXT_index_type_uint8 (KHR_incremental_present: **have**, main; instance EXT_swapchain_colorspace: **have**, `t_steam_caps`) | | | soft | | missing | S each (uint8 index needs an index-conversion path in `mali_cmd.c`; stencil export has the preload shader already) |
-| geometryShader, robustBufferAccess, full descriptorIndexing, GPL | | | | hard | missing, see DXVK-GAP.md | L |
+| geometryShader, full descriptorIndexing, GPL | | | | hard | missing, see DXVK-GAP.md | L |
 
 ## Result of the offline experiment (no phone)
 ```
@@ -67,7 +67,7 @@ Host gamescope 3.17.0.
 | robustness2.nullDescriptor, timeline semaphore, external_memory_fd | hard | have | - |
 | **KHR_maintenance5** | hard | **have (round 4)** | done |
 | `have_KHR_maintenance1` extension flag (zink checks the extension, not the version) | base (warns) | **have (round 4)**: name advertised, `vkTrimCommandPoolKHR` called in `t_steam_caps` | done |
-| `logicOp` | base (warns) | missing, NOT advertised: `mali_cmd.c:495` marks logic-op draws unsupported; needs the blend descriptor's logic-op (or a fragment-shader lowering) in `mali_cmd.c`/`mali_cs_emit.c`/`mali_pipeline.c` (other worker's files): note in `patches/zink-base-requirements.NOTE.md` | M |
+| `logicOp` | base (warns) | **advertised**: static logic operations use the blend shader (`t_vk_draw fx_logic_*`); dynamic logicOp remains unsupported | done (static) |
 | `EXT_custom_border_color` | base (warns) | **have (round 4)**: custom colour + without-format; the runtime fills `border_color_value`, the sampler descriptor words 4..7 are the same path as the fixed colours. `t_vk_feat cbc` (creation + draw on the fake backend; the border pixels are checked on hardware only, NOT yet run) | done (pixel check pending) |
 | `EXT_line_rasterization` | base (warns) | **advertised, `rectangularLines` only** (`mali_physical_device.c`, `t_vk_feat linerast`): the draw path uses the hardware's default lines, width from `lineWidth`. Stippled/Bresenham/smooth stay false (no hardware path, zink falls back to its own emulation) | done (rectangular) |
 | `EXT_physical_device_drm` (render node major/minor) | needed with a DRM render fd: zink 26.2.x `choose_pdev` fails without it (`failed to choose pdev`; 26.3 falls back for a single device). On the phone drisw passes fd=-1 | **have** with the bridge's node: advertised as the `st_rdev` of the char device behind `/dev/mali0` (`renderD113` = 10:113; poco-x8 10:288, exactly PanVK's report). Caveat: `zink_render_rdev` also needs `drmGetDevice2(fd)` to succeed and the node is a misc char device, so the GBM/EGL-drm path still stops before `choose_pdev`; the stat-based match works (`t_vk_drm`) | done |
@@ -76,7 +76,7 @@ Host gamescope 3.17.0.
 
 `t_steam_caps` has this list; `check.sh` pins the count of missing items (`ZINK_MISSING`).
 
-**Order:** (1) maintenance5 (done), (2) the `maintenance1` flag (done), (3) `logicOp`, `line_rasterization` (custom_border_color done) (each only with a test and only when the hardware path works), (4) `EXT_physical_device_drm` (done: advertised with the GPU node's `st_rdev` when it is published under /dev/dri), (5) then whatever the next GL context creation shows.
+**Current status:** maintenance5, the maintenance1 flag, static logicOp, custom border color and rectangular line rasterization are advertised. `EXT_physical_device_drm` is advertised when the GPU node is published under /dev/dri; see the caveat above. A new GL context measurement is needed to establish the current result.
 
 **Host result, round 4 (fake v10, host Mesa 26.2.6 zink):**
 1. kopper/GLX through headless gamescope's Xwayland (`LIBGL_KOPPER_DRI2=1`, host Xwayland has no DRI3): screen created, then a NULL call in `vkCreateXcbSurfaceKHR` (sType 1000005000): the x86 host ICD has no X11 surface extension (the a64 build has it; the phone's drisw path needs no surface). Host-build limit.
@@ -88,6 +88,8 @@ Host gamescope 3.17.0.
 **NV12 modifiers (gamescope):** gamescope asked `vkGetPhysicalDeviceFormatProperties2` for DRM format `0x3231564E` (NV12) and got zero modifiers: NV12 is deliberately not on our list (two memory planes; our dma-buf export is single-plane LINEAR). It matters only when a client hands gamescope NV12 dma-bufs (video). Steam's UI (CEF/ANGLE) is RGB and does not need it, so it is non-fatal for the menu. The fix is a multi-plane modifier layout plus import in `mali_image.c` (L).
 
 ## Why zink offers only compat 2.1 / GLES 2.0 (round 5, source analysis; host Mesa 26.2.6 and the checked-out Mesa)
+
+**Historical analysis:** the following table and counts describe round 5, not current capabilities. Transform feedback is now advertised by default (`MALI_EXPERIMENTAL_TF=0` opts out), and the divisor feature is advertised for values above 1; nonzero firstInstance with those divisors remains unsupported. The current GL level has not been measured by this update.
 
 Mesa's GL version is computed in `src/mesa/main/version.c` (`compute_version`, `compute_version_es2`) from the extension flags that `st_extensions.c` derives from zink's caps (`zink_screen.c`, `zink_init_screen_caps`). Checked against our device (host fake v10, `vulkaninfo`, `--show-formats`):
 
@@ -105,7 +107,7 @@ Mesa's GL version is computed in `src/mesa/main/version.c` (`compute_version`, `
 
 **Counts:** blockers for GL 3.0: 1 (L); for ES 3.0: 2 (1 L + 1 M); extra for GL 3.3: 0 beyond the divisor; unmeasured: 1 (provoking vertex). The draw-path prerequisites (rasterizer discard / VS-only pipelines, `mali_cmd.c:426`) are an M item that XFB needs in practice (GL_RASTERIZER_DISCARD).
 
-**Implemented this round: none.** No S item in this list can be advertised honestly: every blocker touches the compiler or the draw-path files, and Steam's web helper (ANGLE/GL ES 3) therefore stays at GLES 2.0 on zink until `VK_EXT_transform_feedback` and the divisor exist. Order: divisor (M, also needed by DXVK, DXVK-GAP.md) -> VS-only pipelines -> transform feedback (L).
+**At round 5, implemented: none.** The proposed order was divisor, VS-only pipelines, then transform feedback. Later work advertised both divisor and transform feedback; the current GL level remains unmeasured.
 
 **Phone result (round 5, poco-x4, a64-glibc-wl build of aa760ff, Mesa 26.2.4 in the guest):** the ICD loads and gamescope selects it; `vulkaninfo` lists the device. zink still prints `glx: failed to create drisw screen` / `failed to load driver: zink` (glxinfo and Steam's web helper, EGL `failed to create dri2 screen`) with no `MESA: error` line and no GL version: the screen creation fails silently before any context exists, so the GL level above is predicted from the source, not measured on the phone. Steam dies 11 s into the session (`GUEST_EXIT`, no frame). Next measurement: run `glxinfo` in the guest with `VK_LOADER_DEBUG=all` to see whether `vkCreateDevice` is reached (the host run reaches it).
 
@@ -157,18 +159,18 @@ Caveat of (a): wsi_common's `sw` flag is global, so software mode also moves the
 
 **Tests** (smoke set, host, fake backend, `check.sh` `x11 wsi host v10/v13`): `t_vk_xcb` (xcb window, `VK_KHR_xcb_surface`, support/capabilities/formats/present modes, FIFO swapchain, 3 x acquire/clear/present, teardown) and `glxinfo -B` with zink on our ICD under `gamescope --backend headless` (its Xwayland has DRI3, Present, MIT-SHM; the host has no Xvfb): **OpenGL 2.1 via zink**, renderer `zink Vulkan 1.3(Mali-G610 MC6 (mali-own, fake backend))`, no `could not create swapchain`. Negative check: `MALI_WSI=dmabuf` fails in `CreateSwapchainKHR` (the fake backend's BO fds are not dma-bufs and X rejects them), so the test does depend on the software path. Pixels: only the hardware variant `tests/x11guest.sh` (`t_vk_xcb --pixels` reads the window back with `xcb_get_image`; the fake backend executes nothing). Skips by itself when the ICD has no `xcb_surface` (Mesa tree without x11), without gamescope, or in the bionic build (no libxcb).
 
-**The web helper (`+Vulkan` on the bridge) and the GL 3.0 blockers:** the web helper's arguments are `-cef-force-gpu -cef-use-gl=angle -cef-use-angle=vulkan` (`droiddeck-session`, with `BL_VKBRIDGE_CEF_VULKAN=0` by default): ANGLE **on Vulkan directly, not GL through zink**. So the zink GL 3.0 blockers (`EXT_transform_feedback`, `EXT_vertex_attribute_divisor`) do **not** apply to it; ANGLE emulates transform feedback with SSBOs and the instance divisor in its own translation (from memory, not verified here). What it does need on our driver is the surface/swapchain path (X11 through the layer to Wayland, or `xcb_surface` without the layer). The blockers still gate zink-GL clients: Steam's own GL (GLX, kopper) and Xwayland's glamor if one is ever present.
+**The web helper (`+Vulkan` on the bridge) and the GL 3.0 blockers:** the web helper's arguments are `-cef-force-gpu -cef-use-gl=angle -cef-use-angle=vulkan` (`droiddeck-session`, with `BL_VKBRIDGE_CEF_VULKAN=0` by default): ANGLE **on Vulkan directly, not GL through zink**. So the zink GL 3.0 blockers (`EXT_transform_feedback`, `EXT_vertex_attribute_divisor`) do **not** apply to it; ANGLE emulates transform feedback with SSBOs and the instance divisor in its own translation (from memory, not verified here). What it does need on our driver is the surface/swapchain path (X11 through the layer to Wayland, or `xcb_surface` without the layer). The historical blockers applied to zink-GL clients: Steam's own GL (GLX, kopper) and Xwayland's glamor if one is ever present.
 
-## Round 7: VK_EXT/KHR_vertex_attribute_divisor (historical: written when it was not yet advertised; it is now, divisor 0/1 only)
+## Round 7: VK_EXT/KHR_vertex_attribute_divisor (historical: written when it was not yet advertised; it is now advertised, including divisors greater than 1)
 Needed by zink for GL 3.3 / ES 3.0 (`ARB_instanced_arrays`). Divisors 0 and 1 already worked (stride-0 trick); > 1 was rejected in `mali_pipeline.c`.
 - **On the branch (09e0baa, `check.sh` OK):** `kb_draw_attr_instance` in libkbase (frequency, 1D POT type 2 with R, NPOT type 3 with R/E/D as panvk), host test `t_resources attr_instance`, shader `div.vert`, `t_vk_feat divisor` (skips while not advertised).
-- **In `patches/vertex-attribute-divisor.patch` (needs the hot files + advertisement; host `check.sh` OK after `--bless`):** pipeline reject removed, `mali_attr.divisor`, emit call, extension/features/`maxVertexAttribDivisor`.
+- **Merged (the patch file is gone from `vk/patches/`; it needed the hot files + advertisement; host `check.sh` OK after `--bless`):** pipeline reject removed, `mali_attr.divisor`, emit call, extension/features/`maxVertexAttribDivisor`.
 - **Confirmed on hardware:** nothing yet (phone at 56 C when tried). `t_vk_feat --only divisor` on v10/v11/v13 must pass before the patch lands.
-- **Open:** firstInstance with divisor > 1 (hence `supportsNonZeroFirstInstance = false`).
+- **Current limitation:** firstInstance with divisor > 1 (hence `supportsNonZeroFirstInstance = false`).
 
 ## Round 8: the complete zink 26.0.8 requirement list (source of tag mesa-26.0.8; host-only, `t_steam_caps` checks it by name)
 `tests/gen_zink26.py` generates `tests/zink26_table.h` from that tag's `zink_device_info.py` (108 device extensions) and `vk.xml`; `t_steam_caps` prints every one as ok/MISSING.
-Nothing here is confirmed on hardware yet.
+**Historical round 8 inventory:** the counts and missing-feature list below describe that run, not current advertisement. No hardware confirmation was recorded for this inventory.
 - Screen creation fails (hard), all HAVE: five extensions by NAME (`have_X` is name-only, the api version does not stand in): `VK_KHR_maintenance1`, `create_renderpass2`,
   `imageless_framebuffer`, `dynamic_rendering`, `descriptor_update_template`; `robustness2.nullDescriptor`; `timelineSemaphore`; calibrated timestamps, if advertised, must list
   `VK_TIME_DOMAIN_DEVICE` and 0 < domains < 8 (`t_steam_caps` checks both names of the entry point).
@@ -176,8 +178,8 @@ Nothing here is confirmed on hardware yet.
   advertised extensions through `GetDeviceProcAddr` (KHR twin, then core name, as zink does): 0 unresolved.
 - DRM path only (EGL/GBM, not the GLX/drisw path Steam's X11 clients use): `VK_EXT_physical_device_drm` (MISSING) and `VK_KHR_external_memory_fd` (have).
 - `check_base_requirements` (warnings only): `logicOp` MISSING (`patches/zink-base-requirements.NOTE.md`), `shaderClipDistance` have, `scalarBlockLayout` have, `EXT_custom_border_color` have,
-  `EXT_line_rasterization`: `patches/line-rasterization.patch` (rectangularLines only; `t_vk_feat linerast`).
-- Optional extensions: 22 have, 81 missing of 103; 24 / 79 with the divisor and line-rasterization patches. They only select GL features. Missing ones that decide the GL level:
+  `EXT_line_rasterization`: **have** (rectangularLines only; `t_vk_feat linerast`; the patch is merged, `vk/patches/` no longer has it).
+- Optional extensions: 22 have, 81 missing of 103 when counted (round 5); the divisor and line_rasterization have been advertised since, plus KHR_shader_expect_assume and KHR_unified_image_layouts (count not redone). They only select GL features. Missing ones that decide the GL level:
   transform_feedback, extended_dynamic_state 1/2/3, vertex_input_dynamic_state, push_descriptor, descriptor_indexing (core-promoted names count as missing: zink tests the name),
   draw_indirect_count, index_type_uint8, provoking_vertex, conditional_rendering, color_write_enable. See Round 5.
 - Context creation cannot be predicted by name (dummy xfb buffer, descriptor init, first batch): that is a phone check.
@@ -243,10 +245,10 @@ BL_OPEN_DRIVER=1 BL_DRM_STANDIN=/dev/mali0 BL_VK_DRIVER=<guest path>/mali_icd.js
 and read the first `vulkan:` line of the gamescope log (`== vulkan driver: imported ...` confirms the ICD was picked up). The session script's `BL_VKBRIDGE_FALLBACK_ICD` path uses the PanVK pair and is the oracle. Do not use the bridge fallback for this test.
 To exercise gamescope alone on hardware first, run it headless under the farm's guest with `VK_DRIVER_FILES=<icd>` as in the host experiment above.
 
-## Needs in files this branch may not touch (other workers)
+## Historical needs identified on this branch (other workers)
 - `mali_cmd.c`: honouring the dynamic states of EXT_extended_dynamic_state 1/2/3; index conversion for `index_type_uint8`.
 - `mali_cs_emit.c`: nothing is required for the Steam menu itself; dual-source blend and sample mask (ds3) land here later.
-- `mali_pipeline.c`: pass `pSpecializationInfo` to `mali_compile` (gamescope needs it, see Round 2 result); vertex attribute divisor: the extension is advertised (`t_vk_feat divisor`) but only divisor 0/1; divisor > 1 stays unadvertised (see "Round 7"), immutable ycbcr samplers when pipelines are built.
+- `mali_pipeline.c`: pass `pSpecializationInfo` to `mali_compile` (gamescope needs it, see Round 2 result); vertex attribute divisor is advertised including values above 1 (`t_vk_feat divisor`); nonzero firstInstance remains unsupported (see "Round 7"), immutable ycbcr samplers when pipelines are built.
 - BO allocator: tiled/AFBC modifier images need dma-buf export of non-linear BOs and a stride/modifier plane layout; LINEAR works today.
 
 ## Risks
