@@ -6,26 +6,42 @@
  *   - vkCmdClearAttachments that does not cover the whole render area before the first draw; vkCmdClear*Image except RGBA8 colour
  *   - dynamic descriptor offsets, non-triangle-list topologies (M6 resolver decides) */
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "mali_cmd.h"
 #include "kbase.h"
 #include "mali_descriptor.h"
 #include "mali_meta_vk.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
+#include "vk_enum_to_str.h"
 #include "vk_pipeline_layout.h"
 #include "vk_alloc.h"
 #include "vk_graphics_state.h"
 #include "util/bitset.h"
+#include "util/u_math.h"
+#include "util/format/u_format.h"
+#include "vk_format.h"
 
 static struct mali_cmd_res_ops g_res;
 static struct mali_hw g_hw;
 static bool g_hw_set;
+_Thread_local struct mali_cmd_profile *mali_cmd_profile;
+static double cmd_prof_now(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+#define PROF_START() (mali_cmd_profile ? cmd_prof_now() : 0)
+#define PROF_END(field, start) do { if (mali_cmd_profile) mali_cmd_profile->field += cmd_prof_now() - (start); } while (0)
 
 void
 mali_cmd_set_res(const struct mali_cmd_res_ops *ops)
@@ -46,12 +62,96 @@ mali_cmd_set_hw(const struct mali_hw *hw)
 
 #define CMD(h) struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk_command_buffer_from_handle(h))
 
-static void
-unsupported(struct mali_cmd_buffer *cmd, const char *what)
+void
+mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what)
 {
-   if (getenv("MALI_PIPE_DBG"))
+   /* Reasons may be temporary buffers. Recording is concurrent. */
+   static char *seen[256];
+   static unsigned count;
+   static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+   bool first = true;
+   pthread_mutex_lock(&mutex);
+   for (unsigned i = 0; i < count; i++)
+      if (!strcmp(seen[i], what)) {
+         first = false;
+         break;
+      }
+   if (first && count < sizeof(seen) / sizeof(seen[0])) {
+      char *copy = strdup(what);
+      if (copy)
+         seen[count++] = copy;
+      /* On allocation failure, log this occurrence and retry next time. */
+   }
+   pthread_mutex_unlock(&mutex);
+   if (first)
       fprintf(stderr, "mali_cmd: unsupported %s\n", what);
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+#define unsupported mali_cmd_unsupported
+
+/* Legal-but-unimplemented state: render the closest legal thing, log ONE line, do not poison the command buffer.
+ * PanVK's only vk_command_buffer_set_error is OOM (panvk_vX_cmd_desc_state.c:82); illegal state is UNREACHABLE and
+ * unimplemented-but-legal state is emitted best-effort or the draw is skipped. One refused call used to make
+ * vkEndCommandBuffer return VK_ERROR_FEATURE_NOT_PRESENT, which zink turns into GL_CONTEXT_LOST: Chromium then
+ * reports "Disabling GPU acceleration: Disabled/RuntimeDetect" and Steam's CEF compositor loses the GPU for the
+ * whole session (cef-gpu-cmf.md). Three classes (audit-refusals.md "Sticky-error policy"):
+ *   - corrupting (wrong shader/pipeline, no index buffer, a clear we cannot express): unsupported(), sticky;
+ *   - degradable (extra colour attachments, a clear of an attachment we do not render, MSAA->1x, exotic blend):
+ *     degrade(), log once, continue with the closest legal behaviour;
+ *   - app bugs (draw outside a pass, End inside one): unsupported(), sticky - the layers report them anyway. */
+static void
+degrade(struct mali_cmd_buffer *cmd, const char *what)
+{
+   /* Recording may run on several threads (separate command pools), so the lookup-and-insert is under one lock; the log line
+    * is printed outside it (stderr is slow) but only by the thread that inserted the entry */
+   static const char *seen[16];
+   static unsigned nseen;
+   static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+   bool first = false;
+   pthread_mutex_lock(&m);
+   {
+      bool found = false;
+      for (unsigned i = 0; i < nseen; i++)
+         if (seen[i] == what || (seen[i] && !strcmp(seen[i], what)))
+            found = true;
+      if (!found && nseen < sizeof seen / sizeof seen[0]) { seen[nseen++] = what; first = true; }
+   }
+   pthread_mutex_unlock(&m);
+   if (first && getenv("MALI_PIPE_DBG"))
+      fprintf(stderr, "mali_cmd: degraded: %s (the frame continues)\n", what);
+   (void)cmd;
+}
+
+/* M15: record a GPU write against this command buffer so the platform layer only CSYNCs BOs that changed
+ * (vk/MEMORY.md). Over-subscribing is harmless; missing a write is stale data, so every write path calls this. */
+void
+mali_cmd_mark_written(struct mali_cmd_buffer *cmd, struct mali_memory *mem)
+{
+   if (!cmd || !mem)
+      return;
+   for (unsigned i = 0; i < cmd->nwrote; i++)
+      if (cmd->wrote[i] == mem)
+         return;
+   if (cmd->nwrote < MALI_CMD_WROTE_MAX) {
+      cmd->wrote[cmd->nwrote++] = mem;
+   } else {
+      cmd->wrote_full = true;   /* submit asks for one full sweep instead of guessing */
+   }
+}
+
+void
+mali_cmd_mark_buffer_written(struct mali_cmd_buffer *cmd, VkBuffer b)
+{
+   if (cmd && g_res.buffer_mem)
+      mali_cmd_mark_written(cmd, g_res.buffer_mem(b));
+}
+
+void
+mali_cmd_mark_image_written(struct mali_cmd_buffer *cmd, VkImage i)
+{
+   if (cmd && g_res.image_mem)
+      mali_cmd_mark_written(cmd, g_res.image_mem(i));
 }
 
 static void
@@ -62,17 +162,29 @@ reset_state(struct mali_cmd_buffer *cmd)
    free(cmd->frames);
    cmd->frames = NULL;
    cmd->nframes = cmd->capframes = 0;
+   for (unsigned i = 0; i < cmd->ndef_frames; i++)
+      mali_frame_finish(&cmd->def_frames[i]);
+   free(cmd->def_frames);
+   cmd->def_frames = NULL;
+   cmd->ndef_frames = cmd->capdef_frames = 0;
    mali_frame_finish(&cmd->cur);
    memset(&cmd->cur, 0, sizeof cmd->cur);
    cmd->in_render = false;
    memset(&cmd->gfx, 0, sizeof cmd->gfx);
    cmd->have_gfx = false;
+   cmd->ib_va = 0;
+   cmd->ib_cpu = NULL;
+   cmd->ib_bytes = cmd->ib_size = 0;
+   cmd->ib_null = false;
    cmd->cs = NULL;
    memset(cmd->push_cs, 0, sizeof cmd->push_cs);
    memset(cmd->vb_va, 0, sizeof cmd->vb_va);
    memset(cmd->vb_size, 0, sizeof cmd->vb_size);
    memset(cmd->vb_stride, 0, sizeof cmd->vb_stride);
    memset(cmd->push, 0, sizeof cmd->push);
+   /* the TF range is recording state like the bindings above: a reset buffer that kept the old handles would patch a
+    * freed buffer's address into the next draw (mali_cmd.c: the XFB patch below), so it goes with the push block. */
+   memset(&cmd->tf, 0, sizeof cmd->tf);
    cmd->nsets = 0;
    cmd->ndyn = 0;
    cmd->occ_va = 0;
@@ -81,6 +193,8 @@ reset_state(struct mali_cmd_buffer *cmd)
    free(cmd->def_ops);
    cmd->def_ops = NULL;
    cmd->ndef = cmd->capdef = 0;
+   cmd->nwrote = 0;
+   cmd->wrote_full = false;
    mali_meta_cmd_forget(cmd);
 }
 
@@ -197,6 +311,8 @@ mali_cmd_bind_shaders(struct vk_command_buffer *vk, uint32_t stage_count, const 
       if (stages[i] == MESA_SHADER_VERTEX) {
          cmd->gfx.vs = c;
          cmd->gfx.vs_va = va;
+         cmd->gfx.vs_plain = NULL;   /* a dynamically bound shader has no compiled non-XFB variant */
+         cmd->gfx.vs_plain_va = 0;
       } else if (stages[i] == MESA_SHADER_FRAGMENT) {
          cmd->gfx.fs = c;
          cmd->gfx.fs_va = va;
@@ -225,6 +341,11 @@ mali_CmdBindDescriptorSets(VkCommandBuffer h, VkPipelineBindPoint bp, VkPipeline
          return;
       }
       struct mali_dset *ds = mali_dset_from_handle(sets[i]);
+      /* M15: storage descriptors of a bound set can write their memory */
+      for (unsigned k = 0; ds && k < ds->nwrote; k++)
+         mali_cmd_mark_written(cmd, ds->wrote[k]);
+      if (ds && ds->wrote_full)
+         cmd->wrote_full = true;
       if (ds->layout && ds->layout->dyn_count) {
          /* dynamic buffers: this set's dyn_start = dynamic descriptors of the lower sets of the pipeline layout (matches mali_pipeline_layout_flatten) */
          unsigned start = 0;
@@ -289,15 +410,18 @@ mali_CmdBindIndexBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkIndex
 {
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(b);
-   if (!buf) {
-      cmd->ib_va = 0;
-      cmd->ib_cpu = NULL;
-      cmd->ib_bytes = 0;
-      cmd->ib_size = 0;
-      return;
-   }
    if (t != VK_INDEX_TYPE_UINT16 && t != VK_INDEX_TYPE_UINT32 && t != VK_INDEX_TYPE_UINT8_KHR) {
       unsupported(cmd, "index type");
+      return;
+   }
+   cmd->ib_null = !buf;
+   if (!buf) {
+      /* A bound null index buffer has zero accessible bytes. On CSF the
+       * index bound makes every fetch return zero; the base must be nonzero. */
+      cmd->ib_va = 4096;
+      cmd->ib_cpu = NULL;
+      cmd->ib_bytes = 0;
+      cmd->ib_size = t == VK_INDEX_TYPE_UINT32 ? 4 : t == VK_INDEX_TYPE_UINT16 ? 2 : 1;
       return;
    }
    cmd->ib_va = vk_buffer_address(buf, off);
@@ -360,6 +484,8 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const int32_t *a = cmd->cur.area;
    struct mali_frame *fr = &cmd->cur;
+   /* VK_EXT_provoking_vertex: one mode per render pass (provokingVertexModePerPipeline = false); the latest draw's mode applies to the frame */
+   fr->provoking_last = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
    const struct mali_rec *pv = fr->ndraws ? &fr->draws[fr->ndraws - 1] : NULL;
    /* dirty mask: setter bits plus the runtime's dynamic-state dirty bits (viewport and scissor apart from everything else) */
    uint32_t m = cmd->dirty;
@@ -408,11 +534,40 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       bb->ndyn = cmd->ndyn;
       d->bind = bb;
    }
+   /* VK_EXT_transform_feedback: the pipeline reserves 32 B after the app's push constants for the four XFB buffer
+    * addresses; they change per draw (the buffers can be rebound between draws), so patch them into this draw's
+    * push block. */
+   const bool xfb = cmd->have_gfx && cmd->gfx.xfb;
+   const unsigned xfb_pc = xfb ? cmd->gfx.xfb_pc : 0;
+   /* No range open: run the pipeline's second, non-XFB vertex program instead of lowering the stores with zero bases.
+    * The push block is still republished, so a draw that reuses the previous record cannot inherit a live range's
+    * addresses (the block itself is zero there: mali_CmdPushConstants cannot reach past the application's range). */
+   const bool xfb_off = xfb && !cmd->tf.active && cmd->gfx.vs_plain;
+   if (xfb && !xfb_off && xfb_pc + 32 > MALI_PUSH_MAX)
+      return false;
+   /* Both the push block and the pipeline block are republished for every XFB draw: which of the two vertex programs
+    * runs changes with the range, so inheriting the previous draw's blocks would run the wrong one. */
+   if (xfb)
+      m |= MALI_D_PIPE | MALI_D_PUSH;
    if (m & MALI_D_PUSH) {
       struct mali_bpush *bu = mali_frame_blk(fr, sizeof *bu);
       if (!bu)
          return false;
       memcpy(bu->push, cmd->push, sizeof bu->push);
+      if (xfb && cmd->tf.active)
+         for (unsigned k = 0; k < 4; k++) {
+            const uint64_t va = k < cmd->tf.nbufs && cmd->tf.buf[k]
+                                   ? vk_buffer_address(vk_buffer_from_handle(cmd->tf.buf[k]), cmd->tf.off[k]) : 0;
+            memcpy(bu->push[0] + xfb_pc + k * 8, &va, sizeof va);
+         }
+      /* MALI_TF_DBG=1 (off by default): the device-side half of a transform-feedback diagnosis, next to the
+       * compile-side line in mali_compile.c - what the draw believes the four buffer bases are. */
+      if (getenv("MALI_TF_DBG") && xfb && cmd->tf.active) {
+         uint64_t q[4];
+         memcpy(q, bu->push[0] + xfb_pc, sizeof q);
+         fprintf(stderr, "mali_tf: draw xfb_pc %u bases %llx %llx %llx %llx\n", xfb_pc,
+                 (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
+      }
       d->push = bu;
    }
    if (m & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC)) {
@@ -421,6 +576,18 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
          return false;
       d->pipe = bp;
       bp->gfx = cmd->gfx;
+      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))
+         bp->gfx.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
+      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
+         bp->gfx.sample_mask_set = true;
+         bp->gfx.sample_mask = dyn->ms.sample_mask;
+      }
+      if (xfb_off) {   /* no range open: the non-XFB program (mali_pipeline.c), so nothing is stored */
+         bp->gfx.vs = bp->gfx.vs_plain;
+         bp->gfx.vs_va = bp->gfx.vs_plain_va;
+      }
+      if (xfb && getenv("MALI_TF_DBG"))
+         fprintf(stderr, "mali_tf: draw uses the %s vertex program at 0x%" PRIx64 "\n", xfb_off ? "plain" : "XFB", bp->gfx.vs_va);
       if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORTS) && dyn->vp.viewport_count) {
          const VkViewport *v = &dyn->vp.viewports[0];
          bp->vp[0] = v->x; bp->vp[1] = v->y; bp->vp[2] = v->width; bp->vp[3] = v->height; bp->vp[4] = v->minDepth; bp->vp[5] = v->maxDepth;
@@ -491,18 +658,41 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
          default: unsupported(cmd, "polygon mode");
          }
       }
-      /* colour attachment 0 blend */
-      const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[0];
+      /* the colour attachment this frame renders: index 0 unless the pass's leading slots are null (then slot 1, ...), so
+       * the blend and colour-write state must be read for that slot, not for slot 0 the view may not exist for */
+      const unsigned cs = cmd->cur.has_colour ? (cmd->cur.colour_slot & 7u) : 0u;
+      const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[cs];
       x->blend_en = BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) && cb->blend_enable;
       x->wmask = BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_WRITE_MASKS) ? cb->write_mask : 0xf;
-      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) && !(dyn->cb.color_write_enables & 1))
+      if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) && !(dyn->cb.color_write_enables & (1u << cs)))
          x->wmask = 0;
       x->src_c = cb->src_color_blend_factor; x->dst_c = cb->dst_color_blend_factor;
       x->src_a = cb->src_alpha_blend_factor; x->dst_a = cb->dst_alpha_blend_factor;
       x->op_c = cb->color_blend_op; x->op_a = cb->alpha_blend_op;
       memcpy(x->bconst, dyn->cb.blend_constants, sizeof x->bconst);
-      if (dyn->cb.logic_op_enable)
-         unsupported(cmd, "logic op");
+      /* attachments 1..3 have their own blend state (independentBlend is advertised). Only the CPU rasteriser draws
+       * them today — a frame with more than one colour attachment is refused on the hardware path — so recording it
+       * here cannot change the command stream; it is what the renderer that does draw them reads. */
+      for (unsigned r = 1; r < 4; r++) {
+         const struct vk_color_blend_attachment_state *cr = &dyn->cb.attachments[r];
+         struct mali_fx_att *o = &x->xatt[r - 1];
+         o->en = BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) && cr->blend_enable;
+         o->wmask = BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_WRITE_MASKS) ? cr->write_mask : 0xf;
+         if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) && !(dyn->cb.color_write_enables & (1u << r)))
+            o->wmask = 0;
+         o->src_c = cr->src_color_blend_factor; o->dst_c = cr->dst_color_blend_factor;
+         o->src_a = cr->src_alpha_blend_factor; o->dst_a = cr->dst_alpha_blend_factor;
+         o->op_c = cr->color_blend_op; o->op_a = cr->alpha_blend_op;
+         memcpy(o->bconst, dyn->cb.blend_constants, sizeof o->bconst);
+      }
+      /* vk_graphics_state keeps the previous pass' logic_op_enable when a pipeline without colour blending is bound:
+       * a depth-only pass must ignore it, not fail the command buffer on retained state */
+      if (dyn->cb.logic_op_enable && cmd->cur.has_colour) {
+         if (bp->gfx.blend_va)
+            x->blend_en = true;   /* the pipeline's blend shader does the logic op (mali_pipeline.c); it reads the destination */
+         else if (!bp->gfx.logic_inert)
+            unsupported(cmd, "dynamic logic op");
+      }
       if (x->blend_en && !bp->gfx.blend_va) {
          uint32_t eq; unsigned cm;
          if (mali_blend_equation(x, &eq, &cm))
@@ -531,12 +721,20 @@ mali_CmdDraw(VkCommandBuffer h, uint32_t vcount, uint32_t icount, uint32_t first
       return;
    if (!vcount || !icount)
       return;
+   /* VK_EXT_transform_feedback: the lowered stores index with instance_id * num_vertices + vertex_id, and
+    * num_vertices is not supplied to the shader yet (mali_compile.c replaces it with 0), so instanced XFB would
+    * write every instance's vertices to the same slots. Refuse rather than write overlapping data silently. */
+   if (cmd->tf.active && icount > 1) {
+      unsupported(cmd, "transform feedback with instance_count > 1 (num_vertices is not wired; single-instance only)");
+      return;
+   }
    struct mali_rec *sl = mali_frame_draw_slot(&cmd->cur);   /* snapshot in place */
    if (!sl || !snapshot_draw(cmd, sl, vcount, icount, first, first_inst)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
    cmd->cur.ndraws++;
+   mali_frame_note_rec(&cmd->cur, sl);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -551,22 +749,62 @@ mali_CmdDrawIndexed(VkCommandBuffer h, uint32_t icount, uint32_t inst, uint32_t 
       return;
    if (!icount || !inst)
       return;
+   /* Same restriction as mali_CmdDraw: num_vertices is not wired (mali_compile.c replaces it with 0), so instanced
+    * XFB would write every instance to the same slots (CodeRabbit on #313, vk/src/mali_cmd.c:633). */
+   if (cmd->tf.active && inst > 1) {
+      unsupported(cmd, "transform feedback with instance_count > 1 (num_vertices is not wired; single-instance only)");
+      return;
+   }
    struct mali_rec *sl = mali_frame_draw_slot(&cmd->cur);
    if (!sl || !snapshot_draw(cmd, sl, icount, inst, (uint32_t)voff, first_inst)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
    sl->indexed = true;
+   sl->index_null = cmd->ib_null;
    sl->index_va = cmd->ib_va;
    sl->index_cpu = cmd->ib_cpu;
    sl->index_bytes = cmd->ib_bytes;
    sl->index_size = cmd->ib_size;
    sl->first_index = first;
    cmd->cur.ndraws++;
+   mali_frame_note_rec(&cmd->cur, sl);
 }
 
-/* Indirect draws: the command array is read through the CPU mapping when the frame is submitted (frames are serialised, so every
- * earlier write to the buffer has retired) and expanded into plain draws (expand_indirect). */
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdDrawMultiEXT(VkCommandBuffer h, uint32_t n, const VkMultiDrawInfoEXT *info,
+                     uint32_t instances, uint32_t first_instance, uint32_t stride)
+{
+   CMD(h);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawInfoEXT *d = (const void *)((const uint8_t *)info + (size_t)i * stride);
+      unsigned before = cmd->cur.ndraws;
+      mali_CmdDraw(h, d->vertexCount, instances, d->firstVertex, first_instance);
+      if (cmd->cur.ndraws != before)
+         cmd->cur.draws[before].draw_id = i;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdDrawMultiIndexedEXT(VkCommandBuffer h, uint32_t n, const VkMultiDrawIndexedInfoEXT *info,
+                            uint32_t instances, uint32_t first_instance, uint32_t stride,
+                            const int32_t *vertex_offset)
+{
+   CMD(h);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawIndexedInfoEXT *d = (const void *)((const uint8_t *)info + (size_t)i * stride);
+      unsigned before = cmd->cur.ndraws;
+      mali_CmdDrawIndexed(h, d->indexCount, instances, d->firstIndex,
+                          vertex_offset ? *vertex_offset : d->vertexOffset, first_instance);
+      if (cmd->cur.ndraws != before)
+         cmd->cur.draws[before].draw_id = i;
+   }
+}
+
+/* Indirect draws: the command array is either read through the CPU mapping when the frame is submitted (frames are serialised,
+ * so every earlier write to the buffer has retired) and expanded into plain draws (expand_indirect), or - the default - handed
+ * to the command stream as one record per command and loaded into the IDVS registers at execution time (emit_draw_regs), which
+ * is the only way a descriptor a compute job wrote can drive the draw. */
 static const uint8_t *
 buffer_cpu(VkBuffer b, VkDeviceSize off, VkDeviceSize need)
 {
@@ -575,6 +813,12 @@ buffer_cpu(VkBuffer b, VkDeviceSize off, VkDeviceSize need)
       return NULL;
    return (const uint8_t *)mb->mem->bo.cpu + mb->mem_off + off;
 }
+
+/* Commands are unrolled: one LOAD_MULTIPLE + RUN_IDVS per VkDraw*IndirectCommand, because libkbase has no CS control flow
+ * (no WHILE/IF, kbase_cs.h). A drawCount above this therefore keeps the CPU expansion of every earlier release -- a real
+ * multiDrawIndirect needs the CS loop PanVK uses (panvk_vX_cmd_draw.c:3353), which is also what DrawIndirectCount waits
+ * for. 256 x ~15 words is a frame's worth of stream; the cases this exists for (DXVK, GPU-driven engines) issue 1..16. */
+#define MALI_IND_UNROLL_MAX 256u
 
 static void
 record_indirect(VkCommandBuffer h, bool indexed, VkBuffer b, VkDeviceSize off, VkBuffer cb, VkDeviceSize coff, uint32_t n, uint32_t stride)
@@ -592,13 +836,39 @@ record_indirect(VkCommandBuffer h, bool indexed, VkBuffer b, VkDeviceSize off, V
       stride = sz;
    if (!n)
       return;
-   const uint8_t *p = buffer_cpu(b, off, (VkDeviceSize)stride * (n - 1) + sz);
+   /* The arguments are read by the CS at execution time (`va`) unless something needs them on the CPU: a count buffer (no
+    * CS control flow yet), the software rasteriser, transform feedback's single-instance check, and polygonMode
+    * LINE/POINT's index assembly. Those keep reading the CPU mapping, which is provably what they did before; every other
+    * indirect draw is the one that must NOT read it, because the mapping still holds what the host wrote even after a
+    * compute job rewrote the descriptor. The shaderDrawParameters sysvals are not in this list: the FAU words they read are
+    * patched from the loaded registers by the command stream (mali_cs_emit.c emit_indirect_args). */
+   /* cmd->gfx.poly_mode is the pipeline's STATIC polygon mode; with VK_EXT_extended_dynamic_state3 the record-time value
+    * lives in the dynamic state, and LINE/POINT there also rewrites the draw into an index list at build time, which needs
+    * the arguments on the CPU */
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const bool dyn_poly = BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_POLYGON_MODE) && dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL;
+   /* MALI_IND_CPU selects the CPU read as a control. Its two values are the two halves of the old behaviour, and only
+    * "drain" is correct: the CPU reads the mapping at SUBMIT time (expand_indirect), so it sees a compute job's write only
+    * if every earlier frame has retired first -- which the drain did, and which is exactly the serialization this lane
+    * removes. MALI_IND_CPU=1 therefore means "read the mapping, do NOT drain": the stale read, i.e. the failing control
+    * (nothing is drawn when a compute job in the same submission produced the command). MALI_IND_CPU=drain keeps the
+    * historical pair (read + drain) for the A/B, where the picture must stay correct. */
+   const char *ind_cpu_env = getenv("MALI_IND_CPU");
+   const bool force_cpu = ind_cpu_env && *ind_cpu_env && strcmp(ind_cpu_env, "0") != 0;
+   const bool cpu_drain = force_cpu && !strcmp(ind_cpu_env, "drain");
+   const bool cpu_args = cb || g_hw.soft || cmd->tf.active || cmd->gfx.poly_mode || dyn_poly || n > MALI_IND_UNROLL_MAX || force_cpu;
+   const uint8_t *p = NULL;
    const uint32_t *cp = NULL;
+   uint64_t va = 0;
    if (cb && !(cp = (const uint32_t *)buffer_cpu(cb, coff, 4))) {
       unsupported(cmd, "indirect count buffer");
       return;
    }
-   if (!p) {
+   if (cpu_args)
+      p = buffer_cpu(b, off, (VkDeviceSize)stride * (n - 1) + sz);
+   else
+      va = vk_buffer_address(vk_buffer_from_handle(b), off);
+   if (!p && !va) {
       unsupported(cmd, "indirect buffer (no CPU mapping)");
       return;
    }
@@ -608,15 +878,22 @@ record_indirect(VkCommandBuffer h, bool indexed, VkBuffer b, VkDeviceSize off, V
    }
    d.indexed = indexed;
    if (indexed) {
+      d.index_null = cmd->ib_null;
       d.index_va = cmd->ib_va;
       d.index_cpu = cmd->ib_cpu;
       d.index_bytes = cmd->ib_bytes;
       d.index_size = cmd->ib_size;
    }
    d.ind = p;
+   d.ind_va = va;
    d.ind_count = cp;
    d.ind_n = n;
    d.ind_stride = stride;
+   d.ind_nodrain = force_cpu && !cpu_drain;   /* the failing control: a CPU read with no ordering */
+   if (getenv("MALI_PIPE_DBG"))
+      fprintf(stderr, "mali_vk: indirect draw (n=%u, %s): arguments read on the %s%s\n", n, indexed ? "indexed" : "direct",
+              va ? "GPU (command stream)" : "CPU (mapping at submit)",
+              p && d.ind_nodrain ? ", NO drain: a compute job's write in this submission is invisible" : "");
    if (mali_frame_add_rec(&cmd->cur, &d))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
@@ -656,12 +933,12 @@ expand_indirect(struct mali_frame *f)
    for (unsigned i = 0; i < f->ndraws; i++) {
       const struct mali_rec *d = &f->draws[i];
       int rc = 0;
-      if (!d->ind) {
+      if (!d->ind && !d->ind_va) {
          struct mali_rec e = *d;
          e.dirty |= carry;
          carry = 0;
          rc = mali_frame_add_rec(&o, &e);
-      } else {
+      } else if (d->ind) {
          uint32_t n = d->ind_n;
          if (d->ind_count && *d->ind_count < n)
             n = *d->ind_count;
@@ -691,6 +968,20 @@ expand_indirect(struct mali_frame *f)
             } else
                carry |= e.dirty;
          }
+      } else {
+         /* GPU-read descriptor: one record per command, each carrying its own VA; the count/instance/first_* words stay
+          * unknown here and the command stream loads them (emit_draw_regs). Nothing is skipped as empty: the CPU cannot
+          * see the values, and a skipped descriptor would leave the frame's dirty mask behind. */
+         for (uint32_t k = 0; k < d->ind_n && !rc; k++) {
+            struct mali_rec e = *d;
+            if (k)
+               e.dirty = 0;
+            e.ind_va = d->ind_va + (uint64_t)k * d->ind_stride;
+            e.draw_id = k;
+            e.dirty |= carry;
+            carry = 0;
+            rc = mali_frame_add_rec(&o, &e);
+         }
       }
       if (rc) {
          free(o.draws);
@@ -704,13 +995,18 @@ expand_indirect(struct mali_frame *f)
 #define push_frame mali_cmd_push_frame
 
 /* ---- compute (M11): every dispatch is its own frame record, executed in order with the render passes ---- */
-/* VK_KHR_load_store_op_none: LOAD_OP_NONE means "contents preserved", which for our tiled path is the same work as LOAD (preload draw for
- * colour, depth and stencil; MSAA and D24 depth/stencil LOAD are rejected, and NONE the same way). STORE_OP_NONE leaves the memory untouched: for
- * depth/stencil that is "not stored" (the ==STORE tests below), colour is always stored by the FBD. */
+/* Only LOAD preserves the previous contents and needs a preload draw (colour, depth, stencil; MSAA and D24 depth are rejected for LOAD
+ * only). VK_ATTACHMENT_LOAD_OP_NONE_KHR and DONT_CARE both leave the contents within the render area undefined, so neither may read
+ * them: NONE is VK_KHR_load_store_op_none's explicit "do not load" and DONT_CARE is the same permission with the read allowed to be
+ * skipped as a hint. The decision is per attachment (colour `load`, depth `zload`, stencil `sload`), mirroring the per-attachment store
+ * flags (`colour.store`, `zs.store`, `st.store`): a pass may LOAD colour and DONT_CARE depth, or LOAD depth and DONT_CARE stencil.
+ * With no load the FBD clears the tile to 0 (mali_render.c), which is legal for an undefined start.
+ * STORE_OP_NONE leaves the memory untouched: for depth/stencil that is "not stored" (the ==STORE tests below), colour is always stored
+ * by the FBD. */
 static inline bool
 is_load_op(VkAttachmentLoadOp op)
 {
-   return op == VK_ATTACHMENT_LOAD_OP_LOAD || op == VK_ATTACHMENT_LOAD_OP_NONE_KHR;
+   return op == VK_ATTACHMENT_LOAD_OP_LOAD;
 }
 
 static void
@@ -761,6 +1057,89 @@ mali_CmdDispatchIndirect(VkCommandBuffer h, VkBuffer b, VkDeviceSize off)
    record_dispatch(cmd, 0, 0, 0, vk_buffer_address(buf, off));
 }
 
+/* ---- VK_EXT_transform_feedback (stage 2: recording) ----
+ * The streamout job does not exist yet: libkbase has RUN_IDVS/FINISH_TILING only (kbase_cs.h:111-154), so the
+ * gallium route is nir_io_add_intrinsic_xfb_info + nir_lower_xfb_to_stores (pan_shader.c:124-136) with the base
+ * addresses supplied as nir_load_xfb_address (nir_lower_xfb_to_stores.c:53), which our NIR backend does not lower
+ * yet. Until it does, these commands record and validate the state (so a draw can report the real blocker) and
+ * mark the XFB buffers as GPU-written, which they will be. */
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer h, uint32_t first, uint32_t count, const VkBuffer *buffers,
+                                        const VkDeviceSize *offsets, const VkDeviceSize *sizes)
+{
+   CMD(h);
+   /* The command is valid in both scopes (in and out of a render pass; VUID-vkCmdBindTransformFeedbackBuffersEXT-
+    * renderpass does not exist), and only a rebind while capture is active is refused (CodeRabbit, #313). */
+   if (cmd->tf.active) {
+      unsupported(cmd, "vkCmdBindTransformFeedbackBuffersEXT while transform feedback is active");
+      return;
+   }
+   if (!buffers || first + count > 4) {
+      unsupported(cmd, "VK_EXT_transform_feedback: more than 4 XFB buffers");
+      return;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      const unsigned b = first + i;
+      struct vk_buffer *vb = vk_buffer_from_handle(buffers[i]);
+      if (!vb) {
+         unsupported(cmd, "VK_EXT_transform_feedback: null XFB buffer");
+         return;
+      }
+      cmd->tf.buf[b] = buffers[i];
+      cmd->tf.off[b] = offsets ? offsets[i] : 0;
+      cmd->tf.size[b] = sizes ? sizes[i] : 0;
+      if (b + 1 > cmd->tf.nbufs)
+         cmd->tf.nbufs = b + 1;
+      /* the vertex stage stores the transformed vertices here: the fence wait for this submission must MEM_SYNC
+       * it device->CPU (the dump/readback path in mali_cmd_submit already sweeps these marks). */
+      mali_cmd_mark_buffer_written(cmd, buffers[i]);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdBeginTransformFeedbackEXT(VkCommandBuffer h, uint32_t first_counter_buffer, uint32_t counter_buffer_count,
+                                  const VkBuffer *counter_buffers, const VkDeviceSize *counter_buffer_offsets)
+{
+   CMD(h);
+   if (cmd->in_render) {
+      unsupported(cmd, "vkCmdBeginTransformFeedbackEXT inside a render pass");
+      return;
+   }
+   if (cmd->tf.active) {
+      unsupported(cmd, "vkCmdBeginTransformFeedbackEXT while transform feedback is active");
+      return;
+   }
+   if (counter_buffers && first_counter_buffer + counter_buffer_count > 4) {
+      unsupported(cmd, "VK_EXT_transform_feedback: more than 4 counter buffers");
+      return;
+   }
+   if (counter_buffers && counter_buffer_count) {
+      /* The captured byte position is not saved (mali_compile.c has no counter write), so a counter would stay
+       * stale and a pause/resume would overwrite records. Refuse loudly instead of marking it written
+       * (CodeRabbit on #313, vk/src/mali_cmd.c:915/:941). */
+      unsupported(cmd, "VK_EXT_transform_feedback: counter buffers are not implemented");
+      return;
+   }
+   cmd->tf.active = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdEndTransformFeedbackEXT(VkCommandBuffer h, uint32_t first_counter_buffer, uint32_t counter_buffer_count,
+                                const VkBuffer *counter_buffers, const VkDeviceSize *counter_buffer_offsets)
+{
+   CMD(h);
+   if (!cmd->tf.active) {
+      unsupported(cmd, "vkCmdEndTransformFeedbackEXT without a matching Begin");
+      return;
+   }
+   if (counter_buffers && counter_buffer_count) {
+      unsupported(cmd, "VK_EXT_transform_feedback: counter buffers are not implemented");
+      return;
+   }
+   cmd->tf.active = false;
+}
+
 /* ---- rendering ---- */
 void
 mali_cmd_push_frame(struct mali_cmd_buffer *cmd, const struct mali_frame *f)
@@ -776,6 +1155,30 @@ mali_cmd_push_frame(struct mali_cmd_buffer *cmd, const struct mali_frame *f)
       cmd->capframes = nc;
    }
    cmd->frames[cmd->nframes++] = *f;
+}
+
+/* A meta frame recorded while cmd->in_render is set: keep it until the pass' own frame is pushed, then run it after
+ * the pass. Vulkan orders commands inside a render pass in submission order with the rendering, and the CS ring is
+ * in-order, so a compute job after the pass' frame is the definition of "after the pass". A failure only happens on
+ * OOM (sticky error), never because of the pass. */
+void
+mali_cmd_push_frame_deferred(struct mali_cmd_buffer *cmd, const struct mali_frame *f)
+{
+   if (!cmd->in_render) {
+      mali_cmd_push_frame(cmd, f);
+      return;
+   }
+   if (cmd->ndef_frames == cmd->capdef_frames) {
+      unsigned nc = cmd->capdef_frames ? cmd->capdef_frames * 2 : 4;
+      struct mali_frame *nf = realloc(cmd->def_frames, nc * sizeof *nf);
+      if (!nf) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      cmd->def_frames = nf;
+      cmd->capdef_frames = nc;
+   }
+   cmd->def_frames[cmd->ndef_frames++] = *f;
 }
 
 /* colour loadOp LOAD of the RAW-tile-buffer formats (integer, SNORM, UNORM16, float32): preload.frag kinds 12..18 (kind | components << 12), bytes per texel */
@@ -822,15 +1225,30 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    f->area[1] = ri->renderArea.offset.y;
    f->area[2] = (int32_t)ri->renderArea.extent.width;
    f->area[3] = (int32_t)ri->renderArea.extent.height;
-   /* no colour attachment (depth/stencil only, or nothing at all): the frame gets a write-disabled dummy render target (as panvk's null RT) */
+   /* Count the non-null colour views only: a legal frame may name N slots and leave views null (zink always emits N),
+    * and must not lose the whole command buffer for it. We render the first non-null one and drop any others with one
+    * log line (real MRT is #358), never a sticky error. */
    bool no_col = true;
-   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++)
-      if (ri->pColorAttachments[i].imageView) no_col = false;
-   if (!no_col && (ri->colorAttachmentCount != 1 || !ri->pColorAttachments[0].imageView)) {
-      unsupported(cmd, "need exactly one colour attachment");
-      return;
+   uint32_t c0 = 0, ncol = 0;
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      if (!ri->pColorAttachments[i].imageView)
+         continue;
+      if (no_col)
+         c0 = i;
+      no_col = false;
+      ncol++;
    }
-   const VkRenderingAttachmentInfo *ca = no_col ? NULL : &ri->pColorAttachments[0];
+   if (ncol > 1 || (ncol == 1 && c0 != 0))
+      degrade(cmd, "several colour attachment slots (rendering the first non-null one)");
+   if (ri->colorAttachmentCount != 1) {
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         struct mali_cmd_target other = {0};
+         if (ri->pColorAttachments[i].imageView && !g_res.image_view(ri->pColorAttachments[i].imageView, &other))
+            mali_crc_kill(other.crc_state, CRC_DEAD_MRT);
+      }
+   }
+   f->colour_slot = no_col ? 0u : c0;   /* CmdClearAttachments must target this slot, and only this one */
+   const VkRenderingAttachmentInfo *ca = no_col ? NULL : &ri->pColorAttachments[c0];
    bool load = false;
    struct mali_preload_src psrc;
    memset(&psrc, 0, sizeof psrc);
@@ -846,6 +1264,9 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       unsupported(cmd, "colour attachment view");
       return;
    }
+   /* M15: the colour target is GPU-written in this frame */
+   if (!no_col && g_res.image_view_mem)
+      mali_cmd_mark_written(cmd, g_res.image_view_mem(ca->imageView));
    if (!no_col)
       load = is_load_op(ca->loadOp);
    if (load) {
@@ -853,8 +1274,10 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       int fmt = t.rt ? t.rt->vk_format : VK_FORMAT_R8G8B8A8_UNORM;
       unsigned kind = 0, bpp = 4, srgb = 0;
       switch (fmt) {
-      case VK_FORMAT_R8G8B8A8_UNORM: break;
-      case VK_FORMAT_R8G8B8A8_SRGB: srgb = 1; break;
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_A8B8G8R8_UNORM_PACK32: break;   /* same bytes as R8G8B8A8_UNORM */
+      case VK_FORMAT_R8G8B8A8_SRGB:
+      case VK_FORMAT_A8B8G8R8_SRGB_PACK32: srgb = 1; break;   /* same bytes as R8G8B8A8_SRGB */
       case VK_FORMAT_B8G8R8A8_UNORM: kind = 1; break;
       case VK_FORMAT_B8G8R8A8_SRGB: kind = 1; srgb = 1; break;
       case VK_FORMAT_R8_UNORM: bpp = 1; break;
@@ -877,7 +1300,9 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       default: {
          unsigned rk, rbpp, rnc;
          if (!raw_preload_kind(fmt, &rk, &rbpp, &rnc)) {
-            unsupported(cmd, "colour loadOp LOAD of this format");
+            char why[128];
+            snprintf(why, sizeof why, "colour loadOp LOAD of %s", vk_Format_to_str(fmt));
+            unsupported(cmd, why);
             return;
          }
          kind = rk | (rnc << 12) | ((rk == 12 || rk == 17) ? 1u << 16 : (rk == 13 || rk == 18) ? 2u << 16 : 0);   /* bits 16..17: integer-typed colour output (uint / sint) */
@@ -893,18 +1318,36 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    f->has_colour = true;
    psrc.va[0] = t.va;
    psrc.row[0] = t.row_stride;
-   psrc.bytes[0] = t.row_stride * t.height;
+   /* The preload reads its source as a storage buffer (pack_buffer(set, va, bytes), mali_meta.c:664) and the pipeline
+    * has robustBufferAccess, so any read past `bytes` is clamped to zero. A 4x image is `samples` consecutive sample
+    * planes (surface_stride each): the range must cover all of them, or planes 1..3 read as transparent black and the
+    * resolve averages 1 of 4 samples (alpha 63 for every covered pixel). That was the LOAD histogram: alpha flattened
+    * to a1_63 and 64 edge pixels at 0. */
+   psrc.bytes[0] = t.row_stride * t.height * (t.samples > 1 ? t.samples : 1);
    f->colour.va = t.va;
+   if (g_hw.soft)
+      mali_crc_kill(t.crc_state, CRC_DEAD_SOFT);
+   if (ri->colorAttachmentCount == 1) {
+      f->colour.crc_va = t.crc_va;
+      f->colour.crc_row_stride = t.crc_row_stride;
+      f->colour.crc_state = t.crc_state;
+   }
    f->samples = t.samples > 1 ? t.samples : 1;
    f->colour.surface_stride = t.surface_stride;
    f->colour.rt = t.rt;
    f->colour.row_stride = t.row_stride;
    f->colour.clear = ca->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   f->profile_colour_dontcare = !f->colour.clear && !is_load_op(ca->loadOp);
    f->colour.store = ca->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
    if (f->colour.clear)
       memcpy(f->colour.clear_color, ca->clearValue.color.float32, sizeof f->colour.clear_color);
    if (f->samples == 4) {
-      /* MSAA: resolve with the hardware "Average" writeback into the single-sample image; no resolve = store all samples (Layered) */
+      /* MSAA resolve. Two designs, because the hardware writes the average OR the samples, never both:
+       *  - storeOp DONT_CARE: the "Average" writeback resolves straight into the single-sample image, one pass,
+       *    no sample data ever reaches memory (f->colour.resolve_va, mali_render.c:238-243);
+       *  - storeOp STORE: the samples are written back (Layered, surface_stride) and the resolve runs as a
+       *    separate pass after this frame (f->resolve_src/dst, mali_CmdEndRendering -> mali_CmdResolveImage2),
+       *    which is what Vulkan requires: the attachment keeps its samples AND the resolve image is written. */
       if (ca->resolveMode != VK_RESOLVE_MODE_NONE) {
          struct mali_cmd_target rt;
          if (ca->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT || !ca->resolveImageView || g_res.image_view(ca->resolveImageView, &rt) ||
@@ -912,20 +1355,59 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
             unsupported(cmd, "MSAA colour resolve (AVERAGE into a matching single-sample view only)");
             return;
          }
-         f->colour.resolve_va = rt.va;
-         f->colour.resolve_row_stride = rt.row_stride;
+         mali_crc_kill(rt.crc_state, CRC_DEAD_RESOLVE);
+         if (f->colour.store) {
+            struct mali_image_view *cv = mali_image_view_from_handle(ca->imageView);
+            struct mali_image_view *rv = mali_image_view_from_handle(ca->resolveImageView);
+            if (!cv || !rv || !cv->vk.image || !rv->vk.image) {
+               unsupported(cmd, "MSAA colour resolve (no image for the attachment or the resolve target)");
+               return;
+            }
+            f->resolve_src = (uint64_t)(uintptr_t)cv->vk.image;
+            f->resolve_dst = (uint64_t)(uintptr_t)rv->vk.image;
+            f->resolve_level = cv->vk.base_mip_level;
+            f->resolve_layer = cv->vk.base_array_layer;
+            f->resolve_dst_level = rv->vk.base_mip_level;   /* the resolve image is its own view: mip/layer may differ */
+            f->resolve_dst_layer = rv->vk.base_array_layer;
+         } else {
+            f->colour.resolve_va = rt.va;
+            f->colour.resolve_row_stride = rt.row_stride;
+         }
       }
       if (load) {
-         unsupported(cmd, "MSAA colour loadOp LOAD");
-         return;
-      }
-      if (f->colour.resolve_va && f->colour.store) {
-         unsupported(cmd, "MSAA colour storeOp STORE together with a resolve (hardware writes the average or the samples, not both)");
-         return;
+         /* per-sample preload: the fragment shader runs once per sample (gl_SampleID) and reads that sample's
+          * plane of the 4x image, so the tile gets the exact old sample data (mali_meta_preload MSAA kind). */
+         psrc.samples = 4;
+         psrc.sample_stride = t.surface_stride;
       }
    } else if (ca->resolveMode != VK_RESOLVE_MODE_NONE) {
-      unsupported(cmd, "resolve of a single-sampled attachment");
-      return;
+      struct mali_image_view *cv = mali_image_view_from_handle(ca->imageView);
+      struct mali_image_view *rv = mali_image_view_from_handle(ca->resolveImageView);
+      if (f->samples != 1 || ca->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT ||
+          !cv || !rv || !cv->vk.image || !rv->vk.image || ri->layerCount != 1 || ri->viewMask ||
+          cv->vk.base_mip_level >= cv->vk.image->mip_levels ||
+          rv->vk.base_mip_level >= rv->vk.image->mip_levels) {
+         unsupported(cmd, "resolve of a single-sampled attachment");
+         return;
+      }
+      unsigned vb = util_format_get_blocksize(vk_format_to_pipe_format(rv->vk.view_format));
+      unsigned ib = util_format_get_blocksize(vk_format_to_pipe_format(rv->vk.image->format));
+      if (vb && ib && vb != ib) {
+         /* An incompatible view cannot safely address the underlying image. */
+      } else {
+         struct mali_image *resolve_img = container_of(rv->vk.image, struct mali_image, vk);
+         mali_crc_kill(resolve_img->crc_state, CRC_DEAD_RESOLVE);
+         f->resolve_src = (uint64_t)(uintptr_t)cv->vk.image;
+         f->resolve_dst = (uint64_t)(uintptr_t)rv->vk.image;
+         f->resolve_level = cv->vk.base_mip_level;
+         f->resolve_layer = cv->vk.base_array_layer;
+         f->resolve_dst_level = rv->vk.base_mip_level;
+         f->resolve_dst_layer = rv->vk.base_array_layer;
+         f->resolve_src_format = cv->vk.view_format;
+         f->resolve_dst_format = rv->vk.view_format;
+         f->resolve_1x = true;
+         f->colour.store = true;
+      }
    }
    }
    struct mali_preload_src zsrc;
@@ -933,29 +1415,38 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
    bool zload = false, sload = false;
    if (ri->pDepthAttachment && ri->pDepthAttachment->imageView) {
       const VkRenderingAttachmentInfo *da = ri->pDepthAttachment;
+      /* M15: GPU-written (late depth/stencil tests) */
+      if (g_res.image_view_mem)
+         mali_cmd_mark_written(cmd, g_res.image_view_mem(da->imageView));
       if (g_res.image_view(da->imageView, &t) || !t.zs_format) {
          unsupported(cmd, "depth attachment view");
          return;
       }
       if (is_load_op(da->loadOp)) {
-         if ((t.zs_format != 1 && t.zs_format != 3) || t.samples > 1) {
-            unsupported(cmd, "depth loadOp LOAD (D32_SFLOAT / D16_UNORM, single-sampled only)");
+         if (t.zs_format != 1 && t.zs_format != 2 && t.zs_format != 3) {
+            char why[160];
+            snprintf(why, sizeof why, "depth loadOp LOAD of %s (%u samples), supported: D32_SFLOAT, D24_UNORM_S8_UINT, "
+                     "D16_UNORM",
+                     t.zs_format == 1 ? "D32_SFLOAT" : t.zs_format == 2 ? "D24_UNORM_S8_UINT" :
+                     t.zs_format == 3 ? "D16_UNORM" : "an unknown depth format", t.samples);
+            unsupported(cmd, why);
             return;
          }
          zload = true;
          zsrc.va[0] = t.va;
          zsrc.row[0] = t.row_stride;
-         zsrc.bytes[0] = t.row_stride * t.height;
-         zsrc.arg = t.zs_format == 3;
+         /* every sample plane, not just sample 0: the per-sample variant reads gl_SampleID * surface_stride on */
+          zsrc.bytes[0] = t.samples > 1 ? t.surface_stride * t.samples : t.row_stride * t.height;
+         zsrc.arg = t.zs_format == 3 ? 1 : t.zs_format == 2 ? 2 : 0;   /* preload_zs.frag: 0 D32F, 1 D16, 2 D24 */
+         /* multisampled: the per-sample variant reads sample gl_SampleID's plane (surface_stride bytes further on) */
+         zsrc.samples = t.samples > 1 ? t.samples : 0;
+         zsrc.sample_stride = t.samples > 1 ? t.surface_stride : 0;
       }
       f->has_zs = true;
       if (no_col) {
          f->width = t.width;
          f->height = t.height;
-         if (t.samples > 1) {
-            unsupported(cmd, "multisampled depth/stencil without a colour attachment");
-            return;
-         }
+          f->samples = t.samples > 1 ? t.samples : 1;
       }
       if (da->resolveMode != VK_RESOLVE_MODE_NONE || (t.samples > 1) != (f->samples == 4)) {
          unsupported(cmd, "depth resolve / depth sample count differs from the colour attachment");
@@ -970,32 +1461,37 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       f->zs.store = da->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
    }
    if (ri->pStencilAttachment && ri->pStencilAttachment->imageView) {
+      if (g_res.image_view_mem)
+         mali_cmd_mark_written(cmd, g_res.image_view_mem(ri->pStencilAttachment->imageView));
       const VkRenderingAttachmentInfo *sa = ri->pStencilAttachment;
       if (g_res.image_view(sa->imageView, &t) || !t.has_s) {
          unsupported(cmd, "stencil attachment view");
          return;
       }
       if (is_load_op(sa->loadOp)) {
-         if (t.samples > 1) {
-            unsupported(cmd, "stencil loadOp LOAD (single-sampled only)");
-            return;
-         }
          sload = true;
          zsrc.va[1] = t.s_va;
          zsrc.row[1] = t.s_row_stride;
-         zsrc.bytes[1] = t.s_row_stride * t.height;
+          zsrc.bytes[1] = t.samples > 1 ? t.s_surface_stride * t.samples : t.s_row_stride * t.height;
+         /* multisampled (the zink/CEF shape): each sample reads its own S8 plane before the pass' draws stencil-test
+          * against it. Preloaded per sample like the multisampled colour LOAD; nothing here is sample-0 only. */
+         zsrc.samples = t.samples > 1 ? t.samples : 0;
+          zsrc.stencil_sample_stride = t.samples > 1 ? t.s_surface_stride : 0;
       }
       f->has_st = true;
       if (no_col) {
          f->width = t.width;
          f->height = t.height;
-         if (t.samples > 1) {
-            unsupported(cmd, "multisampled depth/stencil without a colour attachment");
-            return;
-         }
+         if (!f->has_zs)
+            f->samples = t.samples > 1 ? t.samples : 1;
+      }
+      if ((t.samples > 1) != (f->samples == 4) || sa->resolveMode != VK_RESOLVE_MODE_NONE) {
+         unsupported(cmd, "stencil resolve / stencil sample count differs from other attachment");
+         return;
       }
       f->st.va = t.s_va;
       f->st.row_stride = t.s_row_stride;
+      f->st.surface_stride = t.s_surface_stride;
       f->st.clear = sa->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
       f->st.clear_stencil = (uint8_t)sa->clearValue.depthStencil.stencil;
       f->st.store = sa->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
@@ -1017,11 +1513,67 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
       d.dirty = MALI_D_ALL;
       for (int i = 0; i < 4; i++) d.sc[i] = f->area[i];
       d.vp[0] = (float)f->area[0]; d.vp[1] = (float)f->area[1]; d.vp[2] = (float)f->area[2]; d.vp[3] = (float)f->area[3]; d.vp[5] = 1.0f;
+      if (pi == 0) {
+         /* the colour preload is draws[0]: mali_frame_build may run it as pre-frame shader 0 instead (mali_preload_mode) */
+         f->pf_cand = f->ndraws == 0;
+         f->pf_src_va = pre[pi].src->va[0];
+         f->pf_zs_load = pre[1].on;
+      }
       if (mali_frame_add_draw(f, &d))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    cmd->dirty = MALI_D_ALL;   /* the preload draws above are not snapshots of the bound state */
    cmd->in_render = true;
+}
+
+/* Region of the deferred MSAA resolve (mali_CmdEndRendering). Both sides keep their own subresource: the source is the
+ * attachment view (level/layer recorded from it), the destination the resolve view, which may be mip 1 / layer 1 of a
+ * larger image. Vulkan resolves the render area only, so the rect is that area — a whole-attachment rect would overwrite
+ * the pixels outside it, which the app expects to keep. area[] zero (no render area recorded) = the whole attachment,
+ * as elsewhere (mali_soft.c, mali_render.c). */
+void
+mali_resolve_region(const struct mali_frame *f, VkImageResolve2 *r)
+{
+   if (getenv("MALI_PIPE_DBG"))
+      fprintf(stderr, "mali_cmd: deferred resolve region %dx%d at %d,%d\n", f->area[2], f->area[3], f->area[0], f->area[1]);
+   const int32_t *ar = f->area;
+   const uint32_t x = ar[2] ? (uint32_t)ar[0] : 0, y = ar[3] ? (uint32_t)ar[1] : 0;
+   memset(r, 0, sizeof *r);
+   r->sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2;
+   r->srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, f->resolve_level, f->resolve_layer, 1};
+   r->dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, f->resolve_dst_level, f->resolve_dst_layer, 1};
+   r->srcOffset = (VkOffset3D){(int32_t)x, (int32_t)y, 0};
+   r->dstOffset = r->srcOffset;
+   r->extent = (VkExtent3D){ar[2] ? (uint32_t)ar[2] : f->width, ar[3] ? (uint32_t)ar[3] : f->height, 1};
+}
+
+bool
+mali_resolve_1x_clamp(VkImageResolve2 *r, const int32_t area[4],
+                      uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
+{
+   int64_t x = MAX2(area[0], 0), y = MAX2(area[1], 0);
+   int64_t ex = MIN2((int64_t)area[0] + MAX2(area[2], 0), MIN2(sw, dw));
+   int64_t ey = MIN2((int64_t)area[1] + MAX2(area[3], 0), MIN2(sh, dh));
+   if (ex <= x || ey <= y)
+      return false;
+   r->srcOffset.x = r->dstOffset.x = (int32_t)x;
+   r->srcOffset.y = r->dstOffset.y = (int32_t)y;
+   r->extent.width = (uint32_t)(ex - x);
+   r->extent.height = (uint32_t)(ey - y);
+   return true;
+}
+
+void
+mali_resolve_1x_slices(VkImageResolve2 *r, bool src3d, bool dst3d)
+{
+   if (src3d) {
+      r->srcOffset.z = r->srcSubresource.baseArrayLayer;
+      r->srcSubresource.baseArrayLayer = 0;
+   }
+   if (dst3d) {
+      r->dstOffset.z = r->dstSubresource.baseArrayLayer;
+      r->dstSubresource.baseArrayLayer = 0;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1034,9 +1586,64 @@ mali_CmdEndRendering(VkCommandBuffer h)
       memset(&cmd->cur, 0, sizeof cmd->cur);
       return;
    }
+   const uint64_t resolve_src = cmd->cur.resolve_src, resolve_dst = cmd->cur.resolve_dst;
+   /* `rr` and `area` are taken from the frame BEFORE it is pushed and wiped; nothing below may read cmd->cur for them.
+    * Rebuilding the region from the wiped frame gave 0x0, blit_one returned early (mali_meta_vk.c) and the resolve image
+    * of a STORE + resolve pass was never written: stale memory or blank in whatever sampled it (PR #390 first found this). */
+   const bool resolve_1x = cmd->cur.resolve_1x;
+   const VkFormat src_format = cmd->cur.resolve_src_format, dst_format = cmd->cur.resolve_dst_format;
+   VkImageResolve2 rr;
+   mali_resolve_region(&cmd->cur, &rr);
+   int32_t area[4];
+   memcpy(area, cmd->cur.area, sizeof area);
    push_frame(cmd, &cmd->cur);
    memset(&cmd->cur, 0, sizeof cmd->cur);   /* the draw list now belongs to the finished frame */
    cmd->in_render = false;
+   if (resolve_src && resolve_dst && resolve_1x) {
+      struct mali_image *src = (struct mali_image *)(uintptr_t)resolve_src;
+      struct mali_image *dst = (struct mali_image *)(uintptr_t)resolve_dst;
+      uint32_t sw = u_minify(src->vk.extent.width, rr.srcSubresource.mipLevel);
+      uint32_t sh = u_minify(src->vk.extent.height, rr.srcSubresource.mipLevel);
+      uint32_t dw = u_minify(dst->vk.extent.width, rr.dstSubresource.mipLevel);
+      uint32_t dh = u_minify(dst->vk.extent.height, rr.dstSubresource.mipLevel);
+      if (mali_resolve_1x_clamp(&rr, area, sw, sh, dw, dh)) {
+         mali_resolve_1x_slices(&rr, src->vk.image_type == VK_IMAGE_TYPE_3D, dst->vk.image_type == VK_IMAGE_TYPE_3D);
+         if (src_format == dst_format) {
+            VkImageCopy2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+               .srcSubresource = rr.srcSubresource, .srcOffset = rr.srcOffset,
+               .dstSubresource = rr.dstSubresource, .dstOffset = rr.dstOffset, .extent = rr.extent};
+            VkCopyImageInfo2 ci = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+               .srcImage = (VkImage)(uintptr_t)resolve_src, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .dstImage = (VkImage)(uintptr_t)resolve_dst, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .regionCount = 1, .pRegions = &r};
+            mali_CmdCopyImage2(h, &ci);
+         } else {
+            VkOffset3D send = {rr.srcOffset.x + (int32_t)rr.extent.width,
+                               rr.srcOffset.y + (int32_t)rr.extent.height, rr.srcOffset.z + 1};
+            VkOffset3D dend = {rr.dstOffset.x + (int32_t)rr.extent.width,
+                               rr.dstOffset.y + (int32_t)rr.extent.height, rr.dstOffset.z + 1};
+            VkImageBlit2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+               .srcSubresource = rr.srcSubresource, .srcOffsets = {rr.srcOffset, send},
+               .dstSubresource = rr.dstSubresource, .dstOffsets = {rr.dstOffset, dend}};
+            VkBlitImageInfo2 bi = {.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+               .srcImage = (VkImage)(uintptr_t)resolve_src, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .dstImage = (VkImage)(uintptr_t)resolve_dst, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .regionCount = 1, .pRegions = &r, .filter = VK_FILTER_NEAREST};
+            mali_meta_blit_views(h, &bi, src_format, dst_format);
+         }
+      }
+   } else if (resolve_src && resolve_dst) {
+      /* MSAA storeOp STORE with a resolve: the samples are in memory now, resolve them in their own pass (the
+       * hardware cannot write the average and the samples in one go). mali_CmdResolveImage2 plans a compute job
+       * that is appended after the pass frame, which is "after the pass" on the in-order CS ring. */
+      VkResolveImageInfo2 ri = {.sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2,
+                                .srcImage = (VkImage)(uintptr_t)resolve_src,
+                                .srcImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                .dstImage = (VkImage)(uintptr_t)resolve_dst,
+                                .dstImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                .regionCount = 1, .pRegions = &rr};
+      mali_CmdResolveImage2(h, &ri);
+   }
    if (cmd->ndef) {                         /* M13: ops recorded inside the pass retire after it */
       struct mali_frame o;
       memset(&o, 0, sizeof o);
@@ -1046,6 +1653,13 @@ mali_CmdEndRendering(VkCommandBuffer h)
       cmd->ndef = cmd->capdef = 0;
       push_frame(cmd, &o);
    }
+   for (unsigned i = 0; i < cmd->ndef_frames; i++) {   /* meta work recorded in the pass: after the pass, in order */
+      push_frame(cmd, &cmd->def_frames[i]);
+      mali_frame_finish(&cmd->def_frames[i]);
+   }
+   free(cmd->def_frames);
+   cmd->def_frames = NULL;
+   cmd->ndef_frames = cmd->capdef_frames = 0;
 }
 
 /* ---- M13 hooks ---- */
@@ -1107,7 +1721,7 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
          partial = true;
    if (partial || f->ndraws) {
       /* after a draw, or a sub-rectangle: a constant-colour quad (preload.frag kind 19: the clear words are the format's raw shader output) per rect.
-       * Single-sampled, layer 0; whole-area depth/stencil clears before the first draw keep the loadOp-patch path below. */
+       * Layer 0 (1x or 4x); whole-area depth/stencil clears before the first draw keep the loadOp-patch path below. */
       /* depth/stencil: fixed function, no shader read. The constant-colour quad with colour writes masked; the depth value is the viewport
        * min=max depth (depth test ALWAYS + write, clip off), the stencil value a REPLACE-always reference. */
       for (uint32_t i = 0; i < na; i++) {
@@ -1115,9 +1729,13 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
          if (!a)
             continue;
          bool zc = a & VK_IMAGE_ASPECT_DEPTH_BIT, sc = a & VK_IMAGE_ASPECT_STENCIL_BIT;
-         if ((zc && !f->has_zs) || (sc && !f->has_st) || f->samples != 1) {
-            unsupported(cmd, "CmdClearAttachments depth/stencil quad: no single-sampled attachment of that aspect");
-            return;
+         if ((zc && !f->has_zs) || (sc && !f->has_st)) {
+            /* only the aspect without a backing view has no effect: drop it and clear the other one */
+            degrade(cmd, "CmdClearAttachments of a depth/stencil aspect this pass does not have");
+            zc = zc && f->has_zs;
+            sc = sc && f->has_st;
+            if (!zc && !sc)
+               continue;
          }
          for (uint32_t r = 0; r < nr; r++) {
             if (rects[r].baseArrayLayer != 0 || rects[r].layerCount != 1) {
@@ -1133,6 +1751,13 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
                return;
             }
             d.dirty = MALI_D_ALL;
+            /* Multisampled pass (zink's in-pass glClear(STENCIL), zink_clear.c clear_in_rp): the quad is rasterised with
+             * the pass' sample count, so its coverage holds every sample of a covered pixel and the fixed-function depth
+             * write / stencil REPLACE update each of them (PanVK clears ZS in a render pass with a draw too, vk_meta_clear).
+             * No per-sample shading: nothing here comes from the shader. It used to be dropped, which left the previous
+             * stencil under Skia's stencil-then-cover draws. */
+            if (f->samples > 1)
+               d.gfx.samples = f->samples;
             d.fx.set = true;
             d.fx.front_ccw = true;
             d.fx.depth_clip = false;
@@ -1163,16 +1788,24 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
          cmd->dirty = MALI_D_ALL;
          return;
       }
-      if (!f->has_colour || f->samples != 1) {
-         unsupported(cmd, "CmdClearAttachments quad: no single-sampled colour attachment");
+      if (!f->has_colour) {
+         degrade(cmd, "CmdClearAttachments colour quad without a colour attachment");
+         /* the depth/stencil quads above were appended to the frame: the register state they were built from is no longer
+          * valid for whatever draws follow, so forget it */
+         cmd->dirty = MALI_D_ALL;
          return;
       }
+      /* Multisampled passes included: the constant-colour quad is an ordinary draw into the tile, so every sample of
+       * the covered pixels gets the clear colour, which is the clear (PanVK clears through its meta shaders the same
+       * way: panvk_vX_meta_clear draws the rect, it does not special-case samples). */
       for (uint32_t i = 0; i < na; i++) {
          if (!(att[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
             continue;
-         if (att[i].colorAttachment != 0) {
-            unsupported(cmd, "colour attachment index");
-            return;
+         if (att[i].colorAttachment != f->colour_slot) {
+            /* a clear names an attachment index, not "the one we render": a null slot has no view (no effect) and another
+             * bound slot is not rendered by this pass - clearing the rendered RT for either would write the wrong image */
+            degrade(cmd, "CmdClearAttachments of a colour attachment this pass does not render");
+            continue;
          }
          for (uint32_t r = 0; r < nr; r++) {
             if (rects[r].baseArrayLayer != 0 || rects[r].layerCount != 1) {
@@ -1182,6 +1815,9 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
             struct mali_preload_src ps;
             memset(&ps, 0, sizeof ps);
             ps.arg = 19 | (f->colour.rt && f->colour.rt->int_bits ? (f->colour.rt->is_signed ? 2u : 1u) << 16 : 0);   /* the clear words are the raw shader output: integer-typed for integer formats */
+            /* the quad must be evaluated once per sample, or the clear only lands on sample 0: a constant colour needs no
+             * per-sample plane, so the stride stays 0 (arg 19 reads the clear words, not memory) */
+            ps.samples = f->samples > 1 ? f->samples : 0;
             memcpy(ps.clear, att[i].clearValue.color.uint32, sizeof ps.clear);
             struct mali_draw d;
             if (mali_meta_vk_preload(cmd, MALI_PRELOAD_COLOUR, &ps, &d)) {
@@ -1204,8 +1840,8 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
    for (uint32_t i = 0; i < na; i++) {
       if (att[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
          if (att[i].colorAttachment != 0) {
-            unsupported(cmd, "colour attachment index");
-            return;
+            degrade(cmd, "CmdClearAttachments of colour attachment > 0 (only RT0 is rendered)");
+            continue;
          }
          f->colour.clear = true;   /* a loadOp CLEAR patch of the FBD */
          memcpy(f->colour.clear_color, att[i].clearValue.color.float32, sizeof f->colour.clear_color);
@@ -1236,6 +1872,12 @@ mali_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout layout, 
    CMD(h);
    struct mali_cmd_target t;
    struct mali_frame f;
+   if (mali_crc_on()) {
+      struct mali_image *clear_img = mali_image_from_handle(image);
+      if (clear_img)
+         mali_crc_kill(clear_img->crc_state, CRC_DEAD_CLEAR);
+   }
+   mali_cmd_mark_image_written(cmd, image);   /* M15: GPU-written by this clear */
    /* Fast path (proven in M9): a render-target clear of a whole single-subresource RGBA8 image. Everything else: M12 compute clears. */
    memset(&t, 0, sizeof t);
    if (nr != 1 || ranges[0].baseMipLevel != 0 || ranges[0].baseArrayLayer != 0 || cmd->in_render || !g_res.image ||
@@ -1270,6 +1912,7 @@ mali_CmdClearDepthStencilImage(VkCommandBuffer h, VkImage image, VkImageLayout l
 VkResult
 mali_cmd_submit(struct vk_command_buffer *vk)
 {
+   double pt = PROF_START();
    struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk);
    if (!g_hw_set)
       return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1278,39 +1921,77 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    VkResult res = VK_SUCCESS;
    if (g_hw.job_begin)
       g_hw.job_begin(g_hw.user);   /* once per command buffer: all its frames form one submission */
+   PROF_END(setup, pt);
+   pt = PROF_START();
+   /* M15: hand the GPU-write marks to the backend before the submission that performs them, so the fence wait
+    * for it CSYNCs exactly these BOs. An unplaced write (wrote_full) asks for one full sweep. */
+   if (g_hw.bo_wrote) {
+      for (unsigned i = 0; i < cmd->nwrote; i++)
+         g_hw.bo_wrote(g_hw.user, &cmd->wrote[i]->bo);
+      if (cmd->wrote_full)
+         g_hw.bo_wrote(g_hw.user, NULL);
+   }
+   if (mali_cmd_profile) {
+      mali_cmd_profile->gpu_write_bos += cmd->nwrote;
+      mali_cmd_profile->write_overflow += cmd->wrote_full;
+   }
+   PROF_END(marks, pt);
    for (unsigned i = 0; i < cmd->nframes; i++) {
+      pt = PROF_START();
       struct mali_frame fr = cmd->frames[i];
-      bool ind = false, poly_cpu = false;
-      const struct mali_bpipe *cur = NULL;   /* records are deltas: the pipe is set when MALI_D_PIPE/FX/VP/SC is dirty (mali_draw_expand) */
-      for (unsigned k = 0; k < fr.ndraws; k++) {
-         const struct mali_rec *rk = &fr.draws[k];
-         ind |= rk->ind != NULL;
-         if (rk->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC))
-            cur = rk->pipe;
-         poly_cpu |= cur && cur->gfx.poly_mode && rk->indexed;   /* poly_lines reads the index buffer on the CPU at frame build */
+      if (mali_cmd_profile) {
+         mali_cmd_profile->draws += fr.ndraws;
+         mali_cmd_profile->meta_ops += fr.profile_meta;
+         mali_cmd_profile->dispatches += fr.compute && !fr.profile_meta;
+         mali_cmd_profile->passes += !fr.compute && !fr.nops;
+         mali_cmd_profile->sync_ops += fr.nops;
       }
-      if ((ind || poly_cpu) && g_hw.drain) {
-         /* indirect args and polygon-mode index contents are read by the CPU: every earlier frame (also those of this command buffer) must have retired */
+      /* any_ind / any_ind_cpu / poly_cpu are accumulated at record time (mali_frame_note_rec): no second pass over the frame's records */
+      bool ind = fr.any_ind, ind_cpu = fr.any_ind_cpu, poly_cpu = fr.poly_cpu;
+      if ((ind_cpu || poly_cpu) && g_hw.drain) {
+         /* CPU-read indirect args and polygon-mode index contents: every earlier frame (also those of this command buffer) must have retired.
+          * A GPU-read indirect draw is NOT in this set: the command stream loads it after the producing job, so a drain here would serialize
+          * exactly the GPU-driven case this exists for. */
          if (nall) {
             kb_wmb();
             if (g_hw.submit_multi(g_hw.user, all, nall, counted)) {
+               if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: indirect drain submit_multi failed\n");
                res = VK_ERROR_DEVICE_LOST;
                break;
             }
             nall = counted = 0;
          }
          g_hw.drain(g_hw.user);
+         if (getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: drained before frame %u/%u (CPU-read indirect arguments)\n", i, cmd->nframes);
       }
+      if (ind && g_hw.soft) {
+         /* MALI_SOFT=1: the rasteriser rejects an indirect draw on the frame record, and expansion below would
+          * erase that origin before it ever sees it. Reject here, while the record still says "indirect". */
+         res = VK_ERROR_FEATURE_NOT_PRESENT;
+         break;
+      }
+      PROF_END(prepare, pt);
+      pt = PROF_START();
       if (ind && expand_indirect(&fr)) {
          res = VK_ERROR_OUT_OF_HOST_MEMORY;
          break;
       }
+      PROF_END(indirect, pt);
       uint64_t *cs = NULL;
       unsigned n = 0;
+      pt = PROF_START();
       int rc = mali_frame_build(&g_hw, &fr, &cs, &n);
+      if (fr.nops) { PROF_END(ops, pt); }
+      else if (fr.compute) { PROF_END(compute, pt); }
+      else { PROF_END(graphics, pt); }
+      pt = PROF_START();
       if (ind)
          free(fr.draws);
       if (rc) {
+         if (getenv("MALI_PIPE_DBG"))
+            fprintf(stderr, "mali_vk: frame build refused: frame=%u/%u rc=%d draws=%u ops=%u\n",
+                    i, cmd->nframes, rc, cmd->frames[i].ndraws, cmd->frames[i].nops);
          if (rc == -ENOMEM)
             res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          else if (rc == -ENOTSUP || rc == -EINVAL)
@@ -1321,6 +2002,42 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          }
          break;
       }
+      if (!n) {
+         /* MALI_SOFT=1: the frame was rendered on the CPU inside mali_frame_build and produced no words. Appending
+          * nothing to nothing would memcpy() to a NULL destination; there is nothing for submit_multi() to do. */
+         free(cs);
+         continue;
+      }
+      /* One RUN_FRAGMENT is emitted for each successful graphics frame.
+       * These dimensions are the raw fragment bbox in emit_fragment, not the
+       * tile-aligned FBD bounds. Compute meta jobs are deliberately excluded. */
+      if (mali_cmd_profile && !fr.compute && !fr.nops) {
+         struct mali_cmd_profile *p = mali_cmd_profile;
+         unsigned w = fr.area[2] > 1 ? fr.area[2] : 1;
+         unsigned h = fr.area[3] > 1 ? fr.area[3] : 1;
+         uint64_t area = (uint64_t)w * h, fb = (uint64_t)fr.width * fr.height;
+         mali_profile_preload(p, &fr, area);
+         unsigned load = !fr.has_colour ? MALI_PIXEL_NONE : fr.colour.clear ? MALI_PIXEL_CLEAR :
+                         (fr.colour.dont_care || fr.profile_colour_dontcare) ? MALI_PIXEL_DONTCARE : MALI_PIXEL_LOAD;
+         struct mali_pixel_bucket bucket = {.fw = fr.width, .fh = fr.height, .rw = w, .rh = h,
+            .samples = fr.samples > 1 ? fr.samples : 1, .load = load, .count = 1, .px = area};
+         mali_pixel_hist_add(&p->pixel_hist, &bucket);
+         p->pixel_passes++;
+         p->pixel_area += area;
+         p->pixel_fb += fb;
+         p->pixel_msaa += fr.samples > 1;
+         if (fr.has_colour) {
+            p->pixel_clear += fr.colour.clear;
+            p->pixel_dontcare += load == MALI_PIXEL_DONTCARE;
+            p->pixel_load += load == MALI_PIXEL_LOAD;
+         }
+         if (area > (uint64_t)p->pixel_big_w * p->pixel_big_h) {
+            p->pixel_big_w = w; p->pixel_big_h = h;
+         }
+         if (fb > (uint64_t)p->pixel_fb_w * p->pixel_fb_h) {
+            p->pixel_fb_w = fr.width; p->pixel_fb_h = fr.height;
+         }
+      }
       if (nall + n > capall) {
          capall = (nall + n) * 2;
          all = realloc(all, capall * sizeof *all);
@@ -1330,15 +2047,20 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       nall += n;
       counted++;
       free(cs);
+      PROF_END(concat, pt);
    }
+   pt = PROF_START();
    if (res == VK_SUCCESS && nall) {
       kb_wmb();
       int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
-      if (rc)
+      if (rc) {
+         if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: final submit_multi failed: %d\n", rc);
          res = VK_ERROR_DEVICE_LOST;
+      }
    } else if (res != VK_SUCCESS && counted) {
       /* frames of this command buffer were built (arena consumed) but never submitted: nothing to retire */
    }
    free(all);
+   PROF_END(submit, pt);
    return res;
 }
