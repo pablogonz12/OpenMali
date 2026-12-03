@@ -31,7 +31,7 @@ struct mali_fprof_fl {
 /* The steps of one present, as the software (MIT-SHM/PutImage) path runs them (mali_wsi.c): the acquire call, the
  * wait for the frame's submit fence, the device->CPU sync of the image, the copy of the whole image into the shm
  * segment, the X request + flush, and the whole vkQueuePresentKHR call around them. `present_ms` in the frame line is
- * only the *interval* between two presents (1/fps at steady state); these are the times inside the call. */
+ * only the *interval* between two presents (1/fps at steady state). Acquire takes place before the present call. */
 enum mali_fprof_wsi_step {
    MALI_FPROF_WSI_ACQUIRE = 0,
    MALI_FPROF_WSI_WAIT,
@@ -81,6 +81,8 @@ void mali_fprof_present(struct mali_fprof *p);
 void mali_fprof_wsi(struct mali_fprof *p, unsigned step, uint64_t ns);
 /* Start of a present: clears the per-step times of the last one. */
 void mali_fprof_wsi_begin(struct mali_fprof *p);
+/* Consume one presented image's acquire time and add it to this call's acquire slot. */
+void mali_fprof_wsi_take_acquire(struct mali_fprof *p, uint64_t *image_acquire_ns);
 /* GPU timestamp of "now", false if the backend has none. */
 bool mali_fprof_ticks(struct mali_device *dev, uint64_t *ticks);
 

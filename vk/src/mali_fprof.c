@@ -11,9 +11,9 @@
  *   gpu_ms      estimate of the frame's own GPU time from the GPU timestamp counter (kb_timeinfo, global, GPU clock),
  *               sampled when the CPU kicks the frame and when the CPU first sees the frame's retire counter move.
  *   present_ms  interval between two present-shaped submits (0 until a second one is seen). At a steady frame rate this
- *               is 1/fps by construction: it says *when* the presents happened, never how long one took. The time inside
- *               the call is wsi_us=acquire/wait/sync/copy/put/call (mali_fprof_wsi, mali_wsi.c), which is what a slow
- *               software present actually costs.
+ *               is 1/fps by construction: it says *when* the presents happened, never how long one took.
+ *   wsi_us      acquire/wait/sync/copy/put/call: acquisition of the presented images, followed by timings inside
+ *               vkQueuePresentKHR (mali_wsi.c).
  *   frame_ms    interval between two frame kicks (submit-to-submit): the wall clock the app runs at.
  *
  * The estimator (see also mali_fprof.h):
@@ -242,4 +242,14 @@ mali_fprof_wsi_begin(struct mali_fprof *p)
    memset(p->last_wsi_ns, 0, sizeof p->last_wsi_ns);
    if (p->nwsi != UINT64_MAX)
       p->nwsi++;
+}
+
+void
+mali_fprof_wsi_take_acquire(struct mali_fprof *p, uint64_t *image_acquire_ns)
+{
+   if (!p->on)
+      return;
+   const uint64_t ns = __atomic_exchange_n(image_acquire_ns, 0, __ATOMIC_RELAXED);
+   p->last_wsi_ns[MALI_FPROF_WSI_ACQUIRE] += ns;
+   p->sum_wsi_ns[MALI_FPROF_WSI_ACQUIRE] += ns;
 }

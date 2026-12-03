@@ -1237,6 +1237,16 @@ chain_wsi_device(struct mali_physical_device *pdev, VkSwapchainKHR swapchain)
    return sc && sc->wsi ? sc->wsi : &pdev->wsi;
 }
 
+/* The swapchain image as our object (NULL for a swapchain we do not know, or an image wsi did not create through us). */
+static struct mali_image *
+present_image(struct wsi_swapchain *chain, uint32_t image_index, struct wsi_image **wsi_out)
+{
+   struct wsi_image *wi = chain ? chain->get_wsi_image(chain, image_index) : NULL;
+   if (wsi_out)
+      *wsi_out = wi;
+   return wi && wi->image != VK_NULL_HANDLE ? mali_image_from_handle(wi->image) : NULL;
+}
+
 /* MALI_WSI_DEBUG=1: one line per acquire/present so a stall shows as an "enter" without its matching result
  * (the software present path copies the whole image and PutImage is fire-and-forget, so this is also the only way
  * to see how far a client got). Both are thin wrappers around the runtime's wsi entrypoints. */
@@ -1245,9 +1255,16 @@ mali_wsi_acquire_next_image2(VkDevice device, const VkAcquireNextImageInfoKHR *i
 {
    VK_FROM_HANDLE(mali_device, dev, device);
    struct mali_physical_device *pdev = mali_device_pdev(dev);
-   WSI_PROF_T0(t_acq);
+   const bool profile = mali_device_fprof(dev)->on;
+   const uint64_t t_acq = profile ? wsi_now_ns() : 0;
    VkResult r = wsi_common_acquire_next_image2(chain_wsi_device(pdev, info->swapchain), device, info, image_index);
-   WSI_PROF_STEP(dev, MALI_FPROF_WSI_ACQUIRE, t_acq);
+   if (profile && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
+      const uint64_t ns = wsi_now_ns() - t_acq;
+      VK_FROM_HANDLE(wsi_swapchain, sc, info->swapchain);
+      struct mali_image *mi = present_image(sc, *image_index, NULL);
+      if (mi)
+         __atomic_store_n(&mi->wsi_acquire_ns, ns, __ATOMIC_RELAXED);
+   }
    return r;
 }
 
@@ -1323,17 +1340,6 @@ mali_wsi_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t 
       fprintf(stderr, "mali_vk: wsi acquire #%llu -> %s image=%u\n", (unsigned long long)n,
               vk_Result_to_str(r), r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR ? *image_index : 0);
    return r;
-}
-
-/* The swapchain image of a VkPresentInfoKHR entry as our object (NULL for a swapchain we do not know, or an
- * image wsi did not create through us). Shared by the dump and the debug line so both name the same BO. */
-static struct mali_image *
-present_image(struct wsi_swapchain *chain, uint32_t image_index, struct wsi_image **wsi_out)
-{
-   struct wsi_image *wi = chain ? chain->get_wsi_image(chain, image_index) : NULL;
-   if (wsi_out)
-      *wsi_out = wi;
-   return wi && wi->image != VK_NULL_HANDLE ? mali_image_from_handle(wi->image) : NULL;
 }
 
 /* ---- MALI_WSI_DUMP / MALI_WSI_DEBUG: what the client presented, for every swapchain kind -------------------
@@ -1717,6 +1723,12 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
    if (!p->on)
       return mali_wsi_queue_present_body(queue, info);
    mali_fprof_wsi_begin(p);
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
+      struct mali_image *mi = present_image(sc, info->pImageIndices[i], NULL);
+      if (mi)
+         mali_fprof_wsi_take_acquire(p, &mi->wsi_acquire_ns);
+   }
    const uint64_t t0 = wsi_now_ns();
    VkResult r = mali_wsi_queue_present_body(queue, info);
    mali_fprof_wsi(p, MALI_FPROF_WSI_CALL, wsi_now_ns() - t0);
