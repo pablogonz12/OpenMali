@@ -22,6 +22,14 @@ timeout 60 "$OUT/t_vk_xcb" --expect-name Mali >"$W/xcb.log" 2>&1; echo \$? >"$W/
 # before an X11 surface exists).
 export MALI_WSI_FORCE_NO_DRI3=1 MALI_WSI_DEBUG=1
 timeout 60 "$OUT/t_vk_xcb" --expect-name Mali >"$W/nodri3.log" 2>&1; echo \$? >"$W/nodri3.rc"
+# Chromium may ask about a non-root ARGB visual before any surface exists.
+# Separate processes prevent the root query from caching the software decision.
+for visual in root argb; do
+   opt=--pres-support
+   [ "\$visual" = argb ] && opt=--pres-support-argb
+   MALI_WSI=hw timeout 15 "$OUT/t_vk_xcb" --direct "$OUT/libvulkan_mali.so" "\$opt" >"$W/visual-\$visual.log" 2>&1
+   echo \$? >"$W/visual-\$visual.rc"
+done
 unset MALI_WSI_FORCE_NO_DRI3
 # X11 swapchain at the sizes Steam and glxgears use, on the dma-buf-first path. This Xwayland advertises DRI3 and
 # Present but cannot import our images (its DRI3 pixmap_from_buffer of our dma-buf fails), which is the phones' case
@@ -71,6 +79,22 @@ grep -q "x11 present: shm=1 putimage=0" "$W/nodri3.log" || { echo "FAIL: MIT-SHM
 # default. Device runs cover the segment with real frames.
 echo "present modes: 0(IMMEDIATE) 1 2 3; present: shm=1 by default, putimage with MALI_WSI=xput; VK_SUCCESS"
 echo "no-dri3: OK"
+for visual in root argb; do
+   vrc=$(cat "$W/visual-$visual.rc" 2>/dev/null || echo missing)
+   vlog="$W/visual-$visual.log"
+   if [ "$visual" = argb ] && [ "$vrc" = 77 ] && grep -qx 'skipped: no non-root ARGB32 X11 visual' "$vlog"; then
+      echo "skip: X server has no non-root ARGB32 visual"
+      continue
+   fi
+   [ "$vrc" = 0 ] && grep -q 'before any surface: TRUE' "$vlog" &&
+      grep -q 'software (PutImage) present path (server has no DRI3)' "$vlog" ||
+      { echo "FAIL: $visual visual pre-surface presentation support (rc=$vrc)"; cat "$vlog"; exit 1; }
+   if [ "$visual" = argb ]; then
+      grep -q 'ARGB32 visual 0x' "$vlog" ||
+         { echo "FAIL: ARGB32 visual was not selected"; cat "$vlog"; exit 1; }
+   fi
+   grep 'before any surface: TRUE' "$vlog"
+done
 # dma-buf-first X11 swapchain: every size creates, through the software retry, and says so once per chain.
 for size in 32x32 800x600 33x17 1x1; do
    rc=$(cat "$W/size-$size.rc")
