@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -112,6 +113,8 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
    const struct mali_backend_ops *be = mali_device_pdev(dev)->backend;
 
    for (;;) {
+      if (vk_device_is_lost(vk) || be->device_lost(dev->kdev))
+         return VK_ERROR_DEVICE_LOST;
       pthread_mutex_lock(&dev->sync_lock);
       if (s->signaled && s->fd < 0) {
          pthread_mutex_unlock(&dev->sync_lock);
@@ -127,29 +130,37 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
             pthread_mutex_unlock(&dev->sync_lock);
             return VK_TIMEOUT;
          }
-         if (abs_timeout_ns == UINT64_MAX) {
-            pthread_cond_wait(&dev->sync_cv, &dev->sync_lock);
-         } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + left;
-            ts.tv_sec = t / 1000000000ull;
-            ts.tv_nsec = t % 1000000000ull;
-            pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
-         }
+          struct timespec ts;
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          uint64_t slice = left > 100000000ull ? 100000000ull : left;
+          uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + slice;
+          ts.tv_sec = t / 1000000000ull;
+          ts.tv_nsec = t % 1000000000ull;
+          pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
          pthread_mutex_unlock(&dev->sync_lock);
          continue;
       }
       pthread_mutex_unlock(&dev->sync_lock);
       if (fd < 0)
          return vk_error(vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (left == 0) {
+         /* A poll (vkGetFenceStatus, vkWaitForFences/AcquireNextImage with timeout 0): a pending fence answers at once from the fd and
+          * never queues behind another thread's blocking wait in the backend (kbase serialises those in 20 ms slices). */
+         struct pollfd pf = {fd, POLLIN, 0};
+         if (poll(&pf, 1, 0) == 0) {
+            close(fd);
+            return VK_TIMEOUT;
+         }
+      }
 
       /* Slices of 100 ms so that a reset/move/destroy on another thread and a device loss are noticed. */
-      uint64_t ms = left / 1000000ull;
+       uint64_t ms = left / 1000000ull + (left % 1000000ull != 0); /* round up without overflowing UINT64_MAX */
       int slice = ms > 100 ? 100 : (int)ms;
       int r = be->fence_wait(dev->kdev, fd, slice);
       close(fd);
-      if (r == 0)
+       if (r == 0 && (vk_device_is_lost(vk) || be->device_lost(dev->kdev)))
+          return VK_ERROR_DEVICE_LOST;
+       if (r == 0)
          return VK_SUCCESS;
       if (r == -EIO)
          return vk_device_set_lost(vk, "GPU fault while waiting on a fence");
@@ -194,6 +205,26 @@ mali_sync_export_sync_file(struct vk_device *vk, struct vk_sync *sync, int *sync
    int d = -1;
 
    pthread_mutex_lock(&dev->sync_lock);
+   if (vk_device_is_lost(vk) || mali_device_pdev(dev)->backend->device_lost(dev->kdev)) {
+      pthread_mutex_unlock(&dev->sync_lock);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   /* The signal operation may still be queued behind the runtime's submit thread: fd < 0 and not signalled means
+    * "submitted but not yet handed to the driver" (a signal op that was never submitted is invalid usage, and the
+    * driver cannot tell the two apart), not "already signalled". Exporting -1 then would let the compositor sample a
+    * half-drawn buffer. Wait for the submission with no fixed deadline (dependencies may legitimately take long);
+    * the predicate is rechecked under the lock on every wake and only device loss ends the wait early. */
+   while (s->fd < 0 && !s->signaled) {
+      if (vk_device_is_lost(vk) || mali_device_pdev(dev)->backend->device_lost(dev->kdev)) {
+         pthread_mutex_unlock(&dev->sync_lock);
+         return VK_ERROR_DEVICE_LOST;
+      }
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts); /* sync_cv is a CLOCK_MONOTONIC condvar (mali_queue.c) */
+      ts.tv_nsec += 100 * 1000 * 1000;
+      if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+      pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
+   }
    if (s->fd >= 0) {
       d = fcntl(s->fd, F_DUPFD_CLOEXEC, 3);
       if (d < 0) {
