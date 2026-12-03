@@ -836,7 +836,9 @@ main(int argc, char **argv)
    REQ(fifo, "FIFO present mode missing");
    printf("format %d, %u present modes\n", (int)fmt.format, nm);
 
-   const char *dexts[] = {"VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait"};
+   const bool multi_fail = getenv("MALI_TEST_MULTI_SHM_FAIL") != NULL;
+   const char *dexts[] = {"VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait",
+                          "VK_EXT_swapchain_maintenance1"};
    float prio = 1.0f;
    /* --draw: the dynamic-rendering path (core 1.3 here, same as the zink/HL2 command streams). */
    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -848,14 +850,19 @@ main(int argc, char **argv)
    VkPhysicalDevicePresentIdFeaturesKHR pif = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
                                                .pNext = &pwf, .presentId = present_ids ? VK_TRUE : VK_FALSE};
    if (present_ids) f13.pNext = &pif;
+   VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT sm1 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+      .swapchainMaintenance1 = VK_TRUE};
+   const char *multi_exts[] = {"VK_KHR_swapchain", "VK_EXT_swapchain_maintenance1"};
+   if (multi_fail) f13.pNext = &sm1;
    VkDevice dev;
    CK(CreateDevice(pd, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13,
                                              .queueCreateInfoCount = 1,
                                              .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
                                                 .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                                 .queueFamilyIndex = fam, .queueCount = 1, .pQueuePriorities = &prio},
-                                             .enabledExtensionCount = present_ids ? 3 : 1,
-                                             .ppEnabledExtensionNames = dexts}, NULL, &dev));
+                                              .enabledExtensionCount = multi_fail ? 2 : present_ids ? 3 : 1,
+                                              .ppEnabledExtensionNames = multi_fail ? multi_exts : dexts}, NULL, &dev));
 #define DPFN(n) PFN_vk##n n = (PFN_vk##n)GetDeviceProcAddr(dev, "vk" #n)
    DPFN(GetDeviceQueue); DPFN(CreateSwapchainKHR); DPFN(GetSwapchainImagesKHR); DPFN(AcquireNextImageKHR);
    DPFN(QueuePresentKHR); DPFN(WaitForPresentKHR); DPFN(DestroySwapchainKHR); DPFN(CreateCommandPool); DPFN(AllocateCommandBuffers);
@@ -897,6 +904,74 @@ main(int argc, char **argv)
    if (ni > 16) ni = 16;
    CK(GetSwapchainImagesKHR(dev, sc, &ni, imgs));
    printf("swapchain: %u images %ux%u\n", ni, ext.width, ext.height);
+
+   if (multi_fail) {
+      xcb_window_t win2 = xcb_generate_id(c);
+      xcb_create_window(c, XCB_COPY_FROM_PARENT, win2, s->root, 0, 0, win_w, win_h, 0,
+                        XCB_WINDOW_CLASS_INPUT_OUTPUT, s->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
+      xcb_map_window(c, win2);
+      xcb_flush(c);
+      VkSurfaceKHR surf2;
+      CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+                                                               .connection = c, .window = win2}, NULL, &surf2));
+      VkSwapchainKHR chains[2] = {sc, VK_NULL_HANDLE};
+      CK(CreateSwapchainKHR(dev, &(VkSwapchainCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+         .surface = surf2, .minImageCount = want, .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
+         .imageExtent = ext, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+         .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE}, NULL, &chains[1]));
+      VkFence acquire[2], present[2];
+      uint32_t indices[2];
+      VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      for (unsigned i = 0; i < 2; i++) {
+         CK(CreateFence(dev, &fci, NULL, &acquire[i]));
+         CK(CreateFence(dev, &fci, NULL, &present[i]));
+         CK(AcquireNextImageKHR(dev, chains[i], UINT64_MAX, VK_NULL_HANDLE, acquire[i], &indices[i]));
+      }
+      CK(WaitForFences(dev, 2, acquire, VK_TRUE, UINT64_MAX));
+      VkCommandPool pool;
+      VkCommandBuffer cb;
+      CK(CreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .queueFamilyIndex = fam}, NULL, &pool));
+      CK(AllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1}, &cb));
+      CK(BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+      for (unsigned i = 0; i < 2; i++) {
+         VkImage images[16]; uint32_t count = 16;
+         CK(GetSwapchainImagesKHR(dev, chains[i], &count, images));
+         CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+            0, NULL, 0, NULL, 1, &(VkImageMemoryBarrier){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = images[indices[i]], .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                  .levelCount = 1, .layerCount = 1}});
+      }
+      CK(EndCommandBuffer(cb));
+      CK(QueueSubmit(q, 1, &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1, .pCommandBuffers = &cb}, VK_NULL_HANDLE));
+      CK(QueueWaitIdle(q));
+      VkSwapchainPresentFenceInfoEXT pf = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+                                           .swapchainCount = 2, .pFences = present};
+      VkResult results[2] = {VK_NOT_READY, VK_NOT_READY};
+      setenv("MALI_FAKE_HOST_TOUCH_FAIL", "2", 1);
+      r = QueuePresentKHR(q, &(VkPresentInfoKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &pf,
+         .swapchainCount = 2, .pSwapchains = chains, .pImageIndices = indices, .pResults = results});
+      printf("multi result=%d per=%d,%d\n", (int)r, (int)results[0], (int)results[1]);
+      int ok = r == VK_ERROR_DEVICE_LOST && results[0] == VK_SUCCESS && results[1] == VK_ERROR_DEVICE_LOST;
+      for (unsigned i = 0; i < 2; i++) {
+         DestroyFence(dev, acquire[i], NULL);
+         DestroyFence(dev, present[i], NULL);
+         DestroySwapchainKHR(dev, chains[i], NULL);
+      }
+      DestroyCommandPool(dev, pool, NULL);
+      DestroyDevice(dev, NULL);
+      DestroySurfaceKHR(inst, surf2, NULL);
+      DestroySurfaceKHR(inst, surf, NULL);
+      DestroyInstance(inst, NULL);
+      xcb_disconnect(c);
+      return ok ? 0 : 1;
+   }
 
    /* Draw modes: one 2D colour view per swapchain image + quad.vert (full-screen quad from gl_VertexIndex, push constant
     * s = (1,1,0,0) so uv = q) with a per-mode fragment shader. --textured adds a 2x2 magenta texture + sampler,
@@ -1192,12 +1267,14 @@ main(int argc, char **argv)
       const uint64_t pid = (uint64_t)f + 1;
       VkPresentIdKHR pids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = NULL, .swapchainCount = 1,
                              .pPresentIds = &pid};
+      if (f == 0 && getenv("MALI_TEST_WSI_TOUCH_FAIL"))
+         setenv("MALI_FAKE_HOST_TOUCH_FAIL", "1", 1);
       r = QueuePresentKHR(q, &(VkPresentInfoKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                                                  .pNext = present_ids ? (void *)&pids : NULL,
                                                  .waitSemaphoreCount = 1,
                                                  .pWaitSemaphores = &done[idx], .swapchainCount = 1, .pSwapchains = &sc,
                                                  .pImageIndices = &idx, .pResults = &pres});
-      if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "FAIL present frame %d = %d\n", f, (int)r); return 1; }
+      if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "FAIL present frame %d = %d per-result=%d\n", f, (int)r, (int)pres); return 1; }
       REQ(pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR, "per-swapchain present result");
       if (present_ids) {
          /* The id above has to be tracked by whatever presented the frame. A shortcut that copies the image and

@@ -74,7 +74,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchai
 struct mali_x11_shm;
 static void mali_x11_shm_destroy(VkSwapchainKHR sc);
 static struct mali_x11_shm *mali_x11_shm_find(VkSwapchainKHR sc);
-static bool mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index, bool *gated);
+static int mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index, bool *gated);
 static void mali_x11_shm_drain(struct mali_x11_shm *st, bool force);
 
 #define MALI_DRM_FORMAT_MOD_LINEAR 0ull
@@ -997,19 +997,20 @@ static void mali_x11_shm_create(VkSwapchainKHR sc, VkIcdSurfaceBase *surface, st
  * below can read memory the GPU has not written yet: the client only waits its fence after presenting, and a
  * semaphore wait at present cannot stand in for it (see driver-xcb.md: vk_sync_wait on the present semaphore
  * blocks on an object only our submit path fills, and times out). */
-static void
+static bool
 present_image_cpu_sync(struct mali_device *dev, struct mali_image *mi, uint32_t image_index)
 {
    if (!dev || !mi || !mi->mem)
-      return;
+      return true;
    const struct mali_backend_ops *be = mali_device_pdev(dev)->backend;
-   if (be->bo_host_touch)
-      be->bo_host_touch(dev->kdev, &mi->mem->bo);   /* a mapped BO: the next sync must cover it */
+   if (be->bo_host_touch && be->bo_host_touch(dev->kdev, &mi->mem->bo))
+      return false;
    if (be->bo_cache)
       be->bo_cache(dev->kdev, &mi->mem->bo, 0, mi->mem->bo.size, true);
    if (mali_wsi_debug())
       fprintf(stderr, "mali_vk: wsi present: image %u BO 0x%llx synced device->CPU before the copy\n",
               image_index, (unsigned long long)mi->va);
+   return true;
 }
 
 /* The copy must not read the image before the submission that wrote it has retired. There is no CPU-visible
@@ -1138,7 +1139,8 @@ mali_x11_shm_wait_gate(struct mali_x11_shm *st, uint64_t timeout_ns)
 
 /* Present one image through the shared segment. Returns false when the image cannot be copied (no CPU map), in
  * which case the caller falls back to wsi's PutImage present. */
-static bool
+/* 1: presented, 0: unavailable (fall back), -1: unsafe to read. */
+static int
 mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index, bool *gated)
 {
    if (gated)
@@ -1158,7 +1160,8 @@ mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint3
       return false;
    if (!present_wait_submit_fence(dev, image_index))
       return false;
-   present_image_cpu_sync(dev, mali_image_from_handle(img->image), image_index);
+   if (!present_image_cpu_sync(dev, mali_image_from_handle(img->image), image_index))
+      return -1;
    memcpy((uint8_t *)st->addr + off, img->cpu_map, (size_t)st->stride * st->height);
    /* total_width is the *segment* pitch (the server reads rows of that width); src width/height are the image. */
    const uint16_t total_w = (uint16_t)(st->stride / 4);
@@ -1577,11 +1580,12 @@ mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint
    if (!why[0]) {
       /* The GPU wrote this BO: invalidate the CPU's view before reading it, exactly as the shm copy does. */
       const struct mali_backend_ops *be = dev ? mali_device_pdev(dev)->backend : NULL;
-      if (be && be->bo_host_touch)
-         be->bo_host_touch(dev->kdev, &mi->mem->bo);
-      if (be && be->bo_cache)
+      if (be && be->bo_host_touch && be->bo_host_touch(dev->kdev, &mi->mem->bo))
+         snprintf(why, sizeof why, "CPU reader synchronization failed");
+      if (!why[0] && be && be->bo_cache)
          be->bo_cache(dev->kdev, &mi->mem->bo, 0, mi->mem->bo.size, true);
-
+   }
+   if (!why[0]) {
       snprintf(path, sizeof path, "%s-%s-%d-sc%d-%llu.ppm", prefix, mali_wsi_comm(), (int)getpid(),
                info ? info->slot : 0, (unsigned long long)frame);
       row = malloc((size_t)w * 3);
@@ -1674,6 +1678,27 @@ mali_wsi_debug_present(struct mali_device *dev, struct wsi_swapchain *chain, uin
    (void)dev; (void)wi;
 }
 
+/* Signal only the successfully copied prefix, after the application's waits
+ * and each copy. The server retains our SHM segment, not client resources. */
+static void
+mali_wsi_shm_signal_fences(struct mali_device *dev, const VkPresentInfoKHR *info, uint32_t completed)
+{
+   const VkSwapchainPresentFenceInfoEXT *pf =
+      vk_find_struct_const(info->pNext, SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
+   if (!pf || !pf->pFences)
+      return;
+   for (uint32_t i = 0; i < completed && i < pf->swapchainCount; i++) {
+      if (pf->pFences[i] == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(vk_fence, f, pf->pFences[i]);
+      if (f) {
+         VkResult sr = vk_sync_signal(&dev->vk, vk_fence_get_active_sync(f), 0);
+         if (mali_wsi_debug())
+            fprintf(stderr, "mali_vk: wsi shm present fence index %u -> %d\n", i, (int)sr);
+      }
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
 {
@@ -1733,14 +1758,23 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
          const uint32_t idx = info->pImageIndices[i];
          bool gated = false;
-         const bool shm = sc && mali_x11_shm_find(info->pSwapchains[i]) &&
-                          mali_x11_shm_present(dev, sc, idx, &gated);
+         const int shm = sc && mali_x11_shm_find(info->pSwapchains[i]) ?
+                         mali_x11_shm_present(dev, sc, idx, &gated) : 0;
+         if (shm < 0) {
+            mali_wsi_shm_signal_fences(dev, info, i);
+            if (info->pResults)
+               for (uint32_t j = i; j < info->swapchainCount; j++)
+                  info->pResults[j] = VK_ERROR_DEVICE_LOST;
+            return vk_device_set_lost(&dev->vk, "failed to synchronize present image CPU reader");
+         }
          if (mali_wsi_debug() && sc)
             mali_wsi_debug_present(dev, sc, idx, shm ? (gated ? "shm+gated" : "shm") : "dma-buf", VK_SUCCESS);
          if (!shm) {
             all_shm = false;
             break;
          }
+         if (info->pResults)
+            info->pResults[i] = VK_SUCCESS;
          if (gated)
             continue;   /* released by mali_x11_shm_drain() once the server has read the region (design-shm.md A) */
          struct wsi_image *img = sc->get_wsi_image(sc, idx);
@@ -1758,19 +1792,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
           * is queued here, so signal them here too (#325). Without it a client that waits a present fence (the
           * pattern t_wsi_maint.c:453 checks) times out on the X11 shm path. Signalled exactly once: this is the only
           * place in the driver that touches SWAPCHAIN_PRESENT_FENCE_INFO_EXT. */
-         const VkSwapchainPresentFenceInfoEXT *pf =
-            vk_find_struct_const(info->pNext, SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
-         if (pf && pf->pFences) {
-            for (uint32_t i = 0; i < info->swapchainCount && i < pf->swapchainCount; i++) {
-               if (pf->pFences[i] == VK_NULL_HANDLE)
-                  continue;
-               VK_FROM_HANDLE(vk_fence, f, pf->pFences[i]);
-               if (f) {
-                  VkResult sr = vk_sync_signal(&dev->vk, vk_fence_get_active_sync(f), 0);
-                  (void)sr;   /* a lost device is reported by the next wait, not by present */
-               }
-            }
-         }
+         mali_wsi_shm_signal_fences(dev, info, info->swapchainCount);
          if (mali_wsi_debug()) {
             static int shm_logged;
             if (!shm_logged) {
@@ -1819,7 +1841,12 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
                     (unsigned long long)n, info->pImageIndices[i]);
          return VK_ERROR_DEVICE_LOST;
       }
-      present_image_cpu_sync(dev, mi, info->pImageIndices[i]);
+      if (!present_image_cpu_sync(dev, mi, info->pImageIndices[i])) {
+         if (info->pResults)
+            for (uint32_t j = 0; j < info->swapchainCount; j++)
+               info->pResults[j] = VK_ERROR_DEVICE_LOST;
+         return vk_device_set_lost(&dev->vk, "failed to synchronize present image CPU reader");
+      }
    }
    /* The instance a present runs on comes from the swapchains it presents, not from the device-wide pointer: another
     * thread's X11 surface query points that at the software instance for one call, and the generic entrypoint would

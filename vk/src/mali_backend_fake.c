@@ -82,6 +82,7 @@ struct mali_kdev {
    unsigned long cs_submits, cs_instr;
    uint64_t next_va;
    bool lost;
+   unsigned long host_touches;
    /* Offline checking (MALI_FAKE_DUMP=path|-): BO registry + decoded-stream dump, see tests/golden.py */
    struct fake_bo *bos;
    unsigned nbos, capbos, id, kicks;
@@ -94,6 +95,18 @@ struct mali_kdev {
    pthread_t slow_thr;
    bool slow_started, slow_stop;
 };
+
+/* Test-only failure injection for WSI CPU readers, isolated per fake device. */
+static int
+fake_bo_host_touch(struct mali_kdev *k, struct mali_bo *bo)
+{
+   (void)bo;
+   const char *s = getenv("MALI_FAKE_HOST_TOUCH_FAIL");
+   if (!s)
+      return 0;
+   unsigned long n = __atomic_add_fetch(&k->host_touches, 1, __ATOMIC_RELAXED);
+   return strtoul(s, NULL, 10) == n ? -EIO : 0;
+}
 
 struct slow_ev {
    struct slow_ev *next;
@@ -666,6 +679,7 @@ const struct mali_backend_ops mali_backend_fake = {
    .bo_alloc = fake_bo_alloc,
    .bo_import = fake_bo_import,
    .bo_free = fake_bo_free,
+   .bo_host_touch = fake_bo_host_touch,
    .bo_cache = fake_bo_cache,
    .bo_export = fake_bo_export,
    .va_cpu = fake_va_cpu,
