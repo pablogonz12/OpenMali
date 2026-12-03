@@ -265,16 +265,16 @@ test_pool_limits(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
-/* Model the captured Fox material: a 96-byte UBO at binding 9, array
- * element 3, relocated between frames in a 64-MiB ring. The size/address
- * words must follow the new template write, without touching neighbours.
- * This is a byte-level host check, not execution or material-colour proof. */
+/* Relocate a synthetic 96-byte UBO in a ring and check every array slot. */
 static void
-test_fox_ubo_template(unsigned arch)
+test_ubo_template_relocation(unsigned arch)
 {
-   printf("Fox UBO template ring, v%u\n", arch);
+   printf("UBO template relocation, v%u\n", arch);
+   /* Public UBO limits from mali_physical_device.c. */
+   enum { ubo_offset_alignment = 256, max_ubo_range = 16 * 1024 };
+   const VkDeviceSize ring_size = 64u * 1024 * 1024;
    const uint64_t saved_size = g_buf_size;
-   g_buf_size = 64u * 1024 * 1024;
+   g_buf_size = ring_size;
    VkDescriptorSetLayoutBinding b = {
       .binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
       .descriptorCount = 5, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -283,7 +283,7 @@ test_fox_ubo_template(unsigned arch)
    VkDescriptorPool pool = mk_pool(arch, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5, 0);
    VkDescriptorSet hs;
    if (alloc_n(pool, 1, l, &hs) != VK_SUCCESS) {
-      CHECK(0, "Fox set allocation");
+      CHECK(0, "relocation set allocation");
       mali_destroy_descriptor_pool(&g_dev, pool, NULL);
       vk_descriptor_set_layout_unref(&g_dev, &l->vk);
       g_buf_size = saved_size;
@@ -292,7 +292,7 @@ test_fox_ubo_template(unsigned arch)
    struct mali_dset *set = mali_dset_from_handle(hs);
    VkDescriptorBufferInfo initial[5];
    for (unsigned j = 0; j < 5; j++)
-      initial[j] = (VkDescriptorBufferInfo){ (VkBuffer)1, 256u * (j + 1), 96 };
+      initial[j] = (VkDescriptorBufferInfo){ (VkBuffer)1, ubo_offset_alignment * (j + 1), 96 };
    VkWriteDescriptorSet w = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = hs,
       .dstBinding = 9, .descriptorCount = 5,
@@ -301,21 +301,19 @@ test_fox_ubo_template(unsigned arch)
    mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
    struct vk_descriptor_update_template *tp = calloc(1, sizeof *tp + sizeof(struct vk_descriptor_template_entry));
    if (!tp) {
-      CHECK(0, "Fox template allocation");
+      CHECK(0, "relocation template allocation");
    } else {
       tp->entry_count = 1;
       tp->entries[0] = (struct vk_descriptor_template_entry){
          VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 9, 3, 1, 0, 0,
       };
       const VkDescriptorBufferInfo updates[] = {
-         { (VkBuffer)1, 1196032, 96 },
-         { (VkBuffer)1, 274496, 96 },
-         { (VkBuffer)1, 98368, 96 },
-         /* White-box only: exercise 32-bit size encoding for the proposed
-          * 64-KiB limit, not the current 16-KiB public Vulkan limit. */
-         { (VkBuffer)1, 1196032, 65536 },
-         { (VkBuffer)1, 64u * 1024 * 1024 - 65536, VK_WHOLE_SIZE },
-         { (VkBuffer)1, 1196032, 96 },
+         { (VkBuffer)1, 16 * ubo_offset_alignment, 96 },
+         { (VkBuffer)1, 64 * ubo_offset_alignment, 96 },
+         { (VkBuffer)1, 32 * ubo_offset_alignment, 96 },
+         { (VkBuffer)1, 16 * ubo_offset_alignment, max_ubo_range },
+         { (VkBuffer)1, ring_size - max_ubo_range, VK_WHOLE_SIZE },
+         { (VkBuffer)1, 16 * ubo_offset_alignment, 96 },
       };
       for (unsigned i = 0; i < sizeof updates / sizeof updates[0]; i++) {
          mali_dset_update_template(set, tp, &updates[i]);
@@ -325,7 +323,7 @@ test_fox_ubo_template(unsigned arch)
             uint32_t expected[8];
             kb_draw_buffer(expected, g_buf_va + bi->offset, range);
             CHECK(!memcmp(set->cpu + (l->b[9].slot + j) * MALI_DESC_SLOT_SIZE, expected, sizeof expected),
-                  "Fox template step %u element %u: address/range or neighbour changed", i, j);
+                  "relocation step %u element %u: unexpected address or range", i, j);
          }
       }
       free(tp);
@@ -333,6 +331,20 @@ test_fox_ubo_template(unsigned arch)
    mali_destroy_descriptor_pool(&g_dev, pool, NULL);
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
    g_buf_size = saved_size;
+}
+
+/* The internal buffer encoder stores sizes wider than the public UBO limit. */
+static void
+test_buffer_encoder_64k(unsigned arch)
+{
+   printf("64 KiB buffer encoding, v%u\n", arch);
+   const uint64_t va = 0x100004000ull;
+   const uint32_t size = 64u * 1024;
+   struct mali_hw_desc packed;
+   uint32_t expected[8];
+   mali_pack_buffer(arch, &packed, va, size);
+   kb_draw_buffer(expected, va, size);
+   CHECK(!memcmp(&packed, expected, sizeof expected), "64 KiB buffer descriptor differs from libkbase");
 }
 
 /* Consecutive updates must skip unused binding numbers. Distinct
@@ -802,8 +814,12 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
-   for (unsigned arch = 10; arch <= 13; arch++)
-      if (arch != 12) { test_fox_ubo_template(arch); test_sparse_ubo_write(arch); }
+   const unsigned desc_arches[] = {10, 11, 13};
+   for (unsigned i = 0; i < sizeof desc_arches / sizeof desc_arches[0]; i++) {
+      test_ubo_template_relocation(desc_arches[i]);
+      test_buffer_encoder_64k(desc_arches[i]);
+      test_sparse_ubo_write(desc_arches[i]);
+   }
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
       test_write_copy(a);
