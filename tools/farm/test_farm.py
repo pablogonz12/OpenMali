@@ -606,12 +606,18 @@ class T(unittest.TestCase):
         self.assertEqual(self.farm("wait", j1)[1], "pass")                     # a single job keeps the one-word output
 
     def test_clean_pass_and_smoke_fail(self):
+        self.fixture_repo()
         self.attach("dev-a", "dev-b")
-        _, j1, _ = self.farm("submit", "HEAD", "--suite", "daily", "--need", "v11")
-        _, j2, _ = self.farm("submit", "HEAD", "--suite", "smoke", "--need", "v13", "--env", "FAKE_FAIL=1")
+        rc, j1, err = self.farm("submit", "HEAD", "--suite", "daily", "--need", "v11")
+        self.assertEqual(rc, 0, err)
+        rc, j2, err = self.farm("submit", "HEAD", "--suite", "smoke", "--need", "v13", "--env", "FAKE_FAIL=1")
+        self.assertEqual(rc, 0, err)
         self.farmd()
         self.assertEqual(self.farm("wait", j1)[1], "pass")
         self.assertEqual(self.farm("wait", j2)[1], "fail")
+        run = L.read_json(L.run_path(j1, "v11"))
+        self.assertIsInstance(run["started"], str)                           # the ISO start time, not the worker's took-the-part marker
+        self.assertTrue(run["started"].startswith(time.strftime("%Y-")), run["started"])
 
     def test_lock_busy_keeps_pending(self):
         self.attach("dev-a")
@@ -1490,7 +1496,7 @@ class T(unittest.TestCase):
         new = dict(mk("new", "z", seq=5), parts={"v11": {"state": "pending"}})
         got = self._sup(new, [old, bench, cases, env, only, other_repo, newer], lambda o, n: True)
         self.assertEqual(got, [("o", "a", ["v11"])])                                                    # only the class the new job covers
-        self.assertEqual(old["parts"]["v13"]["state"], "pending")
+        self.assertEqual({c: p["state"] for c, p in L.find_job("o")["parts"].items()}, {"v11": "cancelled", "v13": "pending"})
         self.assertEqual(self._sup(dict(new, suite="cases"), [mk("o2", "a", suite="cases")], lambda o, n: True), [])
         self.assertEqual(self._sup(new, [mk("o3", "a")], lambda o, n: False), [])           # not an ancestor: another branch
 
@@ -2614,6 +2620,141 @@ class Bench2Rank(unittest.TestCase):
 
 SMOKE_OUT = "\n".join(['{"test":"t_vk_draw","rc":0,"fail_lines":0,"pass_lines":3}', '{"test":"t_vk_compute","rc":0,"fail_lines":0,"pass_lines":1}',
                       '{"test":"t_vk_meta","rc":0,"fail_lines":0,"pass_lines":1}', '{"test":"summary","ok":true}'])
+
+class Review(T):
+    """Job update and restart regressions using the existing fake farm fixtures."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_repo()
+
+    def load_script(self, name):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader(name + "_review", self.root + "/" + name)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+
+    def load_farm(self):
+        return self.load_script("farmd").Farm(True, True, 1)
+
+    def submit_v11(self):
+        rc, jid, err = self.farm("submit", "HEAD", "--suite", "smoke", "--need", "v11", "--rerun", "--allow-stale")
+        self.assertEqual(rc, 0, err)
+        return jid
+
+    def test_h1_tick_never_resets_a_part_that_finished_after_the_snapshot(self):
+        jid = self.submit_v11()
+        self.attach("dev-a")
+        f = self.load_farm()
+        L.update_job(jid, lambda x: x["parts"]["v11"].update(state="running", device="dev-a"))   # farmd restarted mid-run: no thread
+
+        def finish_after_snapshot(jobs):
+            self.assertEqual(jobs[0]["parts"]["v11"]["state"], "running")
+            L.update_job(jid, lambda x: x["parts"]["v11"].update(state="done", verdict="pass"))
+
+        f.auto_bisect = finish_after_snapshot
+        f.tick()
+        p = L.find_job(jid)["parts"]["v11"]
+        self.assertEqual((p["state"], p.get("verdict")), ("done", "pass"))
+
+    def test_h1_a_really_orphaned_running_part_is_still_requeued(self):
+        jid = self.submit_v11()
+        f = self.load_farm()
+        L.update_job(jid, lambda x: x["parts"]["v11"].update(state="running", device="dev-a"))
+        f.tick()                                                # dev-a is not attached: it is reset and stays pending
+        self.assertEqual(L.find_job(jid)["parts"]["v11"]["state"], "pending")
+
+    def test_h2_hold_stuck_in_ending_is_closed_on_restart(self):
+        self.attach("dev-a")
+        h = H.new_hold("dev-a", 60)
+        rec = L.read_json(H.path(h["id"]))
+        rec["state"] = "ending"
+        L.write_json(H.path(h["id"]), rec)
+        f = self.load_farm()
+        f.tick()
+        rec = L.read_json(H.path(h["id"]))
+        self.assertEqual((rec["state"], rec["reason"]), ("done", "farmd restarted"))
+        self.assertIn("dev-a", f.restore_pending)
+
+    def test_h3_cli_and_farmd_updates_of_one_job_never_lose_each_other(self):
+        jid = self.submit_v11()
+        f = self.load_farm()
+        n = 60
+
+        def bump():
+            for _ in range(n):
+                f.upd(jid, lambda x: x["parts"]["v11"].update(attempts=x["parts"]["v11"]["attempts"] + 1))
+        t = threading.Thread(target=bump)
+        t.start()
+        procs = [subprocess.Popen([sys.executable, self.root + "/farm", "prio", jid, str(i)], env=self.env, stdout=subprocess.DEVNULL) for i in range(1, 9)]
+        for p in procs:
+            self.assertEqual(p.wait(), 0)
+        t.join()
+        j = L.find_job(jid)
+        self.assertEqual(j["parts"]["v11"]["attempts"], n)      # no farmd increment was overwritten by a stale CLI write
+        self.assertIn(j["prio"], range(1, 9))
+
+    def test_h3_cancel_does_not_revert_a_part_farmd_just_finished(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        jid = self.submit_v11()
+        cli = self.load_script("farm")
+        original_find = L.find_job
+
+        def finish_after_read(job_id):
+            snapshot = original_find(job_id)
+            L.update_job(jid, lambda x: x["parts"]["v11"].update(state="done", verdict="pass"))
+            return snapshot
+
+        with patch.object(L, "find_job", side_effect=finish_after_read), redirect_stdout(StringIO()) as output:
+            cli.cmd_cancel(SimpleNamespace(job=[jid], running=False))
+        self.assertIn("untouched", output.getvalue())
+        self.assertEqual(L.find_job(jid)["parts"]["v11"]["state"], "done")
+
+    def test_h3_same_second_submits_get_distinct_job_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        ready = threading.Barrier(5)
+
+        def submit(_):
+            ready.wait(timeout=5)
+            return L.new_job("r", "a" * 40, False, "smoke", ["v11"], "", "repo")["id"]
+
+        with patch.object(L.time, "strftime", return_value="20261118-213120"), ThreadPoolExecutor(max_workers=5) as pool:
+            ids = set(pool.map(submit, range(5)))
+        self.assertEqual(len(ids), 5)
+        self.assertEqual({j["id"] for j in L.list_jobs()}, ids)
+
+    def test_h4_cancelled_between_snapshot_and_worker_start_stays_cancelled(self):
+        jid = self.submit_v11()
+        self.attach("dev-a")
+        f = self.load_farm()
+        self.assertIn("cancelled", self.farm("cancel", jid)[1])              # the tick had seen `pending`; the CLI cancels before the worker starts
+        f._run_part(jid, "v11", "dev-a")
+        p = L.find_job(jid)["parts"]["v11"]
+        self.assertEqual(p["state"], "cancelled")
+        self.assertIsNone(p.get("verdict"))
+
+    def test_h5_second_worker_does_not_start_a_part_another_worker_already_runs(self):
+        jid = self.submit_v11()
+        self.attach("dev-a")
+        f = self.load_farm()
+        j = L.find_job(jid)
+        j["parts"]["v11"].update(state="running", device="dev-b")             # worker B won the pending->running transition
+        L.write_json(L.job_path(jid), j)
+        f._run_part(jid, "v11", "dev-a")
+        p = L.find_job(jid)["parts"]["v11"]
+        self.assertEqual((p["state"], p["device"]), ("running", "dev-b"))
+        self.assertIsNone(p.get("verdict"))
+
+
+for _n in [n for n in dir(T) if n.startswith("test_") and n not in Review.__dict__]:
+    setattr(Review, _n, None)        # discovery must not re-run T's tests under Review (None is not collected)
 
 
 class ReadyTests(unittest.TestCase):
