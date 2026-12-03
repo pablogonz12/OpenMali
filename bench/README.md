@@ -63,7 +63,10 @@ drops fragment work), `--shadow-size`, `--target-hz`, `--n` (cubes), `--groups` 
     farm hold poco-x8 --max 25 -- tools/frametime poco-x8 --so <libvulkan_mali.so> --env "MALI_AFBC=1" --label afbc
     tools/frametime --summarize /tmp/oc/frametime-*.json
 
-`tools/frametime` runs full / mailbox / offscreen / noshadow / noparticles / nopost / scissor64 and derives buckets (fragment = scene minus scissor64-scene;
-tiler+CPU = scissor64-scene; present/acquire = `cpu_ms.present_acquire`). Timestamps are bottom-of-pipe, and on Mali the tiler job of one pass overlaps the
-fragment job of the previous one, so the per-pass numbers are attribution rather than a strict partition; `gpu_ms` (whole frame) is exact.
+`tools/frametime` runs full / mailbox / offscreen / noshadow / noparticles / nopost / scissor64 and derives timing buckets. The scissored scene interval (`gpu_scene_scissored_ms`) is GPU time, not CPU time. The
+full-minus-scissored scene difference estimates fragment cost, and `present_cost_ms` is the presented-minus-headless
+median frame-time difference, not isolated display time. These differences are emitted only for matching actual
+render sizes. CPU present/acquire remains `cpu_ms.present_acquire`. Timestamps are bottom-of-pipe, and on Mali the
+tiler job of one pass overlaps the previous pass's fragment job, so per-pass numbers are attribution rather than a
+strict partition; `gpu_ms` is the whole frame. An incomplete run saves its diagnostic JSON and exits nonzero.
 Test: `python3 -I tools/test_frametime.py`.

@@ -12,9 +12,10 @@ health gate, focus rule). One mdbench run per variant, nothing installed on the 
   offscreen   same, headless (no acquire/present: what remains is submit + GPU)
   noshadow / noparticles / nopost   one pass skipped
   scissor64   scene pass scissored to 64x64 px: draws and tiler/CPU work stay, fragment work goes away
-Buckets: gpu_pass_ms (shadow/scene/post, from timestamps), fragment ~ full-scene minus scissor64-scene, tiler+CPU ~ scissor64-scene,
-present/acquire = cpu_ms.present_acquire, wait = cpu_ms.fence_wait. GPU timestamps are bottom-of-pipe: tiler of pass N+1 overlaps fragment of pass N on Mali,
-so per-pass values are attribution, not a strict partition; gpu_ms (whole frame) is exact.
+Buckets: gpu_pass_ms (shadow/scene/post, from timestamps), fragment estimate ~ full-scene minus scissor64-scene at matching actual sizes,
+gpu_scene_scissored_ms = the scissored scene GPU interval (not CPU time), present/acquire = cpu_ms.present_acquire,
+wait = cpu_ms.fence_wait. GPU timestamps are bottom-of-pipe: tiler of pass N+1 overlaps fragment of pass N on Mali,
+so per-pass values are attribution, not a strict partition; gpu_ms (whole frame) is exact. Incomplete runs save diagnostics and exit nonzero.
 """
 import argparse, importlib.machinery, importlib.util, json, os, sys, time
 
@@ -47,6 +48,7 @@ def row(r):
     m = r["mdbench"]
     return {
         "fps": m["fps"], "p50": m["frame_time_ms"]["all"]["p50"], "p99": m["frame_time_ms"]["all"]["p99"],
+        "width": m.get("width"), "height": m.get("height"),
         "budget_ms": m.get("budget_ms"), "over_budget": m.get("over_budget"), "over_budget_pct": m.get("over_budget_pct"),
         "gpu": (m.get("gpu_ms") or {}).get("mean"), "gpu_p99": (m.get("gpu_ms") or {}).get("p99"),
         "shadow": ((m.get("gpu_pass_ms") or {}).get("shadow") or {}).get("mean"), "scene": ((m.get("gpu_pass_ms") or {}).get("scene") or {}).get("mean"),
@@ -56,19 +58,28 @@ def row(r):
     }
 
 
+def same_extent(a, b):
+    if not a or not b:
+        return False
+    size_a = a.get("width"), a.get("height")
+    size_b = b.get("width"), b.get("height")
+    return size_a == size_b and all(type(dim) is int and dim > 0 for dim in (*size_a, *size_b))
+
+
 def buckets(rows):
-    """cost buckets in ms (means) from the variant rows; None where a needed variant is missing"""
+    """Cost buckets in ms; omit comparisons whose inputs cannot be compared."""
     f, s, o = rows.get("full"), rows.get("scissor64"), rows.get("offscreen")
     b = {}
-    if f and s and f.get("scene") is not None and s.get("scene") is not None:
+    if s and s.get("scene") is not None:
+        b["gpu_scene_scissored_ms"] = round(s["scene"], 3)
+    if same_extent(f, s) and f.get("scene") is not None and s.get("scene") is not None:
         b["fragment_scene_ms"] = round(f["scene"] - s["scene"], 3)
-        b["tiler_cpu_scene_ms"] = round(s["scene"], 3)
     if f:
         b["shadow_ms"], b["post_ms"], b["gpu_frame_ms"] = f.get("shadow"), f.get("post"), f.get("gpu")
         b["present_acquire_cpu_ms"], b["fence_wait_ms"] = f["present_acquire"], f["fence_wait"]
         b["frame_p99_ms"], b["budget_ms"] = f["p99"], f.get("budget_ms")
-    if f and o:
-        b["present_cost_ms"] = round((f["p50"] or 0) - (o["p50"] or 0), 3)     # median frame time presented vs offscreen
+    if same_extent(f, o) and f.get("p50") is not None and o.get("p50") is not None:
+        b["present_cost_ms"] = round(f["p50"] - o["p50"], 3)  # presented minus headless median frame time
     return b
 
 
@@ -148,13 +159,15 @@ def main():
                "date": time.strftime("%Y-%m-%dT%H:%M:%S"), "rows": rows, "errors": errs, "buckets": buckets(rows)}
         out = a.out or f"/tmp/oc/frametime-{dev['alias']}-{a.label or so_sha}.json"
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        json.dump(run, open(out, "w"), indent=1)
+        with open(out, "w") as receipt:
+            json.dump(run, receipt, indent=1)
         table([run])
         print("wrote", out)
+        return 0 if len(rows) == len(V) else 1
     finally:
         if ph.lock:
             ph.lock.release()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
