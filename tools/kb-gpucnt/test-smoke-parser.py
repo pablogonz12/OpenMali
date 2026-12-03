@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-import importlib.machinery
+import importlib.util
 from pathlib import Path
 
 path = Path(__file__).resolve().with_name("smoke-parser-snapshot.py")
-smoke = importlib.machinery.SourceFileLoader("smoke_gpuclk", str(path)).load_module()
+spec = importlib.util.spec_from_file_location("smoke_gpuclk", path)
+if spec is None or spec.loader is None:
+    raise ImportError(f"Cannot load smoke parser snapshot: {path}")
+smoke = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(smoke)
 text = """# clock_source=MaliGPUActiveCy (active cycles, not GPU clock)
 CNT_MISSING mcu_active
 CNT 500000000 gpu_active=500000
