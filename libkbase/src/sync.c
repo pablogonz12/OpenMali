@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Layer D: KCPU queue, CQS wait/set and sync_file fences. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
@@ -36,17 +38,60 @@ void kb_kcpu_destroy(struct kb_ctx *ctx)
 }
 
 /* kbase requires exactly one command per enqueue. */
-static int enqueue1(struct kb_ctx *ctx, struct base_kcpu_command *c)
+static int enqueue_id(struct kb_ctx *ctx, int id, struct base_kcpu_command *c)
 {
 	struct kbase_ioctl_kcpu_queue_enqueue e;
 	memset(&e, 0, sizeof e);
 	e.addr = (uint64_t)(uintptr_t)c;
 	e.nr_commands = 1;
-	e.id = (uint8_t)ctx->kcpu_id;
+	e.id = (uint8_t)id;
 	int r = kb_ioctl(ctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &e);
 	if (r)
 		kb_set_error("KCPU_QUEUE_ENQUEUE(type %u): %s", c->type, strerror(-r));
 	return r;
+}
+
+static int enqueue1(struct kb_ctx *ctx, struct base_kcpu_command *c)
+{
+	return enqueue_id(ctx, ctx->kcpu_id, c);
+}
+
+int kb_kcpu_release_create(struct kb_ctx *ctx, struct kb_kcpu_release_queue *queue)
+{
+	struct kbase_ioctl_kcpu_queue_new n = {0};
+	queue->ctx = NULL;
+	queue->id = -1;
+	int r = kb_ioctl(ctx, KBASE_IOCTL_KCPU_QUEUE_CREATE, &n);
+	if (!r) {
+		queue->ctx = ctx;
+		queue->id = n.id;
+	}
+	return r;
+}
+
+void kb_kcpu_release_destroy(struct kb_kcpu_release_queue *queue)
+{
+	if (!queue->ctx)
+		return;
+	struct kbase_ioctl_kcpu_queue_delete d = { .id = (uint8_t)queue->id };
+	kb_ioctl(queue->ctx, KBASE_IOCTL_KCPU_QUEUE_DELETE, &d);
+	queue->ctx = NULL;
+	queue->id = -1;
+}
+
+int kb_kcpu_release_set64(struct kb_kcpu_release_queue *queue, uint64_t addr, uint64_t val, bool add)
+{
+	if (!queue->ctx)
+		return -EINVAL;
+	struct base_cqs_set_operation_info s = {
+		.addr = addr, .val = val,
+		.operation = add ? BASEP_CQS_SET_OPERATION_ADD : BASEP_CQS_SET_OPERATION_SET,
+		.data_type = BASEP_CQS_DATA_TYPE_U64
+	};
+	struct base_kcpu_command c = { .type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION };
+	c.info.cqs_set_operation.objs = (uint64_t)(uintptr_t)&s;
+	c.info.cqs_set_operation.nr_objs = 1;
+	return enqueue_id(queue->ctx, queue->id, &c);
 }
 
 int kb_kcpu_cqs_wait_gt64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val)
@@ -108,6 +153,21 @@ int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd)
 	return 0;
 }
 
+int kb_kcpu_fence_wait(struct kb_ctx *ctx, int sync_file_fd)
+{
+	if (sync_file_fd < 0)
+		return -EINVAL;
+	int r = kcpu_ensure(ctx);
+	if (r)
+		return r;
+	struct base_fence f = { sync_file_fd, -1 };
+	struct base_kcpu_command c;
+	memset(&c, 0, sizeof c);
+	c.type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT;
+	c.info.fence = (uint64_t)(uintptr_t)&f;
+	return enqueue1(ctx, &c);
+}
+
 static int64_t now_ms(void)
 {
 	struct timespec t;
@@ -115,7 +175,8 @@ static int64_t now_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
+int kb_fence_wait_observe(struct kb_ctx *ctx, int sync_fd, int timeout_ms,
+			  void (*observe)(const struct kb_event *, void *), void *user)
 {
 	int64_t end = now_ms() + timeout_ms;
 	for (;;) {
@@ -134,6 +195,8 @@ int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
 		if (pf[1].revents & POLLIN) {
 			struct kb_event ev;
 			int e = kb_event_read(ctx, &ev, 0);
+			if (e > 0 && observe)
+				observe(&ev, user);
 			if (e > 0 && ev.fatal)
 				return -EIO;
 			continue;
@@ -141,4 +204,9 @@ int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
 		if (r == 0)
 			return -ETIMEDOUT;
 	}
+}
+
+int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms)
+{
+	return kb_fence_wait_observe(ctx, sync_fd, timeout_ms, NULL, NULL);
 }

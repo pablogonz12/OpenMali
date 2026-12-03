@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint dst[]; };
+shared uint words[8192];
+void main() {
+   uint l = gl_LocalInvocationIndex;
+   for (uint i = l; i < 8192; i += 128)
+      words[i] = i ^ (gl_WorkGroupID.x * 65537u);
+   barrier();
+   uint sum = 0;
+   for (uint i = l; i < 8192; i += 128)
+      sum += words[(i + 128) % 8192];
+   dst[gl_GlobalInvocationID.x] = sum;
+}

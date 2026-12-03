@@ -27,6 +27,39 @@ lod_fixed(float v, uint32_t max)
    return (uint32_t)f;
 }
 
+/* VK_EXT_border_color_swizzle groundwork: the HW is assumed to apply the view swizzle to the border colour too, so scatter the wanted colour through the
+ * mapping (hw[swz[c]] = want[c]) so the view's output equals it. IDENTITY/ZERO/ONE channels are left alone; an all-zero (unset) mapping is identity.
+ * UNVERIFIED on silicon: do not advertise the extension before a phone check. */
+void
+mali_border_color_unswizzle(const VkComponentMapping *m, const uint32_t want[4], uint32_t out[4])
+{
+   const VkComponentSwizzle sw[4] = { m->r, m->g, m->b, m->a };
+   uint32_t tmp[4] = { want[0], want[1], want[2], want[3] };
+   for (unsigned c = 0; c < 4; c++) {
+      VkComponentSwizzle x = sw[c];
+      if (x >= VK_COMPONENT_SWIZZLE_R && x <= VK_COMPONENT_SWIZZLE_A) tmp[x - VK_COMPONENT_SWIZZLE_R] = want[c];
+   }
+   memcpy(out, tmp, sizeof tmp);
+}
+
+/* The sampler's compare runs the other way round: the hardware compares the reference against the texel where Vulkan defines
+ * "texel <compareOp> reference", so LESS and GREATER (and LEQUAL/GEQUAL) swap before encoding. Mesa says so in as many words
+ * (pan_encoder.h:161-175 pan_flip_compare_func, "The hardware compares in the wrong order, so we have to flip before encoding.
+ * Yes, really.") and applies it to the sampler at pan_cmdstream.c:147-152 and panvk_vX_sampler.c:55-61/165. NEVER/EQUAL/
+ * NOT_EQUAL/ALWAYS are their own inverse and pass through; compareEnable FALSE is NEVER (panvk_translate_sampler_compare_func
+ * panvk_vX_sampler.c:57-58), which is also the genxml default, so the field stays 0. */
+static uint32_t
+sampler_compare_func(VkCompareOp op)
+{
+   switch (op) {
+   case VK_COMPARE_OP_LESS: return 4;              /* GREATER */
+   case VK_COMPARE_OP_GREATER: return 1;           /* LESS */
+   case VK_COMPARE_OP_LESS_OR_EQUAL: return 6;     /* GEQUAL */
+   case VK_COMPARE_OP_GREATER_OR_EQUAL: return 3;  /* LEQUAL */
+   default: return (uint32_t)op & 7u;
+   }
+}
+
 void
 mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_sampler *s, struct mali_hw_desc *o)
 {
@@ -34,8 +67,14 @@ mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_
    memset(o, 0, sizeof *o);
    /* genxml Sampler: Wrap Mode R = bits 8, T = 12, S = 16; Vulkan U -> S, V -> T, W -> R (as panvk_vX_sampler.c). Unnormalised coordinates ignore W. */
    uint32_t wr = ci->unnormalizedCoordinates ? mali_wrap_mode(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) : mali_wrap_mode(ci->addressModeW);
+   /* bit 21 round-to-nearest-even, 23 seamless cube, 25 Normalized Coordinates, 26 Clamp integer array indices (panvk_vX_sampler.c:117-118):
+    * unnormalizedCoordinates clears 25 (otherwise the HW normalises texel coordinates to [0,1]); 26 is never set, so an out-of-range
+    * integer array index reads as zero instead of clamping to the edge layer; 21 is cleared for NEAREST/NEAREST because the
+    * round-to-nearest-even conversion rounds the upper 2^-9 of every texel up into the next one (panvk_vX_sampler.c:112-137, CTS 5547). */
    uint32_t w0 = 1u | (wr << 8) | (mali_wrap_mode(ci->addressModeV) << 12) |
-                 (mali_wrap_mode(ci->addressModeU) << 16) | (1u << 21) | (1u << 23) | (1u << 25) | (1u << 26);
+                 (mali_wrap_mode(ci->addressModeU) << 16) | (1u << 23);
+   if (ci->unnormalizedCoordinates == VK_FALSE) w0 |= 1u << 25;
+   if (ci->minFilter != VK_FILTER_NEAREST || ci->magFilter != VK_FILTER_NEAREST) w0 |= 1u << 21;
    if (ci->minFilter == VK_FILTER_NEAREST) w0 |= 1u << 27;
    if (ci->magFilter == VK_FILTER_NEAREST) w0 |= 1u << 28;
    if (ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) w0 |= 3u << 30;
@@ -44,7 +83,7 @@ mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_
    o->w[0] = w0;
 
    uint32_t w1 = 0;
-   if (ci->compareEnable) w1 |= ((uint32_t)ci->compareOp & 7u) << 13;
+   if (ci->compareEnable) w1 |= sampler_compare_func(ci->compareOp) << 13;
    w1 |= lod_fixed(ci->minLod, 0x1fffu);   /* genxml Sampler "Minimum LOD": word 1 bits 0:12, 8.8 fixed (the view's min_lod is a separate clamp) */
    w1 |= lod_fixed(ci->maxLod, 0x1fffu) << 16;
    o->w[1] = w1;
@@ -57,10 +96,13 @@ mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_
       w2 |= 3u << 24;
    }
    o->w[2] = w2;
-   o->w[4] = s->border_color_value.uint32[0];
-   o->w[5] = s->border_color_value.uint32[1];
-   o->w[6] = s->border_color_value.uint32[2];
-   o->w[7] = s->border_color_value.uint32[3];
+   uint32_t bc[4];
+   VkComponentMapping bm = {0};   /* vk_sampler drops VkSamplerBorderColorComponentMappingCreateInfoEXT: read it from the create info */
+   for (const VkBaseInStructure *e = ci->pNext; e; e = e->pNext)
+      if (e->sType == VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT)
+         bm = ((const VkSamplerBorderColorComponentMappingCreateInfoEXT *)e)->components;
+   mali_border_color_unswizzle(&bm, s->border_color_value.uint32, bc);
+   memcpy(&o->w[4], bc, sizeof bc);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
