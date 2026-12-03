@@ -67,10 +67,14 @@ main(int argc, char **argv)
    VkPhysicalDeviceProperties2 pr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
    GetPhysicalDeviceProperties2(pd, &pr);
    CHECK(pr.properties.apiVersion >= VK_API_VERSION_1_3, "DXVK needs 1.3 (info.cpp:115)");
+   /* DXVK 3.1.x checks limits.maxPushConstantsSize >= 256 and refuses the device otherwise (dxvk_limits.h). */
+   CHECK(pr.properties.limits.maxPushConstantsSize >= 256, "maxPushConstantsSize %u < 256 (DXVK dxvk_limits.h requirement)",
+         pr.properties.limits.maxPushConstantsSize);
 
    VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
    VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f11};
-   VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &f12};
+   VkPhysicalDeviceRobustness2FeaturesEXT fr2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .pNext = &f12};
+   VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &fr2};
    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
    GetPhysicalDeviceFeatures2(pd, &f2);
 
@@ -95,6 +99,10 @@ main(int argc, char **argv)
       V(13, shaderDemoteToHelperInvocation), V(13, shaderZeroInitializeWorkgroupMemory),
       V(13, subgroupSizeControl), V(13, synchronization2),
 #undef V
+      /* VK_EXT_robustness2: DXVK 3.1.1 requires robustBufferAccess2 at device creation (DXVK-GAP.md:11). Not part of
+       * f11/f12/f13, so it is listed by hand; this row is why DXVK_MISSING counts it. */
+      {"robustness2.robustBufferAccess2", fr2.robustBufferAccess2},
+      {"robustness2.nullDescriptor", fr2.nullDescriptor},
    };
    unsigned nreq = sizeof(req) / sizeof(req[0]), missing = 0;
    for (unsigned i = 0; i < nreq; i++) {
@@ -133,6 +141,14 @@ main(int argc, char **argv)
       int adv = 0;
       for (unsigned i = 0; i < nhave; i++) adv |= !strcmp(have_ext[i], "VK_EXT_depth_clip_enable");
       CHECK(adv == (int)dce.depthClipEnable, "VK_EXT_depth_clip_enable advertised=%d but depthClipEnable=%u", adv, dce.depthClipEnable);
+   }
+   {
+      VkPhysicalDeviceImageViewMinLodFeaturesEXT ml = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
+      VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ml};
+      GetPhysicalDeviceFeatures2(pd, &q);
+      int adv = 0;
+      for (uint32_t i = 0; i < ne; i++) adv |= !strcmp(eps[i].extensionName, "VK_EXT_image_view_min_lod");
+      CHECK(adv == (int)ml.minLod, "VK_EXT_image_view_min_lod advertised=%d but minLod=%u", adv, ml.minLod);
    }
    {
       VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};

@@ -3,15 +3,20 @@
  * v13 patches word 11 (tile log2, colour allocation in KiB) as in tests/rung2_v13.h. Load/store ops map as follows:
  *   colour loadOp CLEAR -> clear colour in the FBD; DONT_CARE -> clear to 0 (no FBD "no clear" knob in kb_fb_pack yet);
  *   colour LOAD         -> not representable (rejected by mali_cmd.c before it gets here);
- *   colour storeOp      -> always stored (Clean Tile Write on);
+ *   colour storeOp      -> DONT_CARE/NONE: RT Write Enable off (unless an MSAA resolve writes through it); STORE: Clean Tile Write on;
  *   depth loadOp CLEAR  -> Z clear value; depth storeOp DONT_CARE/NONE -> Z write enable off (zs_no_store).
  * FBD word 12 bits 31:28 are NOT set on v13 (they fault the queue, V13-NEXT2.md). */
+#include <assert.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "kbase_fb.h"
 #include "mali_cs_emit.h"
+#include "mali_crc.h"
 #include "mali_rtfmt_tab.h"
 #include <vulkan/vulkan_core.h>
 
@@ -190,9 +195,155 @@ mali_unorm8(float c)
    return (uint8_t)lroundf(c * 255.0f);
 }
 
+/* log2 of the tile AREA the FBD ends up declaring as its Effective Tile Size. kb_fb_pack writes 8 (16x16) for 4x MSAA and
+ * its default 10 (32x32) otherwise; mali_render_pack_fbd then overrides it on v13 with env->tile_log2, quartered for 4x.
+ * Anything that has to agree with the tile (the hierarchy mask, this bound box) must use this, not env->tile_log2. */
+unsigned
+mali_fbd_tile_log2(const struct mali_env *env, const struct mali_frame *f)
+{
+   if (env->arch == 13)
+      return f->samples == 4 ? env->tile_log2 - 2 : env->tile_log2;
+   return f->samples == 4 ? 8u : 10u;
+}
+
+/* FBD Bound Min/Max: the tile range the fragment job covers, as PanVK packs it (pan_fb.c pan_fb_bbox_align rounds the
+ * draw extent to whole tiles, panvk_vX_cmd_draw.c puts it in the FBD). kb_fb_pack writes the whole attachment; a render
+ * area smaller than the attachment then makes the fragment job cover (LOAD-preload) tiles no draw touches.
+ * MALI_BBOX32: unset/0 = round to the effective tile (the real one, from mali_fbd_tile_log2); 1 = round to 32 px, the
+ * pre-audit behaviour (a 32-px box is not tile-aligned on a 64x64 tile); 2 = the whole attachment, what main did before
+ * this change, for a three-way phone A/B. out = { minx, miny, maxx, maxy }, inclusive, clipped to the attachment. */
+void
+mali_fbd_bounds(const struct mali_env *env, const struct mali_frame *f, uint32_t *out)
+{
+   const unsigned w = f->width, h = f->height;
+   out[0] = 0; out[1] = 0; out[2] = w ? w - 1 : 0; out[3] = h ? h - 1 : 0;
+   const char *e = getenv("MALI_BBOX32");
+   const int mode = e ? atoi(e) : 0;
+   if (mode == 2 || !w || !h || f->area[2] <= 0 || f->area[3] <= 0)
+      return;
+   /* Render area clipped to the attachment, in pixels. */
+   long x0 = f->area[0] < 0 ? 0 : f->area[0], y0 = f->area[1] < 0 ? 0 : f->area[1];
+   long x1 = (long)f->area[0] + f->area[2], y1 = (long)f->area[1] + f->area[3];
+   if (x0 > (long)w || y0 > (long)h || x1 <= x0 || y1 <= y0)
+      return;
+   if (x1 > (long)w) x1 = w;
+   if (y1 > (long)h) y1 = h;
+   const unsigned tl = mode == 1 ? 10u : mali_fbd_tile_log2(env, f);   /* 10 = 32x32 */
+   const long step = 1L << (tl / 2);                                   /* tile edge in pixels: 32 or 64 */
+   long minx = x0 & ~(step - 1), miny = y0 & ~(step - 1);              /* round outward: never clip a pixel the pass covers */
+   long maxx = ((x1 + step - 1) & ~(step - 1)) - 1, maxy = ((y1 + step - 1) & ~(step - 1)) - 1;
+   if (maxx > (long)w - 1) maxx = w - 1;
+   if (maxy > (long)h - 1) maxy = h - 1;
+   out[0] = (uint32_t)minx; out[1] = (uint32_t)miny; out[2] = (uint32_t)maxx; out[3] = (uint32_t)maxy;
+}
+
+/* Pre-frame shader mode of the colour preload (see mali_cs_emit.h). Panfrost/PanVK reference, read only:
+ * panvk_vX_cmd_frame_shaders.c cmd_preload_color_attachments (INTERSECT unless a written target is "always" = loadOp CLEAR),
+ * cmd_preload_zs_attachments (Z/S: EARLY_ZS_ALWAYS v9..v12, PREPASS_ALWAYS v13), pan_desc.h pan_fix_frame_shader_mode and
+ * csf/panvk_vX_cmd_draw.c (INTERSECT becomes ALWAYS when any target has Clean Tile Write or CRC: TSIX-2033), pan_fb.c
+ * pan_fb_get_clean_tile (Clean Tile Write = load.always | store.always | AFBC superblock > tile). This driver has no CRC, no
+ * AFBC render target and no incremental-rendering spill, so those ALWAYS cases cannot arise here; a change adding one of them
+ * has to add its reason. */
+enum mali_pf_mode
+mali_preload_mode(const struct mali_frame *f)
+{
+   if (!f->pf_cand || !f->has_colour || f->colour.clear || !f->ndraws)
+      return MALI_PF_NONE;
+   if (f->pf_zs_load)
+      return MALI_PF_ALWAYS_ZS_LOAD;
+   if ((f->has_zs && f->zs.clear) || (f->has_st && f->st.clear))
+      return MALI_PF_ALWAYS_CLEAN_TILE;
+   /* Until attachment interactions are proven, even DONT_CARE Z/S must use
+    * the existing full-area preload draw. Keep the more specific reasons above. */
+   if (f->has_zs || f->has_st)
+      return MALI_PF_ALWAYS_ZS_ATTACHMENT;
+   if (f->colour.resolve_va)
+      return MALI_PF_ALWAYS_RESOLVE;
+   if (f->samples > 1)
+      return MALI_PF_ALWAYS_MSAA;
+   if (f->pf_src_va != f->colour.va)
+      return MALI_PF_ALWAYS_SRC;
+   if (f->ndraws < 2)
+      return MALI_PF_ALWAYS_EMPTY;
+   return MALI_PF_INTERSECT;
+}
+
+bool
+mali_preload_intersect_on(void)
+{
+   const char *e = getenv("MALI_PRELOAD_INTERSECT");
+   return e && e[0] == '1';
+}
+
+static unsigned g_pf_count[MALI_PF_NMODES];
+static pthread_mutex_t g_pf_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_pf_atexit;
+static const char *const g_pf_name[MALI_PF_NMODES] = { "none", "intersect", "always_zs_load", "always_clean_tile", "always_zs_attachment",
+                                                       "always_msaa", "always_resolve", "always_src", "always_empty" };
+
+static void
+pf_print(void)
+{
+   unsigned c[MALI_PF_NMODES];
+   mali_preload_mode_stats(c);
+   fprintf(stderr, "mali_preload: switch=%s", mali_preload_intersect_on() ? "on" : "off");
+   for (int i = 1; i < MALI_PF_NMODES; i++)
+      fprintf(stderr, " %s=%u", g_pf_name[i], c[i]);
+   fprintf(stderr, "\n");
+}
+
+void
+mali_preload_mode_note(enum mali_pf_mode m)
+{
+   if (m <= MALI_PF_NONE || m >= MALI_PF_NMODES)
+      return;
+   pthread_mutex_lock(&g_pf_lock);
+   g_pf_count[m]++;
+   if (!g_pf_atexit) {
+      const char *e = getenv("MALI_PRELOAD_STATS");
+      g_pf_atexit = true;
+      if (e && e[0] == '1')
+         atexit(pf_print);
+   }
+   pthread_mutex_unlock(&g_pf_lock);
+}
+
+void
+mali_preload_mode_stats(unsigned *out)
+{
+   pthread_mutex_lock(&g_pf_lock);
+   memcpy(out, g_pf_count, sizeof g_pf_count);
+   pthread_mutex_unlock(&g_pf_lock);
+}
+
+bool
+mali_frame_crc_write(const struct mali_frame *f, bool intersect_active)
+{
+   return !atomic_load(&mali_crc_off) && f->colour.crc_va && (!f->colour.crc_state || !atomic_load(&f->colour.crc_state->dead)) &&
+          !intersect_active && f->has_colour && f->colour.store &&
+          f->samples <= 1 && !f->colour.resolve_va && f->area[0] == 0 && f->area[1] == 0 &&
+          f->area[2] >= 0 && f->area[3] >= 0 &&
+          (unsigned)f->area[2] == f->width && (unsigned)f->area[3] == f->height;
+}
+
 int
 mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
                      uint64_t sample_locations_va)
+{
+   return mali_render_pack_fbd_pf(env, f, out, tiler_ctx_va, sample_locations_va, 0);
+}
+
+int
+mali_render_pack_fbd_pf(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
+                        uint64_t sample_locations_va, uint64_t pf_dcds_va)
+{
+   return mali_render_pack_fbd_pf_crc(env, f, out, tiler_ctx_va, sample_locations_va, pf_dcds_va,
+                                      mali_frame_crc_write(f, pf_dcds_va != 0));
+}
+
+int
+mali_render_pack_fbd_pf_crc(const struct mali_env *env, const struct mali_frame *f, uint8_t *out, uint64_t tiler_ctx_va,
+                            uint64_t sample_locations_va, uint64_t pf_dcds_va, bool crc_active)
 {
    struct kb_fb_params p;
 
@@ -219,9 +370,12 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
       p.clear_a = mali_unorm8(f->colour.clear_color[3]);
    }
    p.rt_none = !f->has_colour;
+   /* storeOp DONT_CARE/NONE: Write Enable off, the tile is never written back. A resolve writes through the same RT, so it keeps the write. */
+   p.rt_no_store = f->has_colour && !f->colour.store && !f->colour.resolve_va;
    if (p.rt_none)
       p.row_stride = 0;
    p.tiler_va = tiler_ctx_va;
+   p.provoking_last = f->provoking_last;
    p.sample_locations_va = sample_locations_va;
    bool msaa = f->samples == 4;
    if (msaa) {
@@ -245,6 +399,7 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
       p.zs_format = (enum kb_zs_format)f->zs.zs_format;
       p.zs_gpu_va = f->zs.va;
       p.zs_row_stride = f->zs.row_stride;
+      if (msaa) p.zs_layered_stride = f->zs.surface_stride;
       p.clear_depth = f->zs.clear ? f->zs.clear_depth : 0.0f;
       p.zs_no_store = !f->zs.store;
    }
@@ -254,8 +409,36 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
       p.s_row_stride = f->st.row_stride;
       p.clear_stencil = f->st.clear ? f->st.clear_stencil : 0;
       p.s_no_store = !f->st.store;
+      if (msaa) p.s_layered_stride = f->st.surface_stride;
+   }
+   if (pf_dcds_va) {
+      /* colour LOAD as pre-frame shader 0, mode INTERSECT (2): only tiles some primitive touches are preloaded, and with
+       * Clean Tile Write off on every target an untouched tile is not written back either, so its memory stays as it was
+       * (what LOAD + STORE requires). Clean Tile Write must be off on all of them: TSIX-2033 (pan_desc.h). */
+      p.pre_frame_0 = 2;
+      p.frame_shader_dcds_va = pf_dcds_va;
+      p.no_clean_tile_write = 1;
+      p.zs_no_clean_tile_write = 1;
    }
    p.arch = env->arch == 13 ? 13 : 0;
+   if (crc_active) {
+      p.crc_write = 1;
+      p.crc_read = mali_crc_read_enabled();
+      if (p.crc_read) {
+         uint64_t hash = 0;
+         if (f->colour.clear) {
+            uint32_t words[4];
+            static const uint64_t primes[4] = { 16381, 16369, 16363, 16361 };
+            mali_rtfmt_clear_words(f->colour.rt, f->colour.clear_color, words);
+            for (unsigned i = 0; i < 4; i++)
+               hash ^= primes[i] * words[i];
+         }
+         p.crc_clear_color = ((1ull << 46) | hash) << 16;
+      }
+      p.crc_gpu_va = f->colour.crc_va;
+      p.crc_row_stride = f->colour.crc_row_stride;
+   }
+   assert(!p.crc_read || mali_crc_read_enabled());
    int rc = kb_fb_pack(out, &p);
    if (rc)
       return rc;
@@ -264,8 +447,15 @@ mali_render_pack_fbd(const struct mali_env *env, const struct mali_frame *f, uin
       unsigned al = ((1u << env->tile_log2) * (f->colour.rt ? f->colour.rt->alloc : 4u)) >> 10;
       if (!al)
          al = 1;
-      unsigned tl = env->tile_log2 - (msaa ? 2 : 0);   /* 4x: smaller tile, same bytes (pixels * samples unchanged) */
+      unsigned tl = mali_fbd_tile_log2(env, f);   /* 4x: smaller tile, same bytes (pixels * samples unchanged) */
       w[11] = (w[11] & ~((0xfu << 9) | (0xffu << 24))) | ((tl & 0xfu) << 9) | (al << 24);
+   }
+   /* FBD Bound Min/Max (words 9, 10) = the render area rounded outward to whole tiles. */
+   {
+      uint32_t b[4], *w = (uint32_t *)out;
+      mali_fbd_bounds(env, f, b);
+      w[9] = (b[0] & 0xffffu) | (b[1] << 16);
+      w[10] = (b[2] & 0xffffu) | (b[3] << 16);
    }
    return 0;
 }
