@@ -14,6 +14,7 @@
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,7 +125,7 @@ rmbuf(struct buf *o)
    if (o->m) FreeMemory(dev, o->m, NULL);
 }
 
-enum { K_SAXPY, K_SCAN, K_ATOMIC };
+enum { K_SAXPY, K_SCAN, K_ATOMIC, K_WLS };
 
 /* One case: kind, shader, local size, dispatch (direct or indirect), repeated g_loop times. */
 static int
@@ -133,7 +134,7 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
    int rc = 0;
    if (g_groups && kind != K_SAXPY) groups = g_groups;
    const unsigned N = kind == K_SAXPY ? 100000 : groups * local;
-   const unsigned nbind = kind == K_ATOMIC ? 1 : 2;
+   const unsigned nbind = (kind == K_ATOMIC || kind == K_WLS) ? 1 : 2;
    struct buf b[2] = {{0}}, ind = {0};
    VkShaderModule sm = load_spv(spv);
    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -193,7 +194,7 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
          for (unsigned i = 0; i < N; i++) s[i] = (i * 2654435761u >> 20) & 15;
          memset(b[1].p, 0xee, (size_t)N * 4);
       } else {
-         memset(b[0].p, 0, 4096);
+         memset(b[0].p, 0, b[0].size);
       }
       uint32_t *iw = ind.p;
       iw[0] = groups; iw[1] = 1; iw[2] = 1;
@@ -236,6 +237,15 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
                }
             }
             CHECK(bad == 0, "scan: %u of %u wrong, first at %u: got %u", bad, N, first, d[first]);
+         } else if (kind == K_WLS) {
+            uint32_t *out = b[0].p;
+            for (unsigned g = 0; g < groups; g++)
+               for (unsigned l = 0; l < local; l++) {
+                  uint32_t sum = 0;
+                  for (unsigned i = l; i < 8192; i += 128)
+                     sum += ((i + 128) % 8192) ^ (g * 65537u);
+                  CHECK(out[g * local + l] == sum, "wls group %u local %u", g, l);
+               }
          } else {
             uint32_t *c = b[0].p;
             uint64_t tot = (uint64_t)groups * local;
@@ -338,6 +348,94 @@ run_dyn(void)
    return 1;
 }
 
+/* 398: an application-provided allocator may only be called from the thread that issued the command, so a batch with
+ * VkAllocationCallbacks must not run on workers. These record the calling thread. */
+static pthread_t g_main_thread;
+static int g_alloc_calls, g_alloc_outside;
+static void *test_alloc(void *u, size_t size, size_t align, VkSystemAllocationScope sc)
+{
+   (void)u; (void)align; (void)sc;
+   if (!pthread_equal(pthread_self(), g_main_thread))
+      __atomic_add_fetch(&g_alloc_outside, 1, __ATOMIC_RELAXED);
+   __atomic_add_fetch(&g_alloc_calls, 1, __ATOMIC_RELAXED);
+   return malloc(size);
+}
+static void *test_realloc(void *u, void *p, size_t size, size_t align, VkSystemAllocationScope sc)
+{
+   (void)u; (void)align; (void)sc;
+   if (!pthread_equal(pthread_self(), g_main_thread))
+      __atomic_add_fetch(&g_alloc_outside, 1, __ATOMIC_RELAXED);
+   __atomic_add_fetch(&g_alloc_calls, 1, __ATOMIC_RELAXED);
+   return realloc(p, size);
+}
+static void test_free(void *u, void *p) { (void)u; free(p); }
+static void test_internal(void *u, size_t size, VkInternalAllocationType t, VkSystemAllocationScope sc) { (void)u; (void)size; (void)t; (void)sc; }
+static const VkAllocationCallbacks test_cb = { .pfnAllocation = test_alloc, .pfnReallocation = test_realloc,
+                                               .pfnFree = test_free, .pfnInternalAllocation = test_internal,
+                                               .pfnInternalFree = test_internal };
+
+/* Hitch: a batch of N pipelines in ONE vkCreateComputePipelines call must be compiled in parallel (MALI_PIPE_THREADS, default 4), so the
+ * call's latency (what the render thread sees) is well under the sum of the same compiles done one at a time. Run with
+ * MALI_SHADER_CACHE= (disabled) so every create really compiles. Reports max single-create latency and the batch latency. */
+static int
+run_batch(void)
+{
+   static const struct { const char *spv; unsigned nbind; } K[4] = {{"int64div.comp.spv", 2}, {"etc2.comp.spv", 2}, {"int64div.comp.spv", 2}, {"etc2.comp.spv", 2}};
+   enum { N = 8 };
+   VkComputePipelineCreateInfo ci[N];
+   VkPipelineLayout pl[N];
+   VkDescriptorSetLayout dsl[N];
+   VkPipeline pb[N], ps[N];
+   for (int i = 0; i < N; i++) {
+      VkShaderModule sm = load_spv(K[i % 4].spv);
+      CHECK(sm, "load");
+      VkDescriptorSetLayoutBinding lb[2];
+      for (unsigned j = 0; j < K[i % 4].nbind; j++)
+         lb[j] = (VkDescriptorSetLayoutBinding){.binding = j, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+      VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = K[i % 4].nbind, .pBindings = lb};
+      CHECK(CreateDescriptorSetLayout(dev, &dli, NULL, &dsl[i]) == VK_SUCCESS, "dsl");
+      VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
+      VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl[i],
+                                        .pushConstantRangeCount = i % 2 == 1, .pPushConstantRanges = &pcr};
+      CHECK(CreatePipelineLayout(dev, &pli, NULL, &pl[i]) == VK_SUCCESS, "layout");
+      ci[i] = (VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl[i],
+         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"}};
+   }
+   double t0 = now_us();
+   VkResult r = CreateComputePipelines(dev, VK_NULL_HANDLE, N, ci, NULL, pb);
+   double batch = now_us() - t0;
+   CHECK(r == VK_SUCCESS, "batch = %d", r);
+   for (int i = 0; i < N; i++)
+      CHECK(pb[i] != VK_NULL_HANDLE, "batch[%d] null", i);
+   double seq = 0, mx = 0;
+   for (int i = 0; i < N; i++) {
+      t0 = now_us();
+      CHECK(CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci[i], NULL, &ps[i]) == VK_SUCCESS, "single %d", i);
+      double d = now_us() - t0;
+      seq += d;
+      if (d > mx) mx = d;
+   }
+   const char *e = getenv("MALI_PIPE_THREADS");
+   int par = !(e && atoi(e) <= 1) && sysconf(_SC_NPROCESSORS_ONLN) >= 2;
+   printf("{\"case\":\"batch\",\"n\":%d,\"batch_us\":%.0f,\"seq_us\":%.0f,\"max_single_us\":%.0f,\"parallel\":%d}\n", N, batch, seq, mx, par);
+   if (getenv("MALI_SHADER_CACHE") && !*getenv("MALI_SHADER_CACHE") && par)
+      CHECK(batch < seq * 0.75, "batch %.0f us not faster than sequential %.0f us", batch, seq);
+   for (int i = 0; i < N; i++) { DestroyPipeline(dev, pb[i], NULL); DestroyPipeline(dev, ps[i], NULL); }
+
+   /* 398: the same batch with an application allocator stays on this thread (sequential create). */
+   g_main_thread = pthread_self();
+   g_alloc_calls = g_alloc_outside = 0;
+   VkPipeline pa[N];
+   VkResult ra = CreateComputePipelines(dev, VK_NULL_HANDLE, N, ci, &test_cb, pa);
+   CHECK(ra == VK_SUCCESS, "batch with app allocator = %d", ra);
+   CHECK(g_alloc_calls > 0, "app allocator was never called (%d)", g_alloc_calls);
+   CHECK(g_alloc_outside == 0, "%d of %d app-allocator calls ran on a worker thread", g_alloc_outside, g_alloc_calls);
+   for (int i = 0; i < N; i++)
+      if (pa[i] != VK_NULL_HANDLE)
+         DestroyPipeline(dev, pa[i], &test_cb);
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -395,6 +493,8 @@ main(int argc, char **argv)
 
    int ok = 1;
    if (CASE_ON("dyn")) ok &= run_dyn();
+   if (g_only && CASE_ON("shared32")) ok &= run_case("shared32", K_WLS, "shared32.comp.spv", 128, 4, 0);
+   if (ok && g_only && !strcmp(g_only, "batch")) ok &= run_batch();
    if (ok && CASE_ON("saxpy")) ok &= run_case("saxpy", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 0);
    if (ok && CASE_ON("saxpy_ind")) ok &= run_case("saxpy_ind", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 1);
    if (ok && CASE_ON("atomic")) ok &= run_case("atomic", K_ATOMIC, "atomic.comp.spv", 64, 100, 0);

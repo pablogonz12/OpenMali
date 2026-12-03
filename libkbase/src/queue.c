@@ -118,6 +118,15 @@ fail:
 	return r;
 }
 
+unsigned
+kb_queue_piece_instrs(uint32_t ring_size)
+{
+	if (ring_size < 4096)
+		ring_size = 4096;
+	unsigned n = (ring_size / 4) / 8; /* a quarter of the ring, padded 8-byte instruction words */
+	return n ? n : 1;
+}
+
 uint64_t kb_queue_extract(const struct kb_queue *q) { DMB(); return *q->cs_extract; }
 bool kb_queue_idle(const struct kb_queue *q) { return kb_queue_extract(q) == q->insert; }
 bool kb_queue_faulted(const struct kb_queue *q) { return q->ctx->group_faulted[q->group_handle]; }
@@ -267,6 +276,8 @@ int kb_event_read(struct kb_ctx *ctx, struct kb_event *ev, int timeout_ms)
 			snprintf(ev->text, sizeof ev->text, "group %d progress TIMEOUT", ev->group);
 			break;
 		case BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM:
+			/* kbase r48p0 mali_kbase_csf.c:1950-1964,2056-2071 terminates the group. */
+			ev->fatal = true;
 			snprintf(ev->text, sizeof ev->text, "group %d tiler heap OOM", ev->group);
 			break;
 		default:
