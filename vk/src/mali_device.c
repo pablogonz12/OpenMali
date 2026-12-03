@@ -95,6 +95,11 @@ mali_CreateDevice_impl(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo
    if (!dev)
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const char *async_ext = getenv("MALI_ASYNC_EXT_WAIT");
+   dev->async_ext_wait = async_ext && strcmp(async_ext, "1") == 0;
+   if (dev->async_ext_wait)
+      fprintf(stderr, "mali_vk: MALI_ASYNC_EXT_WAIT=1: foreign fences gate the GPU queue (experimental)\n");
+
    /* Per-arch entry points (files compiled once per PAN_ARCH, from M6 on) win over the
     * arch-independent ones; the runtime adds its vk_common_* defaults last. */
    struct vk_device_dispatch_table dispatch_table;

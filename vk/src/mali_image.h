@@ -113,8 +113,15 @@ struct mali_image {
    struct vk_image vk;
    struct mali_image_layout lay;
    struct mali_memory *mem;
+   struct mali_mem_binding binding;
    uint64_t mem_off;
    uint64_t va;                  /* bound GPU address, 0 when unbound */
+   struct mali_bo crc_bo;
+   uint32_t crc_row_stride;
+   bool crc_have;
+   bool crc_wsi;
+   bool crc_preinitialized;
+   struct mali_crc_state *crc_state;
    unsigned arch;
    /* R4-M7 BC emulation: `lay` describes the compressed region (planes taken from bc_lay.comp), views are built over sh_lay (decoded shadow) */
    bool bc;
@@ -146,6 +153,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(mali_image_view, vk.base, VkImageView, VK_OBJECT_
 struct mali_buffer {
    struct vk_buffer vk;
    struct mali_memory *mem;
+   struct mali_mem_binding binding;
    uint64_t mem_off;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_buffer, vk.base, VkBuffer, VK_OBJECT_TYPE_BUFFER)
@@ -172,6 +180,7 @@ void mali_image_set_mem_ops(const struct mali_desc_mem_ops *ops);
 /* Resolvers for the descriptor code (struct mali_desc_res_ops): install once with mali_desc_set_res_ops(&mali_res_ops). */
 extern const struct mali_desc_res_ops mali_res_ops;
 int mali_image_view_desc(VkImageView v, VkDescriptorType type, struct mali_hw_desc *out);
+void mali_input_attachment_desc(VkImageAspectFlags aspect, struct mali_hw_desc *desc);
 /* NV12 view: the two plane descriptors (luma, chroma) -> 2; any other view -> 0 and out is untouched. */
 int mali_image_view_planes(VkImageView v, struct mali_hw_desc out[2]);
 int mali_buffer_view_desc(VkBufferView v, struct mali_hw_desc *out);

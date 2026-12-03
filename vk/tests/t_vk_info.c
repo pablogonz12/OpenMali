@@ -68,6 +68,44 @@ eq(const char *name, uint64_t a, uint64_t b)
    CHECK(a == b, "%s: aggregate %llu != individual %llu", name, (unsigned long long)a, (unsigned long long)b);
 }
 
+static void
+test_nv12_external_format(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageFormatProperties2 get_image_format)
+{
+   VkPhysicalDeviceImageFormatInfo2 in = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImageFormatProperties2 out = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+   VkResult r = get_image_format(pd, &in, &out);
+   CHECK(r == VK_SUCCESS && out.imageFormatProperties.maxExtent.width > 0,
+         "ordinary NV12 sampled image format: %d", r);
+
+   VkPhysicalDeviceExternalImageFormatInfo ext = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkExternalImageFormatProperties ext_out = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+   in.pNext = &ext;
+   out.pNext = &ext_out;
+   in.format = VK_FORMAT_R8G8B8A8_UNORM;
+   r = get_image_format(pd, &in, &out);
+   CHECK(r == VK_SUCCESS && out.imageFormatProperties.maxExtent.width > 0 &&
+         (ext_out.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT),
+         "external RGBA8 sampled image format: %d", r);
+
+   in.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+   r = get_image_format(pd, &in, &out);
+   CHECK(r == VK_ERROR_FORMAT_NOT_SUPPORTED, "external NV12 refusal: %d", r);
+   const VkImageFormatProperties *p = &out.imageFormatProperties;
+   CHECK(!p->maxExtent.width && !p->maxExtent.height && !p->maxExtent.depth &&
+         !p->maxMipLevels && !p->maxArrayLayers && !p->sampleCounts && !p->maxResourceSize,
+         "external NV12 refusal must zero all core image format properties: extent %ux%ux%u, mips %u, layers %u",
+         p->maxExtent.width, p->maxExtent.height, p->maxExtent.depth, p->maxMipLevels, p->maxArrayLayers);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -94,6 +132,7 @@ main(int argc, char **argv)
    if (!inst) return 1;
    I(EnumeratePhysicalDevices); I(GetPhysicalDeviceProperties2); I(GetPhysicalDeviceFeatures2);
    I(GetPhysicalDeviceQueueFamilyProperties2); I(GetPhysicalDeviceFormatProperties2); I(GetPhysicalDeviceImageFormatProperties);
+   I(GetPhysicalDeviceImageFormatProperties2);
    I(EnumerateDeviceExtensionProperties);
    I(CreateDevice); I(DestroyInstance);
 
@@ -157,7 +196,7 @@ main(int argc, char **argv)
    CHECK(L->maxUniformBufferRange >= 16384 && L->maxUniformBufferRange <= 1048576, "ubo range");
    CHECK(L->maxBoundDescriptorSets == 8, "bound sets %u (8 SRT tables: t_vk_draw sets8 binds all)", L->maxBoundDescriptorSets);
    CHECK(L->maxComputeWorkGroupInvocations >= 128 && L->maxComputeWorkGroupInvocations <= 1024, "wg invocations");
-   CHECK(L->maxComputeSharedMemorySize >= 16384 && L->maxComputeSharedMemorySize <= 32768, "shared mem");
+   CHECK(L->maxComputeSharedMemorySize == 32768, "shared mem");
    CHECK(L->maxSamplerAnisotropy <= 16.0f && L->maxViewports >= 1 && L->maxViewports <= 16, "aniso/viewports");
    CHECK(L->maxFragmentOutputAttachments <= 8 && L->maxVertexInputAttributes >= 16 && L->maxVertexInputBindings >= 16, "vertex/frag");
    CHECK(L->maxPerStageDescriptorSamplers >= 16 && L->maxPerStageDescriptorSampledImages >= 16, "per-stage minimums");
@@ -409,6 +448,8 @@ main(int argc, char **argv)
       CHECK(f2.features.shaderStorageImageWriteWithoutFormat, "writeWithoutFormat advertised");
    }
 
+   test_nv12_external_format(pd, GetPhysicalDeviceImageFormatProperties2);
+
    /* ---- device + probes ---- */
    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                   .pQueuePriorities = (float[]){1.0f}};
@@ -458,10 +499,19 @@ main(int argc, char **argv)
       CHECK(strstr(msg, "unsupported feature VkPhysicalDeviceFeatures::geometryShader") != NULL,
             "message names the feature: %s", msg);
    }
-   /* Same for a feature struct in the pNext chain (extension features): the flattened field name is printed. */
+   /* Same for a feature struct in the pNext chain (extension features): the flattened field name is printed. robustBufferAccess2
+    * is advertised now (robustness2, t_vk_feat robust2), so the unsupported half of the same struct is robustImageAccess2. */
    {
+      /* positive probe first: the advertised half must read true in the capability query, or the rejection below
+       * would pass just as well on a driver that reports both halves false (nothing tested, nothing proven) */
+      VkPhysicalDeviceRobustness2FeaturesEXT r2q = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+      VkPhysicalDeviceFeatures2 fq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &r2q};
+      GetPhysicalDeviceFeatures2(pd, &fq);
+      CHECK(r2q.robustBufferAccess2 == VK_TRUE, "robustBufferAccess2 must be reported true (it is advertised)");
+      CHECK(r2q.robustImageAccess2 == VK_FALSE, "robustImageAccess2 must stay false while it is unsupported");
       VkPhysicalDeviceRobustness2FeaturesEXT r2 = {
-         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .robustBufferAccess2 = VK_TRUE};
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .robustImageAccess2 = VK_TRUE};
       VkDeviceCreateInfo d3 = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
                                .pQueueCreateInfos = &qci, .pNext = &r2};
       VkDevice d = NULL;
@@ -480,8 +530,8 @@ main(int argc, char **argv)
          msg[n] = 0;
          fclose(cap);
       }
-      CHECK(rr == VK_ERROR_FEATURE_NOT_PRESENT, "robustBufferAccess2 must be rejected (%d)", rr);
-      CHECK(strstr(msg, "unsupported feature robustBufferAccess2") != NULL, "message names the chain feature: %s", msg);
+      CHECK(rr == VK_ERROR_FEATURE_NOT_PRESENT, "robustImageAccess2 must be rejected (%d)", rr);
+      CHECK(strstr(msg, "unsupported feature robustImageAccess2") != NULL, "message names the chain feature: %s", msg);
    }
 
 #define D(n) PFN_vk##n n = (PFN_vk##n)gdpa(dev, "vk" #n)

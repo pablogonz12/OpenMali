@@ -66,6 +66,7 @@ struct mali_device {
    struct mali_kdev *kdev;
    struct mali_queue queue;
    bool has_queue;
+   bool async_ext_wait;       /* MALI_ASYNC_EXT_WAIT=1: foreign fences gate the GPU queue instead of blocking vkQueueSubmit */
 
    /* M4 (mali_sync.c, mali_memory.c, mali_queue.c) */
    pthread_mutex_t sync_lock; /* guards every mali_sync's state */

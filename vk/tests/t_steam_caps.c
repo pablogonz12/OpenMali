@@ -66,6 +66,7 @@ static const struct ext dev_exts[] = {
    {"VK_EXT_shader_stencil_export", "ANGLE(optional)", 0},
    {"VK_EXT_index_type_uint8", "ANGLE(optional)", 0},
    {"VK_KHR_incremental_present", "ANGLE(optional)", 1},
+   {"VK_EXT_hdr_metadata", "DXVK/vkd3d-proton HDR(optional)", 0},
 };
 
 static const struct ext inst_exts[] = {
@@ -337,6 +338,56 @@ main(int argc, char **argv)
    for (unsigned i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++)
       CHECK(has(eps, ne, pairs[i].ext) == (int)pairs[i].f, "%s advertised=%d but its feature=%u", pairs[i].ext, has(eps, ne, pairs[i].ext), pairs[i].f);
 
+   /* The optional ext names let clients request the already-tested storage and alignment capabilities. */
+   {
+      const char *const wanted[] = {VK_KHR_16BIT_STORAGE_EXTENSION_NAME, VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
+                                     VK_EXT_TEXEL_BUFFER_ALIGNMENT_EXTENSION_NAME};
+      int has_all = 1;
+      for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+         const int present = has(eps, ne, wanted[i]);
+         CHECK(present, "missing ready storage/alignment extension %s", wanted[i]);
+         has_all &= present;
+      }
+
+      VkPhysicalDevice16BitStorageFeaturesKHR s16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR};
+      VkPhysicalDevice8BitStorageFeaturesKHR s8 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR, .pNext = &s16};
+      VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT ta = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT, .pNext = &s8};
+      VkPhysicalDeviceFeatures2 queried = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ta};
+      GetPhysicalDeviceFeatures2(pd, &queried);
+      CHECK(s16.storageBuffer16BitAccess && s8.storageBuffer8BitAccess, "existing 16/8-bit SSBO access");
+      if (has_all) CHECK(ta.texelBufferAlignment, "advertised texel buffer alignment feature");
+
+      VkPhysicalDeviceTexelBufferAlignmentPropertiesEXT tprop = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES_EXT};
+      VkPhysicalDeviceProperties2 pp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &tprop};
+      GetPhysicalDeviceProperties2(pd, &pp2);
+      const VkDeviceSize align = pp2.properties.limits.minTexelBufferOffsetAlignment;
+      CHECK(tprop.storageTexelBufferOffsetAlignmentBytes == align && tprop.uniformTexelBufferOffsetAlignmentBytes == align &&
+            !tprop.storageTexelBufferOffsetSingleTexelAlignment && !tprop.uniformTexelBufferOffsetSingleTexelAlignment,
+            "texel buffer extension preserves the core alignment requirement");
+
+      if (has_all && s16.storageBuffer16BitAccess && s8.storageBuffer8BitAccess && ta.texelBufferAlignment) {
+         /* Request only these three specific bits, not all of the queried features. */
+         s16 = (VkPhysicalDevice16BitStorageFeaturesKHR){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR, .storageBuffer16BitAccess = VK_TRUE};
+         s8 = (VkPhysicalDevice8BitStorageFeaturesKHR){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR, .pNext = &s16, .storageBuffer8BitAccess = VK_TRUE};
+         ta = (VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT, .pNext = &s8, .texelBufferAlignment = VK_TRUE};
+         VkDeviceQueueCreateInfo fq = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
+                                       .pQueuePriorities = (float[]){1.0f}};
+         VkDeviceCreateInfo fd = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &ta,
+                                  .queueCreateInfoCount = 1, .pQueueCreateInfos = &fq,
+                                  .enabledExtensionCount = sizeof(wanted) / sizeof(wanted[0]), .ppEnabledExtensionNames = wanted};
+         VkDevice d = VK_NULL_HANDLE;
+         VkResult r = CreateDevice(pd, &fd, NULL, &d);
+         CHECK(r == VK_SUCCESS && d, "extension-named creation with the three requested features: %d", r);
+         if (d) ((PFN_vkDestroyDevice)GetDeviceProcAddr(d, "vkDestroyDevice"))(d, NULL);
+      }
+   }
+
+
    /* gamescope's device request */
    static const char *const gs_exts[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_KHR_external_semaphore_fd",
                                          "VK_EXT_robustness2", "VK_EXT_image_drm_format_modifier", "VK_EXT_queue_family_foreign", "VK_KHR_maintenance1"};
@@ -369,6 +420,38 @@ main(int argc, char **argv)
    printf("gamescope vkCreateDevice: %d (extensions ok=%d, features ok=%d)\n", r, gs_ok, gs_feat_ok);
    if (gs_ok && gs_feat_ok) CHECK(r == VK_SUCCESS, "gamescope's device request: %d", r);
    else CHECK(r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT, "an unsupported request must be refused, got %d", r);
+
+   CHECK(has(eps, ne, "VK_EXT_hdr_metadata"), "VK_EXT_hdr_metadata must be advertised");
+   if (has(eps, ne, "VK_EXT_hdr_metadata") && has(eps, ne, "VK_KHR_swapchain") && has(iep, nie, "VK_KHR_surface")) {   /* own instance + device: hdr_metadata requires VK_KHR_swapchain, which requires VK_KHR_surface */
+      const char *sx = "VK_KHR_surface";
+      VkInstanceCreateInfo hici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = 1, .ppEnabledExtensionNames = &sx};
+      VkInstance hinst = NULL;
+      CHECK(CreateInstance(&hici, NULL, &hinst) == VK_SUCCESS, "instance with VK_KHR_surface");
+      PFN_vkEnumeratePhysicalDevices hEPD = hinst ? (PFN_vkEnumeratePhysicalDevices)gipa(hinst, "vkEnumeratePhysicalDevices") : NULL;
+      PFN_vkCreateDevice hCD = hinst ? (PFN_vkCreateDevice)gipa(hinst, "vkCreateDevice") : NULL;
+      PFN_vkGetDeviceProcAddr hGDPA = hinst ? (PFN_vkGetDeviceProcAddr)gipa(hinst, "vkGetDeviceProcAddr") : NULL;
+      PFN_vkDestroyInstance hDI = hinst ? (PFN_vkDestroyInstance)gipa(hinst, "vkDestroyInstance") : NULL;
+      uint32_t hn = 1;
+      VkPhysicalDevice hpd = NULL;
+      /* Without a device the device-creation CHECK below is skipped and the case would "pass" without ever resolving
+       * vkSetHdrMetadataEXT: a missing enumerator, a failed enumeration or count 0 is a test failure (CR thread,
+       * vk/tests/t_steam_caps.c:370). The instance is still destroyed at the end of this block. */
+      const VkResult hen = hEPD ? hEPD(hinst, &hn, &hpd) : VK_ERROR_INITIALIZATION_FAILED;
+      CHECK(hen == VK_SUCCESS && hn >= 1 && hpd,
+            "enumerate physical devices for the hdr case: result %d count %u device %p", (int)hen, hn, (void *)hpd);
+      const char *hx[] = {"VK_KHR_swapchain", "VK_EXT_hdr_metadata"};
+      VkDeviceQueueCreateInfo hq = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = (float[]){1.0f}};
+      VkDeviceCreateInfo hdi = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &hq,
+                                .enabledExtensionCount = 2, .ppEnabledExtensionNames = hx};
+      VkDevice hdev = NULL;
+      if (hpd && hCD) CHECK(hCD(hpd, &hdi, NULL, &hdev) == VK_SUCCESS, "device with VK_KHR_swapchain + VK_EXT_hdr_metadata");
+      if (hdev) {
+         /* resolution only: vkSetHdrMetadataEXT needs a valid swapchain (swapchainCount > 0), and the fake backend has no surface */
+         CHECK(hGDPA(hdev, "vkSetHdrMetadataEXT") != NULL, "vkSetHdrMetadataEXT resolves with VK_EXT_hdr_metadata enabled");
+         ((PFN_vkDestroyDevice)hGDPA(hdev, "vkDestroyDevice"))(hdev, NULL);
+      }
+      if (hDI) hDI(hinst, NULL);
+   }
 
    if (dev && has(eps, ne, "VK_EXT_queue_family_foreign")) {
       /* gamescope's modifier path: acquire/release ownership with QUEUE_FAMILY_FOREIGN_EXT around a dma-buf image; here on a buffer */

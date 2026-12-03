@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img" aria-labelledby="title desc">
+<title id="title">Steam shelf recorder packet rates</title>
+<desc id="desc">X8 and CMF, ON and OFF, three individual trials each. CMF ON varies substantially. Not physical display fps.</desc>
+<rect width="760" height="420" fill="#fff"/>
+<g font-family="sans-serif" fill="#17202a">
+<text x="20" y="28" font-size="20" font-weight="bold">Steam shelf: recorder packet rate</text>
+<text x="20" y="50" font-size="13">30 Nov 2026 · individual trials · not physical display fps</text>
+<path d="M165.0 75V365" stroke="#d9e1e8"/>
+<text x="165.0" y="386" text-anchor="middle" font-size="12">0</text>
+<path d="M261.0 75V365" stroke="#d9e1e8"/>
+<text x="261.0" y="386" text-anchor="middle" font-size="12">20</text>
+<path d="M357.0 75V365" stroke="#d9e1e8"/>
+<text x="357.0" y="386" text-anchor="middle" font-size="12">40</text>
+<path d="M453.0 75V365" stroke="#d9e1e8"/>
+<text x="453.0" y="386" text-anchor="middle" font-size="12">60</text>
+<path d="M549.0 75V365" stroke="#d9e1e8"/>
+<text x="549.0" y="386" text-anchor="middle" font-size="12">80</text>
+<path d="M645.0 75V365" stroke="#d9e1e8"/>
+<text x="645.0" y="386" text-anchor="middle" font-size="12">100</text>
+<text x="150" y="92" text-anchor="end" font-size="13">X8 ON #1</text>
+<rect x="165" y="78" width="386.86" height="17" fill="#147d80"/>
+<text x="558.86" y="91" font-size="12">80.595</text>
+<text x="150" y="115" text-anchor="end" font-size="13">X8 OFF #1</text>
+<rect x="165" y="101" width="286.11" height="17" fill="#596a88"/>
+<text x="458.11" y="114" font-size="12">59.606</text>
+<text x="150" y="138" text-anchor="end" font-size="13">X8 ON #2</text>
+<rect x="165" y="124" width="380.83" height="17" fill="#147d80"/>
+<text x="552.83" y="137" font-size="12">79.340</text>
+<text x="150" y="161" text-anchor="end" font-size="13">X8 OFF #2</text>
+<rect x="165" y="147" width="286.40" height="17" fill="#596a88"/>
+<text x="458.40" y="160" font-size="12">59.667</text>
+<text x="150" y="184" text-anchor="end" font-size="13">X8 ON #3</text>
+<rect x="165" y="170" width="383.25" height="17" fill="#147d80"/>
+<text x="555.25" y="183" font-size="12">79.843</text>
+<text x="150" y="207" text-anchor="end" font-size="13">X8 OFF #3</text>
+<rect x="165" y="193" width="282.35" height="17" fill="#596a88"/>
+<text x="454.35" y="206" font-size="12">58.822</text>
+<text x="150" y="230" text-anchor="end" font-size="13">CMF ON #1</text>
+<rect x="165" y="216" width="165.28" height="17" fill="#147d80"/>
+<text x="337.28" y="229" font-size="12">34.434</text>
+<text x="150" y="253" text-anchor="end" font-size="13">CMF OFF #1</text>
+<rect x="165" y="239" width="161.93" height="17" fill="#596a88"/>
+<text x="333.93" y="252" font-size="12">33.736</text>
+<text x="150" y="276" text-anchor="end" font-size="13">CMF ON #2</text>
+<rect x="165" y="262" width="207.10" height="17" fill="#147d80"/>
+<text x="379.10" y="275" font-size="12">43.145</text>
+<text x="150" y="299" text-anchor="end" font-size="13">CMF OFF #2</text>
+<rect x="165" y="285" width="161.70" height="17" fill="#596a88"/>
+<text x="333.70" y="298" font-size="12">33.687</text>
+<text x="150" y="322" text-anchor="end" font-size="13">CMF ON #3</text>
+<rect x="165" y="308" width="217.79" height="17" fill="#147d80"/>
+<text x="389.79" y="321" font-size="12">45.373</text>
+<text x="150" y="345" text-anchor="end" font-size="13">CMF OFF #3</text>
+<rect x="165" y="331" width="154.60" height="17" fill="#596a88"/>
+<text x="326.60" y="344" font-size="12">32.209</text>
+<text x="405" y="408" text-anchor="middle" font-size="13">video packets per second (PTS span)</text>
+</g></svg>

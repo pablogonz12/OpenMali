@@ -92,6 +92,11 @@ struct kb_bo {
 	bool imported;   /* driver-level: a foreign dma-buf (kb_bo_import_dmabuf from outside), not one we allocated and exported */
 	bool hot;        /* driver-level: CPU rewrites it every frame (synced on every CS submit, others once per queue submit) */
 	bool host_lazy;  /* driver-level: CPU never touched yet (skip MEM_SYNC until bo_host_touch) */
+	bool cpu_dirty;  /* driver-level: the CPU may have written it since the last CPU->device MEM_SYNC (MALI_SYNC_DIRTY) */
+	bool cpu_mapped; /* driver-level: the CPU holds a mapping now (vkMapMemory .. vkUnmapMemory): it may write at any time */
+	bool import_cpu_reader; /* sticky: a map or driver reader may leave cache lines / pointers alive */
+	bool import_reader_ready; /* first-reader invalidation has completed (guarded by backend bo_lock) */
+	bool user_mem;   /* driver-level: a VkDeviceMemory BO (MALI_BO_HOSTLAZY|EXPORT): the only kind MALI_SYNC_DIRTY covers */
 	uint64_t gpu_writes;   /* driver-level: GPU-write marks (kb_bo_wrote) since allocation */
 	uint64_t synced_writes; /* driver-level: gpu_writes value the last device->CPU MEM_SYNC covered */
 };
@@ -193,12 +198,26 @@ const char *kb_exception_name(unsigned code);
 unsigned long long kb_events_seen(const struct kb_ctx *ctx);
 
 /* ---------------------------------------------------------------- D: sync */
-/* KCPU queue (one per context, created lazily). Commands execute in the kernel in order. */
+/* Default KCPU queue, created lazily. Commands execute in the kernel in order. */
 int kb_kcpu_cqs_wait_gt64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val);   /* wait until *cqs > val (u64) */
 int kb_kcpu_cqs_set64(struct kb_ctx *ctx, uint64_t cqs_gpu_va, uint64_t val, bool add);
 int kb_kcpu_fence_signal(struct kb_ctx *ctx, int *sync_file_fd);                      /* new sync_file, signals when prior KCPU commands finish */
+/* Enqueue FENCE_WAIT. Caller retains fd ownership and must keep it open through
+ * this call. Kernel support, fence-error propagation and cancellation are not
+ * established by enqueue success; do not use as a safe GPU dependency yet. */
+int kb_kcpu_fence_wait(struct kb_ctx *ctx, int sync_file_fd);
+/* An independent queue for release commands that must not sit behind the
+ * default queue's completion waits. Caller serializes use and destroys it
+ * before closing ctx or freeing any referenced CQS memory. */
+struct kb_kcpu_release_queue { struct kb_ctx *ctx; int id; };
+int kb_kcpu_release_create(struct kb_ctx *ctx, struct kb_kcpu_release_queue *queue);
+int kb_kcpu_release_set64(struct kb_kcpu_release_queue *queue, uint64_t cqs_gpu_va, uint64_t val, bool add);
+void kb_kcpu_release_destroy(struct kb_kcpu_release_queue *queue);
 /* Wait on a sync_file while servicing kbase notifications. 0 = signalled, -ETIMEDOUT, -EIO = group fault seen. */
 int kb_fence_wait(struct kb_ctx *ctx, int sync_fd, int timeout_ms);
+/* As above, observing each consumed notification without changing its fatal classification. */
+int kb_fence_wait_observe(struct kb_ctx *ctx, int sync_fd, int timeout_ms,
+			  void (*observe)(const struct kb_event *, void *), void *user);
 /* CQS objects are 16 bytes: u64 value at +0, u32 error at +8. They must live in KB_BO_CSF_EVENT memory. */
 #define KB_CQS_STRIDE 16
 
