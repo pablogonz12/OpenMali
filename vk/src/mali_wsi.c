@@ -30,6 +30,8 @@ VKAPI_ATTR VkResult VKAPI_CALL wsi_AcquireNextImageKHR(VkDevice device, VkSwapch
 VKAPI_ATTR VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo);
 VKAPI_ATTR void VKAPI_CALL wsi_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
                                                   const VkAllocationCallbacks *pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
+                                                    uint64_t timeout);
 #if defined(VK_USE_PLATFORM_XCB_KHR)
 VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice, uint32_t,
                                                                              xcb_connection_t *, xcb_visualid_t);
@@ -42,9 +44,6 @@ VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceWaylandPresentationSupportKH
 VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXlibPresentationSupportKHR(VkPhysicalDevice, uint32_t,
                                                                               Display *, VisualID);
 #endif
-VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
-                                                    uint64_t timeout);
-
 #include "vk_alloc.h"
 #include "vk_queue.h"      /* VK_FROM_HANDLE(vk_queue) */
 #include "vk_semaphore.h"  /* struct vk_semaphore -> &sem->sync */
@@ -62,11 +61,15 @@ VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchai
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>   /* xcb_poll_for_reply: the non-blocking gate drain */
 #include <xcb/shm.h>
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+#include <X11/Xlib-xcb.h>
+#endif
 #endif
 #if defined(__linux__)
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -374,23 +377,169 @@ static uint64_t mali_wsi_present_id_take(VkSwapchainKHR sc);
  * run x11_present_complete() (wsi_common_x11.c:1702), the only place chain->present_id advances
  * (wsi_common_x11.c:1444), and x11_wait_for_present() loops on present_progress_cond until its timeout
  * (wsi_common_x11.c:3075). An app that enables VK_KHR_present_wait - DXVK's frame limiter, gamescope - would pay its
- * whole wait timeout on every frame presented on this path and never see a completed present. The frame is already on
- * the server when our present returns (copy + xcb_flush), so report it as presented: a false VK_TIMEOUT blocks the
- * client on every frame. Every other chain keeps Mesa's own wait. */
+ * whole wait timeout on every frame presented on this path and never see a completed present. The direct SHM
+ * shortcut hands the image to the X server before returning; generic Mesa presents are asynchronous. */
+/* Per-chain mode and present-id record, for vkWaitForPresentKHR. The device-wide wsi_device->sw cannot be used at
+ * wait time: it is a per-call value, and on a hardware device a later software X11 chain would make an earlier
+ * dma-buf chain report success for a present that has not happened (CodeRabbit on #335, vk/src/mali_wsi.c:243/244).
+ * `done` is the highest present ID handed off by our direct SHM path; `delegated` is the highest ID handed to
+ * Mesa for asynchronous presentation. A delegated ID is not evidence of completion. */
+struct mali_wsi_id_chain {
+   VkSwapchainKHR sc;
+   bool sw;
+   bool failed;    /* the last present of this chain was rejected: a waiter must not block forever (CR #335 :324) */
+   uint64_t done;
+   uint64_t delegated;  /* highest ID passed to Mesa, not a completion */
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+   xcb_connection_t *xput_conn;
+   xcb_window_t xput_window;
+   xcb_gcontext_t xput_gc;
+   uint8_t xput_depth;
+#endif
+};
+static struct mali_wsi_id_chain mali_wsi_id_chains[16];
+static pthread_mutex_t mali_wsi_id_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* False when every slot is taken: the caller must then fail the creation rather than run an unrecorded chain whose
+ * waits would fall through to Mesa's (CodeRabbit #335, vk/src/mali_wsi.c:258). */
+static bool
+mali_wsi_id_add(VkSwapchainKHR sc, bool sw)
+{
+   bool added = false;
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   struct mali_wsi_id_chain *slot = NULL;
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++) {
+      if (mali_wsi_id_chains[i].sc == sc) { slot = &mali_wsi_id_chains[i]; break; }
+      if (!mali_wsi_id_chains[i].sc && !slot) slot = &mali_wsi_id_chains[i];
+   }
+   if (slot) { *slot = (struct mali_wsi_id_chain){.sc = sc, .sw = sw, .done = 0}; added = true; }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+   return added;
+}
+
+static void
+mali_wsi_id_remove(VkSwapchainKHR sc)
+{
+   struct mali_wsi_id_chain removed = {0};
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         removed = mali_wsi_id_chains[i];
+         mali_wsi_id_chains[i] = (struct mali_wsi_id_chain){0};
+         break;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+   if (removed.xput_conn && removed.xput_gc) {
+      xcb_free_gc(removed.xput_conn, removed.xput_gc);
+      xcb_flush(removed.xput_conn);
+   }
+#else
+   (void)removed;
+#endif
+}
+
+static bool
+mali_wsi_id_get(VkSwapchainKHR sc, bool *sw, uint64_t *done, uint64_t *delegated, bool *failed)
+{
+   bool found = false;
+   /* Completion and failure come out of the same locked snapshot: read separately, a present that completes id 1
+    * and then rejects id 2 between the two reads made a wait for id 1 return OUT_OF_DATE (CR #335, :366). */
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         if (sw) *sw = mali_wsi_id_chains[i].sw;
+         if (done) *done = mali_wsi_id_chains[i].done;
+         if (delegated) *delegated = mali_wsi_id_chains[i].delegated;
+         if (failed) *failed = mali_wsi_id_chains[i].failed;
+         found = true;
+         break;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+   return found;
+}
+
+static void
+mali_wsi_id_fail(VkSwapchainKHR sc)
+{
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc)
+         mali_wsi_id_chains[i].failed = true;
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+}
+
+static void
+mali_wsi_id_queued(VkSwapchainKHR sc, uint64_t id, bool accepted)
+{
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         if (accepted)
+            mali_wsi_id_chains[i].failed = false;
+         if (id > mali_wsi_id_chains[i].delegated)
+            mali_wsi_id_chains[i].delegated = id;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+}
+
+static void
+mali_wsi_id_done(VkSwapchainKHR sc, uint64_t id)
+{
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         if (id > mali_wsi_id_chains[i].done)
+            mali_wsi_id_chains[i].done = id;
+         mali_wsi_id_chains[i].failed = false;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_wsi_wait_for_present(VkDevice device, VkSwapchainKHR swapchain, uint64_t present_id, uint64_t timeout)
 {
-   /* #323 records the instance each X11 chain was created on (mali_wsi_sw_enter_value), so this is the chain's own
-    * decision, not the device-wide one: a dma-buf chain on the same connection keeps Mesa's real present wait. */
-   bool sw = false;
-   if (mali_wsi_x11_chain_mode(swapchain, &sw) && sw)
-      return VK_SUCCESS;
+   /* Only software X11 has a private record. Our direct SHM path has
+    * handed the image to X11; a Mesa queue entry is only a pending ID. */
+   bool sw = false, failed = false;
+   uint64_t done = 0, delegated = 0;
+   if (mali_wsi_id_get(swapchain, &sw, &done, &delegated, &failed) && sw) {
+      struct timespec t0, now;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      for (;;) {
+         if (present_id <= done)
+            return VK_SUCCESS;
+         if (failed)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+         if (present_id <= delegated) {
+            /* Mesa owns this present. In particular, x11_queue_present()
+             * pushes a queue entry before x11_present_to_x11_sw() sends it.
+             * Do not manufacture completion for the asynchronous fallback. */
+            VkResult wr = wsi_WaitForPresentKHR(device, swapchain, present_id, 0);
+            if (wr != VK_TIMEOUT)
+               return wr;
+         }
+         clock_gettime(CLOCK_MONOTONIC, &now);
+         const uint64_t elapsed = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000000ull +
+                                  (uint64_t)(now.tv_nsec - t0.tv_nsec);
+         if (timeout != UINT64_MAX && elapsed >= timeout)
+            return VK_TIMEOUT;
+         uint64_t sleep_ns = 1000000;
+         if (timeout != UINT64_MAX && timeout - elapsed < sleep_ns)
+            sleep_ns = timeout - elapsed;
+         struct timespec ts = {0, (long)sleep_ns};
+         nanosleep(&ts, NULL);
+         if (!mali_wsi_id_get(swapchain, &sw, &done, &delegated, &failed) || !sw)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+      }
+   }
    return wsi_WaitForPresentKHR(device, swapchain, present_id, timeout);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 mali_wsi_destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *alloc)
 {
+   mali_wsi_id_remove(swapchain);
    /* x11_image_finish() reads chain->base.wsi->sw (wsi_common_x11.c:2807) and takes the DRI3 branch unless it is set,
     * so a chain created on the software path must be destroyed on it: a no-MIT-SHM server otherwise gets a
     * xcb_sync_destroy_fence on a fence x11_image_init never created. Recorded per chain at creation (CR #323 T2). */
@@ -1094,6 +1243,191 @@ mali_x11_shm_drain(struct mali_x11_shm *st, bool force)
 #endif
 }
 
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+/* Mesa has no completion event for its software PutImage queue. For the
+ * supported linear BGRA8 XCB/Xlib fallback with present-wait enabled, own the
+ * final handoff while leaving generic WSI submission and synchronization
+ * intact. A checked X request acknowledges delivery to the X server, not
+ * physical scanout. Other formats/platforms keep Mesa's existing path. */
+static VkResult
+mali_x11_xput_present(struct wsi_swapchain *chain, uint32_t image_index,
+                       uint64_t present_id, const VkPresentRegionKHR *damage)
+{
+   (void)damage; /* presenting the full image is permitted */
+   VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)chain;
+   struct mali_wsi_id_chain state = {0};
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         state = mali_wsi_id_chains[i];
+         break;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+   xcb_connection_t *conn = state.xput_conn;
+   if (!conn || !state.xput_gc || xcb_connection_has_error(conn))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   if (image_index >= chain->image_count)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   struct wsi_image *img = chain->get_wsi_image(chain, image_index);
+   const uint32_t w = chain->image_info.create.extent.width;
+   const uint32_t h = chain->image_info.create.extent.height;
+   const uint32_t stride = img ? img->row_pitches[0] : 0;
+   if (!img || !img->cpu_map || !w || !h || h > INT16_MAX + 1u ||
+       stride % 4 || stride / 4 < w || stride / 4 > UINT16_MAX ||
+       (uint64_t)stride * h > img->sizes[0])
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* The generic WSI path has already submitted the semaphore waits.
+    * Check its image fence too, even in a mixed-mode present. */
+   VkResult r = chain->wsi->WaitForFences(chain->device, 1,
+                                         &chain->fences[image_index], true, UINT64_MAX);
+   if (r != VK_SUCCESS)
+      return r;
+   present_image_cpu_sync(mali_device_from_handle(chain->device),
+                          mali_image_from_handle(img->image), image_index);
+
+   xcb_get_geometry_reply_t *geom =
+      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, state.xput_window), NULL);
+   if (!geom)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   const bool same = geom->width == w && geom->height == h && geom->depth == state.xput_depth;
+   free(geom);
+   if (!same)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* Preserve row pitch, including padding (clipped by the window).
+    * Reserve the extra BIG-REQUESTS length word, and split by whole rows. */
+   const uint64_t max_req = (uint64_t)xcb_get_maximum_request_length(conn) * 4;
+   const uint64_t overhead = sizeof(xcb_put_image_request_t) + 4;
+   if (max_req <= overhead || (max_req - overhead) / stride == 0)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   uint64_t rows = (max_req - overhead) / stride;
+   if (rows > UINT32_MAX / stride)
+      rows = UINT32_MAX / stride;
+   for (uint32_t y = 0; y < h;) {
+      const uint32_t n = rows < h - y ? (uint32_t)rows : h - y;
+      xcb_void_cookie_t cookie =
+         xcb_put_image_checked(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, state.xput_window,
+                               state.xput_gc, stride / 4, n, 0, (int16_t)y, 0,
+                               state.xput_depth, n * stride,
+                               (const uint8_t *)img->cpu_map + (size_t)y * stride);
+      xcb_generic_error_t *err = xcb_request_check(conn, cookie);
+      if (err || xcb_connection_has_error(conn)) {
+         free(err);
+         return VK_ERROR_SURFACE_LOST_KHR;
+      }
+      y += n;
+   }
+   /* The server has acknowledged every stripe. Releasing the image is now
+    * safe; a failed release must not manufacture a successful receipt. */
+   r = chain->release_images(chain, 1, &image_index);
+   if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
+      mali_wsi_id_done(sc, present_id);
+   if (mali_wsi_debug())
+      fprintf(stderr, "mali_vk: x11 xput acknowledged id=%llu result=%d\n",
+              (unsigned long long)present_id, (int)r);
+   return r;
+}
+
+static VkResult
+mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
+                     struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *ci)
+{
+   if (!chain->present_wait_enabled || mali_x11_shm_find(sc) || !chain->release_images ||
+       chain->blit.type != WSI_SWAPCHAIN_NO_BLIT || chain->image_info.explicit_sync ||
+       (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
+        ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB))
+      return VK_SUCCESS;
+   xcb_connection_t *conn;
+   xcb_window_t window;
+   if (surface->platform == VK_ICD_WSI_PLATFORM_XCB) {
+      const VkIcdSurfaceXcb *s = (const VkIcdSurfaceXcb *)surface;
+      conn = s->connection;
+      window = s->window;
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+   } else if (surface->platform == VK_ICD_WSI_PLATFORM_XLIB) {
+      /* Use the same typed conversion as Mesa's X11 WSI. Never reinterpret
+       * Display * as xcb_connection_t *, and do not change event ownership. */
+      const VkIcdSurfaceXlib *s = (const VkIcdSurfaceXlib *)surface;
+      conn = s->dpy ? XGetXCBConnection(s->dpy) : NULL;
+      window = (xcb_window_t)s->window;
+#endif
+   } else {
+      return VK_SUCCESS;
+   }
+   if (!conn || xcb_connection_has_error(conn))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   const xcb_setup_t *setup = xcb_get_setup(conn);
+   if (!setup || setup->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST)
+      return VK_SUCCESS;
+   xcb_get_geometry_reply_t *geom =
+      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, window), NULL);
+   xcb_get_window_attributes_reply_t *attrs =
+      xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, window), NULL);
+   if (!geom || !attrs) {
+      free(geom);
+      free(attrs);
+      return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   uint8_t depth = geom->depth;
+   bool pixmap32 = false, bgra = false;
+   for (xcb_format_iterator_t f = xcb_setup_pixmap_formats_iterator(setup);
+        f.rem; xcb_format_next(&f))
+      if (f.data->depth == depth && f.data->bits_per_pixel == 32 && f.data->scanline_pad == 32)
+         pixmap32 = true;
+   for (xcb_screen_iterator_t scr = xcb_setup_roots_iterator(setup);
+        scr.rem; xcb_screen_next(&scr))
+      for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(scr.data);
+           d.rem; xcb_depth_next(&d))
+         if (d.data->depth == depth)
+            for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data);
+                 v.rem; xcb_visualtype_next(&v))
+               if (v.data->visual_id == attrs->visual &&
+                   v.data->red_mask == 0xff0000 && v.data->green_mask == 0xff00 &&
+                   v.data->blue_mask == 0xff)
+                  bgra = true;
+   free(geom);
+   free(attrs);
+   if (!pixmap32 || !bgra || (depth != 24 && depth != 32))
+      return VK_SUCCESS;
+   xcb_gcontext_t gc = xcb_generate_id(conn);
+   xcb_generic_error_t *err = xcb_request_check(conn,
+      xcb_create_gc_checked(conn, gc, window, XCB_GC_GRAPHICS_EXPOSURES, (uint32_t[]){0}));
+   if (err || xcb_connection_has_error(conn)) {
+      free(err);
+      return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   bool found = false;
+   pthread_mutex_lock(&mali_wsi_id_lock);
+   for (unsigned i = 0; i < sizeof(mali_wsi_id_chains) / sizeof(mali_wsi_id_chains[0]); i++)
+      if (mali_wsi_id_chains[i].sc == sc) {
+         mali_wsi_id_chains[i].xput_conn = conn;
+         mali_wsi_id_chains[i].xput_window = window;
+         mali_wsi_id_chains[i].xput_gc = gc;
+         mali_wsi_id_chains[i].xput_depth = depth;
+         found = true;
+         break;
+      }
+   pthread_mutex_unlock(&mali_wsi_id_lock);
+   if (!found) {
+      xcb_free_gc(conn, gc);
+      xcb_flush(conn);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   chain->queue_present = mali_x11_xput_present;
+   fprintf(stderr, "mali_vk: x11 xput: checked handoff for present IDs\n");
+   return VK_SUCCESS;
+}
+#else
+static VkResult
+mali_x11_xput_enable(VkSwapchainKHR sc, VkIcdSurfaceBase *surface,
+                     struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *ci)
+{
+   (void)sc; (void)surface; (void)chain; (void)ci;
+   return VK_SUCCESS;
+}
+#endif
+
 /* The one place that may wait on the server, and only because the app is asking for an image it would otherwise
  * reuse while the server is reading it: poll the connection and drain answered gates until the oldest one is in (or
  * the budget is spent). Bounded per call; -1 means the connection is gone. Never called from present. */
@@ -1753,6 +2087,13 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          if (info->pResults)
             for (uint32_t i = 0; i < info->swapchainCount; i++)
                info->pResults[i] = VK_SUCCESS;   /* the caller asked for per-swapchain results */
+         /* This path returns below, before the completion update further down: the ids are complete here (copy +
+          * xcb_flush done), so record them (CodeRabbit #335, vk/src/mali_wsi.c:825). */
+         const VkPresentIdKHR *pids = vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
+         if (pids && pids->pPresentIds)
+            for (uint32_t i = 0; i < info->swapchainCount && i < pids->swapchainCount; i++)
+               if (pids->pPresentIds[i])
+                  mali_wsi_id_done(info->pSwapchains[i], pids->pPresentIds[i]);
          /* VK_EXT_swapchain_maintenance1 present fences: wsi_common signals them at the end of the per-image GPU
           * work (wsi_common.c:2679), which this shortcut never reaches - the frame is copied and the XShmPutImage
           * is queued here, so signal them here too (#325). Without it a client that waits a present fence (the
@@ -1845,6 +2186,19 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
     * compositor costs at most the cap and never blocks the frame. Only when the swapchain asked for present-id
     * waiting: without that, wsi does not queue an id at all and there is nothing to drain. */
    const VkPresentIdKHR *ids = vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
+   /* The generic path queues work for a Mesa thread. Record submitted
+    * IDs separately; wait_for_present must observe real Mesa completion.
+    * Do not poison an unrelated chain on an ambiguous aggregate result. */
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      const bool known = info->pResults || info->swapchainCount == 1 || r == VK_SUCCESS;
+      const VkResult one = info->pResults ? info->pResults[i] : r;
+      const uint64_t id = ids && ids->pPresentIds && i < ids->swapchainCount ?
+                          ids->pPresentIds[i] : 0;
+      if (known && (one == VK_ERROR_OUT_OF_DATE_KHR || one == VK_ERROR_SURFACE_LOST_KHR))
+         mali_wsi_id_fail(info->pSwapchains[i]);
+      else if (!known || one == VK_SUCCESS || one == VK_SUBOPTIMAL_KHR)
+         mali_wsi_id_queued(info->pSwapchains[i], id, known);
+   }
    if (r == VK_SUCCESS && ids) {
       for (uint32_t i = 0; i < info->swapchainCount && i < ids->swapchainCount; i++) {
          VK_FROM_HANDLE(wsi_swapchain, chain, info->pSwapchains[i]);
@@ -1969,9 +2323,25 @@ mali_wsi_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *ci,
       fprintf(stderr, "mali_vk: wsi: no free X11 chain slot (%u); swapchain creation refused\n",
               (unsigned)(sizeof(mali_wsi_x11_chains) / sizeof(mali_wsi_x11_chains[0])));
    }
-   if (r == VK_SUCCESS && pdev->vk.wsi_device->sw) {
+   if (r == VK_SUCCESS && x11_surface && pdev->vk.wsi_device->sw) {
       VK_FROM_HANDLE(wsi_swapchain, chain, *out);
-      mali_x11_shm_create(*out, surface, chain, ci);
+      if (!mali_wsi_id_add(*out, true)) {
+         fprintf(stderr, "mali_vk: wsi: no free present-id slot; swapchain creation refused\n");
+         mali_wsi_x11_chain_remove(*out);
+         wsi_DestroySwapchainKHR(device, *out, alloc);
+         *out = VK_NULL_HANDLE;
+         r = VK_ERROR_TOO_MANY_OBJECTS;
+      } else {
+         mali_x11_shm_create(*out, surface, chain, ci);
+         r = mali_x11_xput_enable(*out, surface, chain, ci);
+         if (r != VK_SUCCESS) {
+            mali_wsi_id_remove(*out);
+            mali_x11_shm_destroy(*out);
+            mali_wsi_x11_chain_remove(*out);
+            wsi_DestroySwapchainKHR(device, *out, alloc);
+            *out = VK_NULL_HANDLE;
+         }
+      }
    }
    struct wsi_swapchain *created = NULL;
    if (r == VK_SUCCESS) {
@@ -1980,15 +2350,18 @@ mali_wsi_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *ci,
       created = chain;
       mali_wsi_info_add(*out, surface, ci, chain, pdev->vk.wsi_device->sw);
    }
-   if (r == VK_SUCCESS && !wsi_dev->sw && !wsi_dev->GetMemoryFdKHR) {
+   if (r == VK_SUCCESS && !pdev->vk.wsi_device->sw && !pdev->vk.wsi_device->GetMemoryFdKHR) {
       /* Refuse cleanly instead of crashing later: this device's wsi callbacks were fetched for the software path
        * (wsi_common.c:221), so a dma-buf chain cannot present - wsi_common_x11 dereferences the NULL export
        * callback (the #323 crash on the CMF and X8). mali_wsi_sw_enter() above should already make this
        * impossible; this is the guard that keeps a future mistake a failed vkCreateSwapchainKHR, not a SIGSEGV. */
       fprintf(stderr, "mali_vk: wsi: refusing a dma-buf swapchain on a device built for the software path "
               "(GetMemoryFdKHR is NULL); MALI_WSI=dmabuf cannot work here\n");
+      mali_wsi_id_remove(*out);
+      mali_wsi_info_remove(*out);
       if (x11_surface)
          mali_wsi_x11_chain_remove(*out);
+      mali_x11_shm_destroy(*out);
       wsi_DestroySwapchainKHR(device, *out, alloc);
       *out = VK_NULL_HANDLE;
       r = VK_ERROR_INITIALIZATION_FAILED;

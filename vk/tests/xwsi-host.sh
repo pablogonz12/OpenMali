@@ -37,6 +37,19 @@ done
 # (DXVK's frame limiter, gamescope) paying its whole timeout. t_vk_xcb --present-ids presents with VkPresentIdKHR and
 # waits the id after every frame; each wait must be VK_SUCCESS, and the present must still take the shm shortcut.
 timeout 60 "$OUT/t_vk_xcb" --expect-name Mali --present-ids >"$W/pids.log" 2>&1; echo \$? >"$W/pids.rc"
+# Check actual PutImage acknowledgements, including padded rows and rejection.
+for size in 33x17 800x600; do
+   MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --present-ids --size \$size >"$W/xput-\$size.log" 2>&1; echo \$? >"$W/xput-\$size.rc"
+done
+MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --present-ids-resize >"$W/xput-resize.log" 2>&1; echo \$? >"$W/xput-resize.rc"
+MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --present-ids-capacity --size 32x32 >"$W/xput-capacity.log" 2>&1; echo \$? >"$W/xput-capacity.rc"
+# Xlib uses a real Display * with its default event owner. The no-ID
+# control must retain Mesa's normal fallback, not the checked callback.
+MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --xlib --present-ids >"$W/xlib-ids.log" 2>&1; echo \$? >"$W/xlib-ids.rc"
+MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --xlib --present-ids-resize >"$W/xlib-resize.log" 2>&1; echo \$? >"$W/xlib-resize.rc"
+MALI_WSI=xput timeout 30 "$OUT/t_vk_xcb" --expect-name Mali --xlib >"$W/xlib-control.log" 2>&1; echo \$? >"$W/xlib-control.rc"
+
+
 if command -v glxinfo >/dev/null; then
    MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_KOPPER_DRI2=1 timeout 60 glxinfo -B >"$W/glx.log" 2>&1; echo \$? >"$W/glx.rc"
 else echo skipped >"$W/glx.rc"; fi
@@ -45,9 +58,6 @@ chmod +x "$W/inner.sh"
 timeout 150 gamescope --backend headless -W 640 -H 480 -- "$W/inner.sh" >"$W/gs.log" 2>&1
 [ -f "$W/xcb.rc" ] || { echo "FAIL: the test did not run inside gamescope"; tail -20 "$W/gs.log"; exit 1; }
 grep -v alvr "$W/xcb.log"
-[ "$(cat "$W/pids.rc")" = 0 ] && grep -q '^PASS' "$W/pids.log" \
-   || { echo "FAIL: --present-ids: vkWaitForPresentKHR on the software chain"; grep -E "FAIL|WaitForPresent" "$W/pids.log" | head -3; exit 1; }
-echo "present ids: vkWaitForPresentKHR completes on the software path (was VK_TIMEOUT on every frame)"
 grep -E "present path|create_swapchain:" "$W/nodri3.log" | head -2
 # 77 = the ICD has no X11 WSI: nothing to test. Any other 77 (a dead X connection, a missing extension the test
 # needs but could not report) is a failure, not a skip.
@@ -56,6 +66,39 @@ if [ "$(cat "$W/nodri3.rc")" = 77 ]; then
       && { echo "skip: ICD without X11 WSI"; exit 0; }   # the harness' own skip: 77 stays the fixture's verdict
    echo "FAIL: exit 77 without a 'no X11 WSI' diagnostic"; tail -5 "$W/nodri3.log"; exit 1
 fi
+[ "$(cat "$W/pids.rc")" = 0 ] && grep -q '^PASS' "$W/pids.log" \
+   || { echo "FAIL: --present-ids: vkWaitForPresentKHR on the software chain"; grep -E "FAIL|WaitForPresent" "$W/pids.log" | head -3; exit 1; }
+echo "present ids: vkWaitForPresentKHR completes on the software path (was VK_TIMEOUT on every frame)"
+for case in 33x17 800x600 resize capacity; do
+   [ "$(cat "$W/xput-$case.rc")" = 0 ] && grep -q '^PASS' "$W/xput-$case.log" &&
+      grep -q 'x11 xput: checked handoff for present IDs' "$W/xput-$case.log" ||
+      { echo "FAIL: checked PutImage present IDs ($case)"; tail -15 "$W/xput-$case.log"; exit 1; }
+done
+grep -q 'PASS resize: old ID complete, rejected ID out of date' "$W/xput-resize.log" ||
+   { echo "FAIL: resize receipt not verified"; exit 1; }
+grep -q 'PASS capacity: 16 live chains, 16 refusals, slot reused' "$W/xput-capacity.log" ||
+   { echo "FAIL: present ID capacity recovery not verified"; exit 1; }
+echo "PutImage present IDs: odd-width, large window, resize and capacity recovery PASS"
+if [ "$(cat "$W/xlib-ids.rc")" = 77 ]; then
+   for case in ids resize control; do
+      [ "$(cat "$W/xlib-$case.rc")" = 77 ] &&
+         grep -qE '^skipped: (t_vk_xcb built without Xlib client|ICD does not advertise VK_KHR_xlib_surface)$' "$W/xlib-$case.log" ||
+         { echo "FAIL: invalid Xlib skip ($case)"; tail -10 "$W/xlib-$case.log"; exit 1; }
+   done
+   echo "Xlib present IDs: skipped (optional Xlib support unavailable)"
+else
+   for case in ids resize control; do
+      [ "$(cat "$W/xlib-$case.rc")" = 0 ] && grep -q '^PASS$' "$W/xlib-$case.log" &&
+         grep -q 'create_swapchain: platform=xlib' "$W/xlib-$case.log" ||
+         { echo "FAIL: Xlib presentation ($case)"; tail -15 "$W/xlib-$case.log"; exit 1; }
+   done
+   grep -q 'x11 xput: checked handoff for present IDs' "$W/xlib-ids.log" &&
+      grep -q 'PASS resize: old ID complete, rejected ID out of date' "$W/xlib-resize.log" &&
+      ! grep -q 'x11 xput: checked handoff for present IDs' "$W/xlib-control.log" ||
+      { echo "FAIL: Xlib receipt or control path"; exit 1; }
+   echo "Xlib present IDs: checked handoff, resize rejection and no-ID control PASS"
+fi
+
 [ "$(cat "$W/nodri3.rc")" = 0 ] && grep -q '^PASS' "$W/nodri3.log" && ! grep -q 'SUBOPTIMAL' "$W/nodri3.log" \
    && grep -qE "present path: shm=[01] dri3=0 \(software\)" "$W/nodri3.log" \
    || { echo "FAIL: X11 software present default"; tail -5 "$W/nodri3.log"; exit 1; }

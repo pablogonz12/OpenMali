@@ -17,6 +17,10 @@
  * Without --direct the Vulkan loader is used (VK_DRIVER_FILES selects the ICD). */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_XCB_KHR
+#if defined(HAVE_XLIB_CLIENT)
+#define VK_USE_PLATFORM_XLIB_KHR
+#include <X11/Xlib-xcb.h>
+#endif
 #if defined(HAVE_WAYLAND_CLIENT)
 #define VK_USE_PLATFORM_WAYLAND_KHR 1
 #endif
@@ -682,7 +686,8 @@ main(int argc, char **argv)
 {
    const char *direct = NULL, *expect = NULL, *spv_dir = "shader";
    int pixels = 0, draw = 0, textured = 0, depth = 0, blend = 0, wlfirst = 0, pressup = 0, caps2 = 0, twoconn = 0;
-   int present_ids = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
+   int present_ids = 0, present_ids_resize = 0, present_ids_capacity = 0, shm_leak_exit = 0, shm_alive_ms = 0, shm_gate_hold = 0;
+   bool use_xlib = false;
    unsigned win_w = W, win_h = H;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--size") && i + 1 < argc) {
@@ -692,6 +697,7 @@ main(int argc, char **argv)
             return 2;
          }
       } else if (!strcmp(argv[i], "--direct") && i + 1 < argc) direct = argv[++i];
+      else if (!strcmp(argv[i], "--xlib")) use_xlib = true;
       else if (!strcmp(argv[i], "--pixels")) pixels = 1;
       else if (!strcmp(argv[i], "--draw")) draw = 1;
       else if (!strcmp(argv[i], "--textured")) textured = 1;
@@ -704,12 +710,26 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--spv-dir") && i + 1 < argc) spv_dir = argv[++i];
       else if (!strcmp(argv[i], "--expect-name") && i + 1 < argc) expect = argv[++i];
       else if (!strcmp(argv[i], "--present-ids")) present_ids = 1;
+      else if (!strcmp(argv[i], "--present-ids-resize")) present_ids = present_ids_resize = 1;
+      else if (!strcmp(argv[i], "--present-ids-capacity")) present_ids = present_ids_capacity = 1;
       else if (!strcmp(argv[i], "--shm-leak-exit")) shm_leak_exit = 1;   /* xwsi-shm-leak.sh: no destroy, _exit(0) */
       else if (!strcmp(argv[i], "--shm-alive-ms") && i + 1 < argc) shm_alive_ms = atoi(argv[++i]);   /* hold the chain open */
       else if (!strcmp(argv[i], "--shm-gate-hold") && i + 1 < argc) shm_gate_hold = atoi(argv[++i]);   /* xwsi-shm-gate.sh */
       else { fprintf(stderr, "usage: t_vk_xcb [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
-                            "[--size WxH] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
-                            "[--present-ids] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
+                            "[--size WxH] [--xlib] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
+                            "[--present-ids] [--present-ids-resize] [--present-ids-capacity] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
+   }
+
+#if !defined(HAVE_XLIB_CLIENT)
+   if (use_xlib) {
+      puts("skipped: t_vk_xcb built without Xlib client");
+      return 77;
+   }
+#endif
+   if (use_xlib && (pressup || caps2 || twoconn || wlfirst || present_ids_capacity ||
+                   shm_leak_exit || shm_alive_ms || shm_gate_hold)) {
+      fputs("FAIL --xlib requires the single-window present test\n", stderr);
+      return 2;
    }
 
    void *lib = direct ? dlopen(direct, RTLD_NOW | RTLD_LOCAL) : dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -730,34 +750,58 @@ main(int argc, char **argv)
 #endif
 
    int scr;
-   xcb_connection_t *c = xcb_connect(NULL, &scr);
-   if (xcb_connection_has_error(c)) { printf("skipped: no X server ($DISPLAY)\n"); return 77; }
+   xcb_connection_t *c;
+#if defined(HAVE_XLIB_CLIENT)
+   Display *dpy = NULL;
+   if (use_xlib) {
+      REQ(XInitThreads(), "XInitThreads");
+      dpy = XOpenDisplay(NULL);
+      if (!dpy) { puts("skipped: no X server for Xlib"); return 77; }
+      /* Keep the normal Xlib event owner; Mesa and the ICD share its XCB connection. */
+      scr = DefaultScreen(dpy);
+      c = XGetXCBConnection(dpy);
+   } else
+#endif
+      c = xcb_connect(NULL, &scr);
+   if (!c || xcb_connection_has_error(c)) { puts("skipped: no X server ($DISPLAY)"); return 77; }
 
+   const char *platform_ext = use_xlib ? "VK_KHR_xlib_surface" : "VK_KHR_xcb_surface";
    IPFN(NULL, EnumerateInstanceExtensionProperties);
    uint32_t n = 0;
    CK(EnumerateInstanceExtensionProperties(NULL, &n, NULL));
    VkExtensionProperties *ep = calloc(n + 1, sizeof *ep);
    CK(EnumerateInstanceExtensionProperties(NULL, &n, ep));
-   int has_surf = 0, has_xcb = 0;
+   int has_surf = 0, has_platform = 0;
    for (uint32_t i = 0; i < n; i++) {
       has_surf |= !strcmp(ep[i].extensionName, "VK_KHR_surface");
-      has_xcb |= !strcmp(ep[i].extensionName, "VK_KHR_xcb_surface");
+      has_platform |= !strcmp(ep[i].extensionName, platform_ext);
    }
    free(ep);
-   if (!has_surf || !has_xcb) { printf("skipped: ICD does not advertise VK_KHR_xcb_surface\n"); return 77; }
+   if (!has_surf || !has_platform) {
+      printf("skipped: ICD does not advertise %s\n", platform_ext);
+      return 77;
+   }
 
    const xcb_setup_t *setup = xcb_get_setup(c);
    xcb_screen_iterator_t sit = xcb_setup_roots_iterator(setup);
    for (int i = 0; i < scr; i++) xcb_screen_next(&sit);
    xcb_screen_t *s = sit.data;
    xcb_window_t win = xcb_generate_id(c);
-   uint32_t vals[2] = {s->black_pixel, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+   uint32_t vals[3] = {s->black_pixel, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY, 0};
+   uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+   if (present_ids_resize) {
+      /* Avoid the window manager redirecting ConfigureWindow. Only the
+       * synthetic resize test needs a directly controlled X11 window. */
+      vals[2] = vals[1];
+      vals[1] = 1;
+      mask |= XCB_CW_OVERRIDE_REDIRECT;
+   }
    xcb_create_window(c, XCB_COPY_FROM_PARENT, win, s->root, 0, 0, win_w, win_h, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, s->root_visual,
-                     XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
+                     mask, vals);
    xcb_map_window(c, win);
    xcb_flush(c);
 
-   const char *iexts[] = {"VK_KHR_surface", "VK_KHR_xcb_surface"};
+   const char *iexts[] = {"VK_KHR_surface", platform_ext};
    VkInstance inst;
    CK(((PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance"))(
       &(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -772,6 +816,10 @@ main(int argc, char **argv)
    IPFN(inst, GetPhysicalDeviceQueueFamilyProperties);
    IPFN(inst, GetPhysicalDeviceMemoryProperties);
    IPFN(inst, CreateXcbSurfaceKHR);
+#if defined(HAVE_XLIB_CLIENT)
+   IPFN(inst, CreateXlibSurfaceKHR);
+   IPFN(inst, GetPhysicalDeviceXlibPresentationSupportKHR);
+#endif
    IPFN(inst, GetPhysicalDeviceSurfaceSupportKHR);
    IPFN(inst, GetPhysicalDeviceSurfaceCapabilitiesKHR);
    IPFN(inst, GetPhysicalDeviceSurfaceFormatsKHR);
@@ -802,12 +850,29 @@ main(int argc, char **argv)
    free(qf);
 
    VkSurfaceKHR surf;
-   CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
-                                                             .connection = c, .window = win}, NULL, &surf));
+#if defined(HAVE_XLIB_CLIENT)
+   if (use_xlib) {
+      REQ(CreateXlibSurfaceKHR, "no vkCreateXlibSurfaceKHR");
+      CK(CreateXlibSurfaceKHR(inst, &(VkXlibSurfaceCreateInfoKHR){
+                                 .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+                                 .dpy = dpy, .window = win}, NULL, &surf));
+   } else
+#endif
+      CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){
+                                .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+                                .connection = c, .window = win}, NULL, &surf));
    VkBool32 sup = VK_FALSE;
    CK(GetPhysicalDeviceSurfaceSupportKHR(pd, fam, surf, &sup));
    REQ(sup, "surface not supported by the graphics queue");
-   REQ(GetPhysicalDeviceXcbPresentationSupportKHR(pd, fam, c, s->root_visual), "xcb presentation support is false");
+#if defined(HAVE_XLIB_CLIENT)
+   if (use_xlib) {
+      REQ(GetPhysicalDeviceXlibPresentationSupportKHR &&
+          GetPhysicalDeviceXlibPresentationSupportKHR(pd, fam, dpy, s->root_visual),
+          "Xlib presentation support is false");
+   } else
+#endif
+      REQ(GetPhysicalDeviceXcbPresentationSupportKHR(pd, fam, c, s->root_visual),
+          "xcb presentation support is false");
 
    VkSurfaceCapabilitiesKHR caps;
    CK(GetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps));
@@ -879,8 +944,7 @@ main(int argc, char **argv)
    if (ext.width == 0xFFFFFFFFu) ext = (VkExtent2D){win_w, win_h};
    uint32_t want = caps.minImageCount + 1;
    if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
-   VkSwapchainKHR sc;
-   CK(CreateSwapchainKHR(dev, &(VkSwapchainCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+   VkSwapchainCreateInfoKHR swap_ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
                                                           .surface = surf, .minImageCount = want,
                                                           .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
                                                           .imageExtent = ext, .imageArrayLayers = 1,
@@ -889,7 +953,59 @@ main(int argc, char **argv)
                                                           .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
                                                           .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
                                                           .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-                                                          .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE}, NULL, &sc));
+                                                          .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+   VkSwapchainKHR sc;
+   if (present_ids_capacity) {
+      /* Independent windows/surfaces keep every successful creation valid.
+       * Force a 17th chain to fail repeatedly, release a slot, then prove
+       * it can be reused. No images are acquired on these temporary chains. */
+      enum { CAPACITY = 16 };
+      xcb_window_t windows[CAPACITY + 1] = {0};
+      VkSurfaceKHR surfaces[CAPACITY + 1] = {0};
+      VkSwapchainKHR chains[CAPACITY] = {0};
+      for (unsigned i = 0; i <= CAPACITY; ++i) {
+         windows[i] = xcb_generate_id(c);
+         uint32_t attributes[] = {s->black_pixel, 1};
+         xcb_generic_error_t *error = xcb_request_check(c,
+            xcb_create_window_checked(c, XCB_COPY_FROM_PARENT, windows[i], s->root,
+                                      0, 0, ext.width, ext.height, 0,
+                                      XCB_WINDOW_CLASS_INPUT_OUTPUT, s->root_visual,
+                                      XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT,
+                                      attributes));
+         if (error) {
+            free(error);
+            REQ(false, "create capacity window");
+         }
+         xcb_map_window(c, windows[i]);
+         CK(CreateXcbSurfaceKHR(inst, &(VkXcbSurfaceCreateInfoKHR){
+               .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+               .connection = c, .window = windows[i]}, NULL, &surfaces[i]));
+      }
+      VkSwapchainCreateInfoKHR trial = swap_ci;
+      for (unsigned i = 0; i < CAPACITY; ++i) {
+         trial.surface = surfaces[i];
+         CK(CreateSwapchainKHR(dev, &trial, NULL, &chains[i]));
+      }
+      trial.surface = surfaces[CAPACITY];
+      for (unsigned i = 0; i < CAPACITY; ++i) {
+         VkSwapchainKHR refused = VK_NULL_HANDLE;
+         VkResult result = CreateSwapchainKHR(dev, &trial, NULL, &refused);
+         REQ(result == VK_ERROR_TOO_MANY_OBJECTS && refused == VK_NULL_HANDLE,
+             "capacity refusal must leave no chain");
+      }
+      DestroySwapchainKHR(dev, chains[0], NULL);
+      chains[0] = VK_NULL_HANDLE;
+      CK(CreateSwapchainKHR(dev, &trial, NULL, &chains[0]));
+      for (unsigned i = 0; i < CAPACITY; ++i)
+         DestroySwapchainKHR(dev, chains[i], NULL);
+      for (unsigned i = 0; i <= CAPACITY; ++i) {
+         DestroySurfaceKHR(inst, surfaces[i], NULL);
+         xcb_destroy_window(c, windows[i]);
+      }
+      xcb_flush(c);
+      puts("PASS capacity: 16 live chains, 16 refusals, slot reused");
+   }
+   CK(CreateSwapchainKHR(dev, &swap_ci, NULL, &sc));
    uint32_t ni = 0;
    CK(GetSwapchainImagesKHR(dev, sc, &ni, NULL));
    REQ(ni >= want, "fewer swapchain images than requested");
@@ -1188,6 +1304,16 @@ main(int argc, char **argv)
                                            .pWaitSemaphores = &acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1,
                                            .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &done[idx]},
                      fence));
+      if (present_ids_resize && f == 1) {
+         uint32_t changed_width = ext.width + 1;
+         xcb_generic_error_t *err = xcb_request_check(
+            c, xcb_configure_window_checked(c, win, XCB_CONFIG_WINDOW_WIDTH, &changed_width));
+         REQ(!err, "configure window for present-ID resize");
+         free(err);
+         xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(c, xcb_get_geometry(c, win), NULL);
+         REQ(geom && geom->width != ext.width, "window resize did not take effect");
+         free(geom);
+      }
       VkResult pres = VK_SUCCESS;
       const uint64_t pid = (uint64_t)f + 1;
       VkPresentIdKHR pids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = NULL, .swapchainCount = 1,
@@ -1197,9 +1323,28 @@ main(int argc, char **argv)
                                                  .waitSemaphoreCount = 1,
                                                  .pWaitSemaphores = &done[idx], .swapchainCount = 1, .pSwapchains = &sc,
                                                  .pImageIndices = &idx, .pResults = &pres});
+      if (present_ids_resize && f == 1) {
+         REQ(r == VK_ERROR_OUT_OF_DATE_KHR && pres == VK_ERROR_OUT_OF_DATE_KHR,
+             "resized window must reject the new present");
+         REQ(WaitForPresentKHR(dev, sc, pid - 1, 0) == VK_SUCCESS,
+             "resize must preserve previously acknowledged present");
+         REQ(WaitForPresentKHR(dev, sc, pid, 0) == VK_ERROR_OUT_OF_DATE_KHR,
+             "rejected present must not report completion");
+         CK(WaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+         puts("PASS resize: old ID complete, rejected ID out of date");
+         break;
+      }
       if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "FAIL present frame %d = %d\n", f, (int)r); return 1; }
       REQ(pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR, "per-swapchain present result");
       if (present_ids) {
+         /* The next ID has not been submitted. A zero-time poll must not
+          * claim that an arbitrary future frame was already presented. */
+         VkResult pending = WaitForPresentKHR(dev, sc, pid + 1, 0);
+         if (pending != VK_TIMEOUT) {
+            fprintf(stderr, "FAIL future present ID %llu poll returned %d (expected VK_TIMEOUT)\n",
+                    (unsigned long long)(pid + 1), (int)pending);
+            return 1;
+         }
          /* The id above has to be tracked by whatever presented the frame. A shortcut that copies the image and
           * returns without telling wsi leaves this wait on the app's own timeout - a blocked frame on every present
           * (CR #289/#288 "Record present IDs on the shared-memory present path"). */
@@ -1333,7 +1478,12 @@ main(int argc, char **argv)
    DestroySurfaceKHR(inst, surf, NULL);
    DestroyInstance(inst, NULL);
    xcb_destroy_window(c, win);
-   xcb_disconnect(c);
+#if defined(HAVE_XLIB_CLIENT)
+   if (use_xlib)
+      XCloseDisplay(dpy);
+   else
+#endif
+      xcb_disconnect(c);
    printf(rc ? "FAIL\n" : "PASS\n");
    return rc;
 }
