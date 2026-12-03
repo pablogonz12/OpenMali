@@ -424,7 +424,10 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysic
 {
    memset(&p->imageFormatProperties, 0, sizeof p->imageFormatProperties);
    const VkPhysicalDeviceExternalImageFormatInfo *ext = vk_find_struct_const(info->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
-   if (ext && ext->handleType && ext->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   /* Reject unsupported external pairs before populating imageFormatProperties, which must stay zero on refusal. */
+   if (ext && ext->handleType &&
+       (ext->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT || info->format == MALI_YCBCR_FORMAT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    VkImageTiling tiling = info->tiling;
    if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mi =
@@ -440,7 +443,6 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysic
    VkSamplerYcbcrConversionImageFormatProperties *yp = vk_find_struct(p->pNext, SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES);
    if (yp) yp->combinedImageSamplerDescriptorCount = info->format == MALI_YCBCR_FORMAT ? MALI_YCBCR_SLOTS : 1;
    VkExternalImageFormatProperties *eo = vk_find_struct(p->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
-   if (ext && ext->handleType && info->format == MALI_YCBCR_FORMAT) return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (eo) {
       eo->externalMemoryProperties = (VkExternalMemoryProperties){ 0 };
       if (ext && ext->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)

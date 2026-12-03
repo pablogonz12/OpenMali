@@ -234,6 +234,8 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
    p->maxComputeWorkgroupSubgroups = p->maxComputeWorkGroupInvocations / subgroup_size;
    p->storageTexelBufferOffsetAlignmentBytes = p->minTexelBufferOffsetAlignment;
    p->uniformTexelBufferOffsetAlignmentBytes = p->minTexelBufferOffsetAlignment;
+   p->storageTexelBufferOffsetSingleTexelAlignment = false;
+   p->uniformTexelBufferOffsetSingleTexelAlignment = false;
    p->maxBufferSize = 1u << 30;
    p->provokingVertexModePerPipeline = false;   /* the bit lives in the per-render-pass FBD and tiler context */
    p->transformFeedbackPreservesTriangleFanProvokingVertex = false;
@@ -457,6 +459,8 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .KHR_get_memory_requirements2 = true, .KHR_bind_memory2 = true, .KHR_dedicated_allocation = true, .KHR_image_format_list = true,
       .KHR_driver_properties = true, .KHR_shader_draw_parameters = true,
       .KHR_storage_buffer_storage_class = true, .KHR_relaxed_block_layout = true, .KHR_sampler_mirror_clamp_to_edge = true,
+      .KHR_16bit_storage = true, .KHR_8bit_storage = true,   /* existing tested SSBO access: t_vk_feat int16/int8 */
+      .EXT_texel_buffer_alignment = true,   /* same 256-byte alignment as core; no single-texel relaxation */
       .KHR_shader_non_semantic_info = true,
       .EXT_shader_demote_to_helper_invocation = true,   /* feature shaderDemoteToHelperInvocation: t_vk_feat demote */
       .EXT_subgroup_size_control = true,                /* t_vk_feat sgctl */
@@ -527,6 +531,7 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .shaderInt64 = true,                                              /* t_vk_feat int64 */
       .shaderInt16 = true, .storageBuffer16BitAccess = true,            /* t_vk_feat int16 */
       .shaderInt8 = true, .storageBuffer8BitAccess = true,              /* t_vk_feat int8 */
+      .texelBufferAlignment = true,   /* t_steam_caps: feature enablement and limits */
       .subgroupSizeControl = true, .computeFullSubgroups = true,        /* t_vk_feat sgctl */
       .inlineUniformBlock = true,  /* t_vk_feat inlineub */
       .shaderDemoteToHelperInvocation = true,                           /* t_vk_feat demote */
