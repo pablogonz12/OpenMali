@@ -677,8 +677,8 @@ two_conns(void)
    return 0;
 }
 
-int
-main(int argc, char **argv)
+static int
+run_xcb(int argc, char **argv)
 {
    const char *direct = NULL, *expect = NULL, *spv_dir = "shader";
    int pixels = 0, draw = 0, textured = 0, depth = 0, blend = 0, wlfirst = 0, pressup = 0, caps2 = 0, twoconn = 0;
@@ -707,7 +707,7 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--shm-leak-exit")) shm_leak_exit = 1;   /* xwsi-shm-leak.sh: no destroy, _exit(0) */
       else if (!strcmp(argv[i], "--shm-alive-ms") && i + 1 < argc) shm_alive_ms = atoi(argv[++i]);   /* hold the chain open */
       else if (!strcmp(argv[i], "--shm-gate-hold") && i + 1 < argc) shm_gate_hold = atoi(argv[++i]);   /* xwsi-shm-gate.sh */
-      else { fprintf(stderr, "usage: t_vk_xcb [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
+      else { fprintf(stderr, "usage: t_vk_xcb [--recreate] [--direct icd.so] [--pixels] [--draw|--textured|--depth|--blend] "
                             "[--size WxH] [--wl-after-x11] [--pres-support] [--spv-dir d] [--expect-name s] "
                             "[--present-ids] [--shm-leak-exit] [--shm-alive-ms N] [--shm-gate-hold N]\n"); return 2; }
    }
@@ -1336,4 +1336,17 @@ main(int argc, char **argv)
    xcb_disconnect(c);
    printf(rc ? "FAIL\n" : "PASS\n");
    return rc;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1 && !strcmp(argv[1], "--recreate")) {
+      /* Finish one complete swapchain lifetime before starting another in the same process. */
+      int rc = run_xcb(argc - 1, argv + 1);
+      if (rc)
+         return rc;
+      return run_xcb(argc - 1, argv + 1);
+   }
+   return run_xcb(argc, argv);
 }
