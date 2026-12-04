@@ -1,0 +1,9 @@
+#version 450
+// Read 64 independently initialized locations, including the final word of a 64 KiB std140 UBO.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std140) uniform S { uvec4 values[4096]; } src;
+layout(set = 0, binding = 1, std430) buffer D { uint dst[]; };
+void main() {
+   uint i = gl_GlobalInvocationID.x;
+   dst[i] = src.values[i * 65u].w;
+}
