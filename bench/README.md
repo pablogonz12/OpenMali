@@ -69,6 +69,9 @@ median frame-time difference, not isolated display time. These differences are e
 render sizes. CPU present/acquire remains `cpu_ms.present_acquire`. Timestamps are bottom-of-pipe, and on Mali the
 tiler job of one pass overlaps the previous pass's fragment job, so per-pass numbers are attribution rather than a
 strict partition; `gpu_ms` is the whole frame. An incomplete run saves its diagnostic JSON and exits nonzero.
+The shadow interval begins after particle compute; the whole-frame GPU measurement still includes compute.
+Timestamp durations handle the queue's valid counter width, including wraparound. With headless `--mega-skip post`,
+both periodic and final pixel checks read the offscreen scene, since the final output is intentionally only cleared.
 Each invocation writes a unique receipt, even with the same device, label and start time. `--out` refuses an
 existing file; choose a fresh path for each run. Receipts are published atomically without replacing earlier
 evidence. The JSON retains complete SHA-256 digests of the driver, benchmark and reaper bytes verified by
@@ -79,3 +82,13 @@ actual render dimensions and completion state, and warns about missing provenanc
 device and workload settings before comparing runs. Driver hashes and environment changes remain visible
 for intentional A/B comparisons.
 Test: `python3 -I tools/test_frametime.py`.
+
+Benchmark regression checks (no phone): `bash bench/mdbench/tests/check.sh` covers render-pass selection,
+particle-pipeline failure propagation, timestamp arithmetic and readback host visibility. It uses the pinned Mesa Vulkan headers by default;
+set `VULKAN_HEADERS` to another Vulkan-Headers `include` directory if needed. After building a native benchmark,
+`python3 bench/mdbench/tests/test_headless.py bench/mdbench/out/mdbench-native` renders five short headless
+variants on the selected host ICD, including all pass skips and periodic readback. An optional `--icd <host.so>`
+selects a host ICD directly; use the loader path with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` when
+checking validation-layer diagnostics. The test rejects validation errors or VUID diagnostics in either output
+stream even if the process exits successfully. Enable synchronization checks with
+`VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`. Layer-free runs remain supported.

@@ -369,6 +369,7 @@ static VkDescriptorSet dset[MAXF], dset_cmp;
 static Buf ubo[MAXF], vbuf, ibuf, pbuf;
 static Img tex0, texa;
 static VkQueryPool qpool;
+#define TS_PER_FRAME 5   /* frame start/end, shadow end, scene end, shadow start (after compute) */
 static Buf g_sb, g_early;
 static char g_grid[16 * 9 * 6 + 1];
 static int have_ts;
@@ -442,13 +443,12 @@ static VkShaderModule mkshader(const char *name)
 }
 
 /* kind: 0 none (fullscreen triangle), 1 cube, 2 particle instances */
-static VkPipeline mkgfx(const char *vs, const char *fs, int kind, int depth, int blend)
+static VkPipeline mkgfx(VkRenderPass render_pass, const char *vs, const char *fs, int kind, int depth, int blend)
 {
    VkShaderModule v = mkshader(vs), f = fs ? mkshader(fs) : VK_NULL_HANDLE;   /* fs == NULL: depth-only pipeline for rp_shadow */
    VkPipelineShaderStageCreateInfo st[2] = {
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main"},
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main"}};
-   VkRenderPass rpu = fs ? rp : rp_shadow;
    VkVertexInputBindingDescription vb = {0, kind == 1 ? 32 : 16, kind == 2 ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
    VkVertexInputAttributeDescription va[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}, {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}};
    if (kind == 2) va[0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -469,14 +469,54 @@ static VkPipeline mkgfx(const char *vs, const char *fs, int kind, int depth, int
    VkPipelineDynamicStateCreateInfo dsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
    VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = fs ? 2 : 1, .pStages = st, .pVertexInputState = &vi,
       .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
-      .pColorBlendState = &cb, .pDynamicState = &dsi, .layout = pl_gfx, .renderPass = rpu, .subpass = 0};
+      .pColorBlendState = &cb, .pDynamicState = &dsi, .layout = pl_gfx, .renderPass = render_pass, .subpass = 0};
    VkPipeline p;
    VkResult pr = CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gi, NULL, &p);
-   if (pr != VK_SUCCESS && kind == 2) { /* instance-rate vertex input: optional for the ICD, only compute/mixed scenes need it */
+   if (pr != VK_SUCCESS && kind == 2) { /* instance-rate vertex input: only required by scenes drawing particles */
       fprintf(stderr, "mdbench: particle pipeline (instance-rate vertex input) failed: %d\n", (int)pr); p = VK_NULL_HANDLE; pr = VK_SUCCESS; }
    VK(pr);
    DestroyShaderModule(dev, v, NULL); if (f) DestroyShaderModule(dev, f, NULL);
    return p;
+}
+
+static void create_graphics_pipelines(void)
+{
+   VkRenderPass scene_pass = O.scene == SC_MEGA ? rp_scene : rp;
+   pipe_cube = mkgfx(scene_pass, "cube.vert", "cube.frag", 1, 1, 0);
+   pipe_overdraw = mkgfx(scene_pass, "fs.vert", "overdraw.frag", 0, 0, 1);
+   pipe_alu = mkgfx(scene_pass, "fs.vert", "alu.frag", 0, 0, 0);
+   pipe_alu_b = mkgfx(scene_pass, "fs.vert", "alu.frag", 0, 0, 1);
+   pipe_tex = mkgfx(scene_pass, "fs.vert", "tex.frag", 0, 0, 0);
+   pipe_tex_b = mkgfx(scene_pass, "fs.vert", "tex.frag", 0, 0, 1);
+   pipe_part = mkgfx(scene_pass, "particle.vert", "particle.frag", 2, 0, 1);
+   if (O.scene == SC_MEGA) {
+      pipe_shadow = mkgfx(rp_shadow, "cube.vert", NULL, 1, 1, 0);
+      pipe_post = mkgfx(rp, "fs.vert", "post.frag", 0, 0, 0);
+   }
+   if (!pipe_part && make_load(O.gpu_scale, O.cpu_scale, NULL).particles_on)
+      FAIL("particle pipeline: ICD rejects instance-rate vertex input (VK_ERROR_FEATURE_NOT_PRESENT)");
+}
+
+static int readback_scene(void)
+{
+   return g_headless && O.scene == SC_MEGA && (O.mega_skip & 4);
+}
+
+static VkImage readback_image(uint32_t idx)
+{
+   return readback_scene() ? scene_img[idx].img : tcolor[idx].img;
+}
+
+static void copy_readback(VkCommandBuffer cb, uint32_t idx, VkBuffer buffer)
+{
+   VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {TW, TH, 1}};
+   CmdCopyImageToBuffer(cb, readback_image(idx), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &rg);
+   /* Fence completion alone does not make transfer writes visible to host reads. */
+   VkBufferMemoryBarrier rb = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = buffer, .offset = 0, .size = VK_WHOLE_SIZE};
+   CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &rb, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ targets (swapchain or headless images) */
@@ -531,7 +571,8 @@ static void create_targets(void)
       VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 2, .pAttachments = at, .width = TW, .height = TH, .layers = 1};
       VK(CreateFramebuffer(dev, &fi, NULL, &tfb[i]));
       if (rp_scene) {
-         scene_img[i] = mkimg(color_fmt, TW, TH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+         scene_img[i] = mkimg(color_fmt, TW, TH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                             (readback_scene() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0), VK_IMAGE_ASPECT_COLOR_BIT, 0);
          VkImageView at2[2] = {scene_img[i].view, tdepth[i].view};
          VkFramebufferCreateInfo f2 = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp_scene, .attachmentCount = 2, .pAttachments = at2, .width = TW, .height = TH, .layers = 1};
          VK(CreateFramebuffer(dev, &f2, NULL, &fb_scene[i]));
@@ -650,6 +691,24 @@ static void jpct(FILE *o, const char *name, Pct p, int last)
 
 /* per-frame records */
 static struct { size_t n, cap; double *t0, *ft, *rec, *sub, *pres, *wait, *work, *gpu, *gs, *ge, *tsh, *tsc, *tpo; int16_t *lvl; uint8_t *warm; } R;
+
+static double timestamp_ms(uint64_t start, uint64_t end)
+{
+   return (double)((end - start) & vmask) * ts_period_ms;
+}
+
+static void record_timestamps(size_t frame_index, const uint64_t ts[TS_PER_FRAME], int mega)
+{
+   if (mega) {
+      R.tsh[frame_index] = timestamp_ms(ts[4], ts[2]);
+      R.tsc[frame_index] = timestamp_ms(ts[2], ts[3]);
+      R.tpo[frame_index] = timestamp_ms(ts[3], ts[1]);
+   }
+   R.gpu[frame_index] = timestamp_ms(ts[0], ts[1]);
+   /* Absolute CSV timestamps use only valid bits; idle gaps across a counter wrap remain undefined. */
+   R.gs[frame_index] = (double)(ts[0] & vmask) * ts_period_ms;
+   R.ge[frame_index] = (double)(ts[1] & vmask) * ts_period_ms;
+}
 static void r_reserve(void)
 {
    if (R.n < R.cap) return;
@@ -701,7 +760,9 @@ int main(int argc, char **argv)
    if (!CreateInstance || !EnumIExt) FAIL("missing global entry points");
 
    /* --- wsi choice */
+#ifdef MDB_WAYLAND
    int want_wl = !strcmp(O.wsi, "wayland") || (!strcmp(O.wsi, "auto") && getenv("WAYLAND_DISPLAY"));
+#endif
    uint32_t nie = 0;
    EnumIExt(NULL, &nie, NULL);
    VkExtensionProperties *ie = calloc(nie + 1, sizeof *ie);
@@ -853,9 +914,10 @@ int main(int argc, char **argv)
    if (O.scene == SC_MEGA) {
       /* scene pass -> offscreen colour (sampled by the post pass); shadow pass -> depth only */
       VkAttachmentDescription ad2[2] = {ad[0], ad[1]};
-      ad2[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-      VkSubpassDependency dep2[2] = {dep[0], {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0}};
+      ad2[0].finalLayout = readback_scene() ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      VkSubpassDependency dep2[2] = {dep[0], {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         readback_scene() ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, readback_scene() ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT, 0}};
       VkRenderPassCreateInfo r2 = rpi; r2.pAttachments = ad2; r2.pDependencies = dep2;
       VK(CreateRenderPass(dev, &r2, NULL, &rp_scene));
       VkAttachmentDescription sd = {.format = depth_fmt, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -899,15 +961,7 @@ int main(int argc, char **argv)
 
    /* --- pipelines */
    g_phase = "pipelines";
-   pipe_cube = mkgfx("cube.vert", "cube.frag", 1, 1, 0);
-   pipe_overdraw = mkgfx("fs.vert", "overdraw.frag", 0, 0, 1);
-   pipe_alu = mkgfx("fs.vert", "alu.frag", 0, 0, 0);
-   pipe_alu_b = mkgfx("fs.vert", "alu.frag", 0, 0, 1);
-   pipe_tex = mkgfx("fs.vert", "tex.frag", 0, 0, 0);
-   pipe_tex_b = mkgfx("fs.vert", "tex.frag", 0, 0, 1);
-   pipe_part = mkgfx("particle.vert", "particle.frag", 2, 0, 1);
-   if (O.scene == SC_MEGA) { pipe_shadow = mkgfx("cube.vert", NULL, 1, 1, 0); pipe_post = mkgfx("fs.vert", "post.frag", 0, 0, 0); }
-   if (!pipe_part && (O.scene == SC_COMPUTE || O.scene == SC_MIXED)) FAIL("particle pipeline: ICD rejects instance-rate vertex input (VK_ERROR_FEATURE_NOT_PRESENT)");
+   create_graphics_pipelines();
    {
       VkShaderModule cs = mkshader("particle.comp");
       VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl_cmp,
@@ -992,7 +1046,7 @@ int main(int argc, char **argv)
       slot_frame[i] = -1;
    }
    if (have_ts) {
-      VkQueryPoolCreateInfo qpi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = (uint32_t)F * 4};
+      VkQueryPoolCreateInfo qpi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = (uint32_t)F * TS_PER_FRAME};
       VK(CreateQueryPool(dev, &qpi, NULL, &qpool));
    }
    create_targets();
@@ -1091,12 +1145,9 @@ int main(int argc, char **argv)
       double t_w = now_ms();
       R.wait[k] = t_w - t0;
       if (have_ts && slot_frame[fi] >= 0) {
-         uint64_t ts[4] = {0};
-         if (GetQueryPoolResults(dev, qpool, (uint32_t)fi * 4, cur.mega ? 4 : 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            if (cur.mega) { R.tsh[slot_frame[fi]] = (double)(ts[2] - ts[0]) * ts_period_ms; R.tsc[slot_frame[fi]] = (double)(ts[3] - ts[2]) * ts_period_ms; R.tpo[slot_frame[fi]] = (double)(ts[1] - ts[3]) * ts_period_ms; }
-            uint64_t mask = pprops.limits.timestampPeriod > 0 ? ~0ull : 0;
-            R.gpu[slot_frame[fi]] = (double)((ts[1] - ts[0]) & mask) * ts_period_ms;
-            R.gs[slot_frame[fi]] = (double)(ts[0] & vmask) * ts_period_ms; R.ge[slot_frame[fi]] = (double)(ts[1] & vmask) * ts_period_ms;   /* low timestampValidBits only; a counter narrower than 64 bits wraps (the CSV idle gap is meaningless across a wrap) */
+         uint64_t ts[TS_PER_FRAME] = {0};
+         if (GetQueryPoolResults(dev, qpool, (uint32_t)fi * TS_PER_FRAME, cur.mega ? TS_PER_FRAME : 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            record_timestamps((size_t)slot_frame[fi], ts, cur.mega);
             if (getenv("MDB_TSDBG") && (slot_frame[fi] % 30) == 0) fprintf(stderr, "mdbench: ts frame %ld t0 %llu t1 %llu d %llu wall %.3f ms\n", (long)slot_frame[fi], (unsigned long long)ts[0], (unsigned long long)ts[1], (unsigned long long)(ts[1] - ts[0]), now_ms());
          }
       }
@@ -1160,7 +1211,7 @@ int main(int argc, char **argv)
       ResetCommandBuffer(cb, 0);
       VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       VK(BeginCommandBuffer(cb, &cbi));
-      if (have_ts) { CmdResetQueryPool(cb, qpool, (uint32_t)fi * 4, 4); CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, (uint32_t)fi * 4); }
+      if (have_ts) { CmdResetQueryPool(cb, qpool, (uint32_t)fi * TS_PER_FRAME, TS_PER_FRAME); CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME); }
       float pcv[8] = {0};
       if (cur.particles_on) {
          VkBufferMemoryBarrier bm = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -1176,6 +1227,8 @@ int main(int argc, char **argv)
       }
       VkClearValue cv[2] = {{.color = {{0.04f, 0.05f, 0.09f, 1.0f}}}, {.depthStencil = {1.0f, 0}}};
       if (cur.mega) {   /* shadow pass: depth-only, same cubes from the light's point of view (cost only, nothing samples it) */
+         /* End the preceding compute interval before attributing time to the shadow pass. */
+         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 4);
          uint32_t ss = (uint32_t)O.shadow_size;
          VkRenderPassBeginInfo sb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp_shadow, .framebuffer = fb_shadow[fi], .renderArea = {{0, 0}, {ss, ss}}, .clearValueCount = 1, .pClearValues = &cv[1]};
          CmdBeginRenderPass(cb, &sb, VK_SUBPASS_CONTENTS_INLINE);
@@ -1193,7 +1246,7 @@ int main(int argc, char **argv)
             }
          }
          CmdEndRenderPass(cb);
-         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * 4 + 2);
+         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 2);
       }
       VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = cur.mega ? rp_scene : rp, .framebuffer = cur.mega ? fb_scene[idx] : tfb[idx], .renderArea = {{0, 0}, {TW, TH}}, .clearValueCount = 2, .pClearValues = cv};
       CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
@@ -1242,7 +1295,7 @@ int main(int argc, char **argv)
       }
       CmdEndRenderPass(cb);
       if (cur.mega) {   /* post pass: fullscreen tonemap into the swapchain image */
-         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * 4 + 3);
+         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 3);
          VkRenderPassBeginInfo pb2 = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = tfb[idx], .renderArea = {{0, 0}, {TW, TH}}, .clearValueCount = 2, .pClearValues = cv};
          CmdBeginRenderPass(cb, &pb2, VK_SUBPASS_CONTENTS_INLINE);
          if (!(O.mega_skip & 4)) {
@@ -1254,10 +1307,9 @@ int main(int argc, char **argv)
          }
          CmdEndRenderPass(cb);
       }
-      if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * 4 + 1);
+      if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 1);
       if (g_headless && O.readback_every > 0 && (frame % (uint64_t)O.readback_every) == 0) {
-         VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {TW, TH, 1}};
-         CmdCopyImageToBuffer(cb, tcolor[idx].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf[fi].b, 1, &rg);
+         copy_readback(cb, idx, readback_buf[fi].b);
       }
       VK(EndCommandBuffer(cb));
       double tr1 = now_ms();
@@ -1289,10 +1341,9 @@ int main(int argc, char **argv)
    VK(DeviceWaitIdle(dev));
    /* drain the last timestamps */
    if (have_ts) for (int i = 0; i < F; i++) if (slot_frame[i] >= 0) {
-      uint64_t ts[4] = {0};
-      if (GetQueryPoolResults(dev, qpool, (uint32_t)i * 4, cur.mega ? 4 : 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-         if (cur.mega) { R.tsh[slot_frame[i]] = (double)(ts[2] - ts[0]) * ts_period_ms; R.tsc[slot_frame[i]] = (double)(ts[3] - ts[2]) * ts_period_ms; R.tpo[slot_frame[i]] = (double)(ts[1] - ts[3]) * ts_period_ms; }
-         R.gpu[slot_frame[i]] = (double)(ts[1] - ts[0]) * ts_period_ms; R.gs[slot_frame[i]] = (double)(ts[0] & vmask) * ts_period_ms; R.ge[slot_frame[i]] = (double)(ts[1] & vmask) * ts_period_ms; }
+      uint64_t ts[TS_PER_FRAME] = {0};
+      if (GetQueryPoolResults(dev, qpool, (uint32_t)i * TS_PER_FRAME, cur.mega ? TS_PER_FRAME : 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+         record_timestamps((size_t)slot_frame[i], ts, cur.mega);
    }
    /* headless: read back the last rendered target once (determinism checksum + proof something was drawn) */
    if (g_headless && frame > 0) {
@@ -1303,7 +1354,6 @@ int main(int argc, char **argv)
       else ResetCommandBuffer(cb, 0);
       VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       VK(BeginCommandBuffer(cb, &cbi));
-      VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {TW, TH, 1}};
       if (rbt && rbt[0] == '2') { VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
          .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .image = tcolor[last].img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -1314,7 +1364,7 @@ int main(int argc, char **argv)
       if (rbt && rbt[0] == '3') CmdFillBuffer(cb, final_rb.b, 0, VK_WHOLE_SIZE, 0x11223344u);
       if (getenv("MDB_CLEARTEST")) { VkClearColorValue cc = {{1.0f, 0.0f, 0.0f, 1.0f}}; VkImageSubresourceRange rr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
          CmdClearColorImage(cb, tcolor[last].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &rr); }
-            if (!(rbt && (rbt[0] == '3' || rbt[0] == '4' || rbt[0] == '5'))) CmdCopyImageToBuffer(cb, tcolor[last].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, final_rb.b, 1, &rg);
+      if (!(rbt && (rbt[0] == '3' || rbt[0] == '4' || rbt[0] == '5'))) copy_readback(cb, last, final_rb.b);
       VK(EndCommandBuffer(cb));
       VK(ResetFences(dev, 1, &fen[0]));
       VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
