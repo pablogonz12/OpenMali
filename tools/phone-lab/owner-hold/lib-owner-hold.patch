@@ -1,0 +1,40 @@
+--- a/tools/phone-lab/bin/lib.sh
++++ b/tools/phone-lab/bin/lib.sh
+@@ -10,6 +10,11 @@
+ phone_lock() {
+   local n=$1 f owner cmd
+   [[ "$n" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "REFUSED: invalid phone name" >&2; return 4; }
++  if [ -e "$M/phones/$n/OWNER_HOLD" ]; then
++    PHONE_LOCK_REASON="PHONE_LOCKED by the owner (OWNER_HOLD)"
++    echo "REFUSED: $PHONE_LOCK_REASON" >&2
++    return 4
++  fi
+   mkdir -p "$M/locks" || return 4
+   f="$M/locks/$n.lock"
+   exec {MALI_LOCK_FD}>>"$f" || return 4
+@@ -45,9 +50,13 @@
+     case $c in *:*) continue;; esac
+     # 1) an endpoint adb is ALREADY connected to whose ro.serialno is this phone (mDNS adverts come and go; a live
+     #    connection does not need one — on 2026-11-21 the CMF was "device" in `adb devices` and still reported OFFLINE)
++    # With a reserved phone, an arbitrary wireless endpoint may belong to it.
++    # Use only discovery advertisements naming the requested serial in that case.
++    if ! compgen -G "$M/phones/*/OWNER_HOLD" >/dev/null; then
+     for ep in $(timeout 8 "$ADB" devices 2>/dev/null | awk '$2=="device" && $1 ~ /:/ {print $1}'); do
+       [ "$(timeout 6 "$ADB" -s "$ep" shell getprop ro.serialno 2>/dev/null | tr -d '\r\n')" = "$c" ] && { echo "$ep"; return 0; }
+     done
++    fi
+     # 2) mDNS wireless debugging
+     ep=$(timeout 10 "$ADB" mdns services 2>/dev/null | awk -v s="adb-$c-" 'index($1,s)==1 && $2=="_adb-tls-connect._tcp"{print $3; exit}')
+     [ -n "$ep" ] || continue
+@@ -59,6 +68,11 @@
+ # phone <name> -> sets P_NAME P_SERIAL P_PKG P_HZ; returns 2 unknown, 3 offline
+ phone() {
+   local want=${1:-} n ss p h c
++  [[ "$want" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "REFUSED: invalid phone name" >&2; return 4; }
++  if [ -e "$M/phones/$want/OWNER_HOLD" ]; then
++    echo "REFUSED: PHONE_LOCKED by the owner (OWNER_HOLD)" >&2
++    return 4
++  fi
+   while IFS='|' read -r n ss p h; do
+     [ "$n" = "$want" ] || continue
+     for c in $ss; do
