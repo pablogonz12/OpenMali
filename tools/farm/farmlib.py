@@ -213,6 +213,16 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
+def update_job(jid, fn):
+    """cross-process read-modify-write of one job file (farmd threads AND the `farm` CLI): an flock on jobs/.lock (not *.json, list_jobs ignores it)"""
+    with open(os.path.join(os.path.dirname(job_path(jid)), ".lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        j = read_json(job_path(jid))
+        fn(j)
+        write_json(job_path(jid), j)
+        return j
+
+
 def read_json(path):
     with open(path) as f:
         return json.load(f)
@@ -288,7 +298,7 @@ def job_verdict(job):
     if any(p["state"] in ("pending", "running") for p in parts):
         return "pending"
     vs = {p.get("verdict", "error") for p in parts}
-    for v in ("error", "invalid", "fail"):
+    for v in ("device_reboot", "memory_cap", "error", "invalid", "fail"):    # device-level stops never read as pass
         if v in vs:
             return v
     return "pass"
@@ -297,6 +307,7 @@ def job_verdict(job):
 # scheduling priority, lower runs first: merge gates (smoke/daily of a branch head) < bench/menu < exploratory `cases` runs < idle sweep (always last)
 SUITE_PRIO = {"smoke": 0, "daily": 0, "bench": 10, "menu": 10, "cases": 20, "sweep": 30}
 GATE_SUITES = ("smoke", "daily")
+SUPERSEDE_SUITES = ("smoke", "daily", "cases", "bench", "menu")   # never sweep
 
 
 def job_prio(job):
@@ -306,25 +317,46 @@ def job_prio(job):
     return SUITE_PRIO.get(job.get("suite"), 0)
 
 
+def stable_ref(ref):
+    """a plain branch/tag name: not empty, not HEAD, not a batch, not a revision expression (HEAD~1, main^, @{u}, a commit hash) that moves or is not a ref"""
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ref or "")) and ref != "HEAD" and not ref.startswith("HEAD") \
+        and not re.fullmatch(r"[0-9a-f]{7,40}", ref) and not ref.endswith("_HEAD")   # FETCH_HEAD, ORIG_HEAD, MERGE_HEAD...: operation refs that move
+
+
 def supersede_old_gates(new, jobs, is_ancestor):
     """a new gate job (smoke/daily) obsoletes the pending parts of older gate jobs of the same line of commits: same repo, suite, env and
     --only, an older commit that is an ancestor of the new one (is_ancestor(old, new)), and only the classes the new job covers. Running and
-    finished parts stay. Marks the parts cancelled in the stored jobs and returns [(job id, old commit, [classes])]"""
+    finished parts stay. Jobs of OTHER suites (cases/bench/menu/daily vs smoke...) of the same repo and the same named ref (not HEAD, not a
+    batch) at an older ancestor commit are superseded too: that head is dead, its pending diagnostics are moot (a tip that changed is
+    never what the lane wants measured). Marks the parts cancelled in the stored jobs and returns [(job id, old commit, [classes])]"""
     out = []
     if new.get("suite") not in GATE_SUITES or new.get("auto") or new.get("keep_old"):
         return out
     for j in jobs:
-        if (j["id"] == new["id"] or j.get("suite") != new["suite"] or j.get("repo") != new.get("repo") or j.get("auto")
-                or (j.get("env") or {}) != (new.get("env") or {}) or (j.get("only") or "") != (new.get("only") or "")
+        same = (j.get("suite") == new["suite"] and (j.get("env") or {}) == (new.get("env") or {})
+                and (j.get("only") or "") == (new.get("only") or ""))
+        ref = new.get("ref") or ""
+        sibling = (not same and j.get("suite") != new["suite"] and j.get("suite") in SUPERSEDE_SUITES and stable_ref(ref) and j.get("ref") == ref)
+        if (j["id"] == new["id"] or not (same or sibling) or j.get("repo") != new.get("repo") or j.get("auto")
                 or j["commit"] == new["commit"] or j.get("seq", 0) > new.get("seq", 0) or not is_ancestor(j["commit"], new["commit"])):
             continue
         cs = [c for c, p in j["parts"].items() if p["state"] == "pending" and c in new["parts"]]
         if not cs:
             continue
-        for c in cs:
-            j["parts"][c]["state"] = "cancelled"
-        write_json(job_path(j["id"]), j)
-        out.append((j["id"], j["commit"], cs))
+        done = []
+
+        def cancel(x):                                    # re-check under the lock: a worker may have started the part since our snapshot
+            parts = x["parts"]
+            for c in cs:
+                if parts.get(c, {}).get("state") == "pending":
+                    parts[c]["state"] = "cancelled"
+                    done.append(c)
+        try:
+            fresh = update_job(j["id"], cancel)
+        except (OSError, ValueError, KeyError):
+            continue                                      # cannot confirm the current state or save the change
+        if done:
+            out.append((fresh["id"], fresh["commit"], done))
     return out
 
 
@@ -348,9 +380,13 @@ def queue_view(jobs, order):
 def new_job(ref, commit, dirty, suite, need, env, repo_name, cases=None, repeat=1, only="", auto=False, pin="", prio=None, keep_old=False):
     base = time.strftime("%Y%m%d-%H%M%S") + "-" + commit[:8]
     jid, n = base, 1
-    while os.path.exists(job_path(jid)):
-        n += 1
-        jid = f"{base}-{n}"
+    while True:                                           # O_EXCL: two submits in the same second never share an id
+        try:
+            os.close(os.open(job_path(jid), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except FileExistsError:
+            n += 1
+            jid = f"{base}-{n}"
     job = {"id": jid, "ref": ref, "commit": commit, "dirty": dirty, "suite": suite, "env": env, "repo": repo_name,
            "created": now(), "seq": time.time_ns(), "so_sha256": None, "build": None,
            "prio": int(prio) if prio is not None else SUITE_PRIO.get(suite, 0),

@@ -14,6 +14,7 @@
 
 #include "mali_cmd.h"
 #include "mali_image.h"
+#include "mali_crc.h"
 #include "mali_meta.h"
 #include "mali_meta_vk.h"
 #include "mali_bc.h"
@@ -25,6 +26,19 @@
 __attribute__((weak)) void mali_cmd_push_frame(struct mali_cmd_buffer *cmd, const struct mali_frame *f);
 
 #define CMD(h) struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk_command_buffer_from_handle(h))
+
+/* M15: copy destinations are GPU-written; the fence wait for this submission only CSYNCs marked BOs (vk/MEMORY.md). */
+static void
+mark_dst_buf(struct mali_cmd_buffer *cmd, struct vk_buffer *b)
+{
+   mali_cmd_mark_buffer_written(cmd, vk_buffer_to_handle(b));
+}
+
+static void
+mark_dst_img(struct mali_cmd_buffer *cmd, struct mali_image *img)
+{
+   mali_cmd_mark_image_written(cmd, mali_image_to_handle(img));
+}
 
 /* ---- per command buffer persistent memory (descriptor sets, staged update data) ---- */
 static pthread_mutex_t g_tab_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -92,33 +106,45 @@ fail(struct mali_cmd_buffer *cmd, VkResult r)
 }
 
 /* Plans -> frames. Consumes (frees) the list. */
+/* One line, never silently: the failing command's name and the reason. The VkResult alone (FEATURE_NOT_PRESENT at
+ * vkEndCommandBuffer, from mali_cmd.c's sticky error) is what apps report as a black screen (HL2 + wined3d), and it
+ * does not say whether the cause is a tiled image, an in-pass record, a plan limit or an out-of-memory. */
 static void
-emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err)
+emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err, const char *op)
 {
    if (plan_err) {
+      fprintf(stderr, "mali_vk: %s: plan error %d -> VK_ERROR_FEATURE_NOT_PRESENT\n", op, plan_err);
       if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: plan error %d\n", plan_err);
       fail(cmd, plan_err == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_FEATURE_NOT_PRESENT);
       mali_meta_list_free(l);
       return;
    }
-   if (!mali_cmd_push_frame || cmd->in_render) {
-      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_meta_vk: meta op %s\n", cmd->in_render ? "inside render pass" : "no push_frame");
+   if (!mali_cmd_push_frame) {
+      fprintf(stderr, "mali_vk: %s: no meta frame push hook -> VK_ERROR_FEATURE_NOT_PRESENT\n", op);
       fail(cmd, VK_ERROR_FEATURE_NOT_PRESENT);
       mali_meta_list_free(l);
       return;
    }
+   /* Recorded inside a render pass: the frame is queued and pushed right after the pass' own frame
+    * (mali_cmd_push_frame_deferred, mali_cmd.c), which is what "in submission order with the pass" means on one
+    * in-order CS ring. Legal Vulkan, no longer an error. */
+   if (cmd->in_render && getenv("MALI_META_DBG"))
+      fprintf(stderr, "mali_meta_vk: %s deferred to the end of the render pass\n", op);
    struct mali_meta_mem *mem = mem_of(cmd);
-   if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: emit %u jobs\n", l->n);
+   if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: %s: emit %u jobs\n", op, l->n);
    for (unsigned i = 0; i < l->n; i++) {
       struct mali_frame f;
       memset(&f, 0, sizeof f);
       f.compute = true;
+      f.profile_meta = true;
       int r = mem ? mali_meta_materialize(&l->j[i], mem, &f.disp) : -ENOMEM;
       if (r) {
+         fprintf(stderr, "mali_vk: %s: materialize failed (%d) -> %s\n", op, r,
+                 r == -ENOMEM ? "VK_ERROR_OUT_OF_DEVICE_MEMORY" : "VK_ERROR_FEATURE_NOT_PRESENT");
          fail(cmd, r == -ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_FEATURE_NOT_PRESENT);
          break;
       }
-      mali_cmd_push_frame(cmd, &f);
+      mali_cmd_push_frame_deferred(cmd, &f);
    }
    mali_meta_list_free(l);
 }
@@ -127,7 +153,7 @@ emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err)
 void
 mali_meta_vk_emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err)
 {
-   emit(cmd, l, plan_err);
+   emit(cmd, l, plan_err, "query");
 }
 
 /* ---- surfaces ---- */
@@ -211,6 +237,7 @@ mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
    struct vk_buffer *src = vk_buffer_from_handle(ci->srcBuffer), *dst = vk_buffer_from_handle(ci->dstBuffer);
    struct mali_meta_list l = { 0 };
    int r = 0;
+   mark_dst_buf(cmd, dst);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
       const VkBufferCopy2 *g = &ci->pRegions[i];
       struct mali_meta_surf s, d;
@@ -218,7 +245,7 @@ mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
       buf_surf(&d, dst, g->dstOffset);
       r = mali_meta_plan_buffer_copy(&l, &d, &s, g->size);
    }
-   emit(cmd, &l, r);
+   emit(cmd, &l, r, "CmdCopyBuffer2");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -226,8 +253,10 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_state, CRC_DEAD_COPY);
    struct mali_meta_list l = { 0 };
    int r = 0;
+   mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
       const VkImageCopy2 *g = &ci->pRegions[i];
       /* D+S images are two planes: a region naming both aspects copies the depth plane, then the stencil plane */
@@ -259,7 +288,7 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
          }
       }
    }
-   emit(cmd, &l, r);
+   emit(cmd, &l, r, "CmdCopyImage2");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -268,8 +297,10 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(ci->srcBuffer);
    struct mali_image *img = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(img->crc_state, CRC_DEAD_COPY);
    struct mali_meta_list l = { 0 };
    int r = 0;
+   mark_dst_img(cmd, img);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
       const VkBufferImageCopy2 *g = &ci->pRegions[i];
       struct mali_meta_surf s, d;
@@ -288,7 +319,7 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
       if (!r && img->bc)
          r = bc_decode(&l, img, g->imageSubresource, g->imageOffset, g->imageExtent);
    }
-   emit(cmd, &l, r);
+   emit(cmd, &l, r, "CmdCopyBufferToImage2");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -299,6 +330,7 @@ mali_CmdCopyImageToBuffer2(VkCommandBuffer h, const VkCopyImageToBufferInfo2 *ci
    struct vk_buffer *buf = vk_buffer_from_handle(ci->dstBuffer);
    struct mali_meta_list l = { 0 };
    int r = 0;
+   mark_dst_buf(cmd, buf);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
       const VkBufferImageCopy2 *g = &ci->pRegions[i];
       struct mali_meta_surf s, d;
@@ -316,7 +348,7 @@ mali_CmdCopyImageToBuffer2(VkCommandBuffer h, const VkCopyImageToBufferInfo2 *ci
       if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: i2b src va %llx size %llu off %llu row %u slice %u | dst va %llx size %llu row %u | ex %u ey %u bs %u\n", (unsigned long long)s.va, (unsigned long long)s.size, (unsigned long long)s.off, s.row, s.slice, (unsigned long long)d.va, (unsigned long long)d.size, d.row, ex, ey, p->bs);
       r = mali_meta_plan_copy(&l, &d, &s, p->bs, ex, ey, zcount(img, g->imageSubresource, g->imageExtent));
    }
-   emit(cmd, &l, r);
+   emit(cmd, &l, r, "CmdCopyImageToBuffer2");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -326,11 +358,12 @@ mali_CmdFillBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkDeviceSize
    struct vk_buffer *buf = vk_buffer_from_handle(b);
    struct mali_meta_list l = { 0 };
    struct mali_meta_surf d;
+   mark_dst_buf(cmd, buf);   /* M15: the fill is a GPU write; an unmarked BO reads back stale after the fence wait */
    if (size == VK_WHOLE_SIZE)
       size = (buf->size - off) & ~3ull;
    buf_surf(&d, buf, off);
    int r = size ? mali_meta_plan_fill(&l, &d, size, data) : 0;
-   emit(cmd, &l, r);
+   emit(cmd, &l, r, "CmdFillBuffer");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -340,9 +373,10 @@ mali_CmdUpdateBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkDeviceSi
    struct vk_buffer *buf = vk_buffer_from_handle(b);
    struct mali_meta_list l = { 0 };
    struct mali_meta_surf d;
+   mark_dst_buf(cmd, buf);   /* M15: same as vkCmdFillBuffer: the update writes the BO on the GPU */
    buf_surf(&d, buf, off);
    int r = size ? mali_meta_plan_update(&l, &d, size, data) : 0;
-   emit(cmd, &l, r);
+   emit(cmd, &l, r, "CmdUpdateBuffer");
 }
 
 /* ---- blit / resolve ---- */
@@ -417,7 +451,7 @@ blit_gclass(int pipe, struct gdesc *g)
 
 static int
 blit_one(struct mali_meta_list *l, const struct mali_image *si, const struct mali_image *di, const VkImageBlit2 *g, VkFilter filter, bool resolve_mode,
-         const VkImageResolve2 *rg)
+         const VkImageResolve2 *rg, VkFormat src_view, VkFormat dst_view)
 {
    VkImageSubresourceLayers ss = resolve_mode ? rg->srcSubresource : g->srcSubresource, ds = resolve_mode ? rg->dstSubresource : g->dstSubresource;
    VkOffset3D so[2], dof[2];
@@ -473,11 +507,13 @@ blit_one(struct mali_meta_list *l, const struct mali_image *si, const struct mal
 
    unsigned sn, dn;
    bool sf, df, sbgra, dbgra;
-   bool same_pix = sp->pipe == dp->pipe;
+   enum pipe_format sfmt = src_view == VK_FORMAT_UNDEFINED ? sp->pipe : vk_format_to_pipe_format(src_view);
+   enum pipe_format dfmt = dst_view == VK_FORMAT_UNDEFINED ? dp->pipe : vk_format_to_pipe_format(dst_view);
+   bool same_pix = sfmt == dfmt;
    bool plain = b.s[0] == b.d[0] && b.s[1] == b.d[1] && b.s[2] == b.d[2] && b.s[3] == b.d[3];   /* 1:1, no mirror */
-   bool cls = blit_class(sp->pipe, &sn, &sf, &sbgra) && blit_class(dp->pipe, &dn, &df, &dbgra) && sn == dn && sf == df;
+   bool cls = blit_class(sfmt, &sn, &sf, &sbgra) && blit_class(dfmt, &dn, &df, &dbgra) && sn == dn && sf == df;
    struct gdesc gs, gd;
-   bool gen = !cls && blit_gclass(sp->pipe, &gs) && blit_gclass(dp->pipe, &gd) && gs.cls == gd.cls && !(gs.cls && resolve_mode);
+   bool gen = !cls && blit_gclass(sfmt, &gs) && blit_gclass(dfmt, &gd) && gs.cls == gd.cls && !(gs.cls && resolve_mode);
    if (resolve_mode && ((!cls && !gen) || !same_pix || si->lay.d.samples < 2))
       return -EINVAL;
    if (!resolve_mode && !cls && !gen) {
@@ -548,16 +584,33 @@ blit_one(struct mali_meta_list *l, const struct mali_image *si, const struct mal
    return 0;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-mali_CmdBlitImage2(VkCommandBuffer h, const VkBlitImageInfo2 *ci)
+int
+mali_meta_plan_blit_views(struct mali_meta_list *l, const struct mali_image *src, const struct mali_image *dst,
+                          const VkImageBlit2 *region, VkFormat src_view, VkFormat dst_view)
+{
+   return blit_one(l, src, dst, region, VK_FILTER_NEAREST, false, NULL, src_view, dst_view);
+}
+
+void
+mali_meta_blit_views(VkCommandBuffer h, const VkBlitImageInfo2 *ci, VkFormat src_view, VkFormat dst_view)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_state, CRC_DEAD_BLIT);
    struct mali_meta_list l = { 0 };
    int r = 0;
+   mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++)
-      r = blit_one(&l, si, di, &ci->pRegions[i], ci->filter, false, NULL);
-   emit(cmd, &l, r);
+      r = ci->filter == VK_FILTER_NEAREST ?
+          mali_meta_plan_blit_views(&l, si, di, &ci->pRegions[i], src_view, dst_view) :
+          blit_one(&l, si, di, &ci->pRegions[i], ci->filter, false, NULL, src_view, dst_view);
+   emit(cmd, &l, r, "CmdBlitImage2");
+}
+
+VKAPI_ATTR void VKAPI_CALL
+mali_CmdBlitImage2(VkCommandBuffer h, const VkBlitImageInfo2 *ci)
+{
+   mali_meta_blit_views(h, ci, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -565,11 +618,13 @@ mali_CmdResolveImage2(VkCommandBuffer h, const VkResolveImageInfo2 *ci)
 {
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
+   mali_crc_kill(di->crc_state, CRC_DEAD_RESOLVE);
    struct mali_meta_list l = { 0 };
    int r = 0;
+   mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++)
-      r = blit_one(&l, si, di, NULL, VK_FILTER_NEAREST, true, &ci->pRegions[i]);
-   emit(cmd, &l, r);
+      r = blit_one(&l, si, di, NULL, VK_FILTER_NEAREST, true, &ci->pRegions[i], VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+   emit(cmd, &l, r, "CmdResolveImage2");
 }
 
 /* ---- clears (named mali_meta_*: mali_cmd.c owns mali_CmdClear*Image for the render-target fast path; wiring falls back to these) ---- */
@@ -605,18 +660,19 @@ mali_meta_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout lo,
 {
    CMD(h);
    struct mali_image *img = mali_image_from_handle(image);
+   mali_crc_kill(img->crc_state, CRC_DEAD_CLEAR);
    struct mali_meta_list l = { 0 };
    int err = 0;
    const struct mali_plane_layout *p = mali_image_plane_for_aspect(&img->lay, VK_IMAGE_ASPECT_COLOR_BIT);
    uint32_t cst[4] = { 0 };
    if (!p) {
-      emit(cmd, &l, -EINVAL);
+      emit(cmd, &l, -EINVAL, "CmdClearColorImage");
       return;
    }
    util_format_pack_rgba(p->pipe, cst, c, 1);
    for (uint32_t i = 0; i < n && !err; i++)
       err = clear_range(&l, img, VK_IMAGE_ASPECT_COLOR_BIT, &r[i], cst);
-   emit(cmd, &l, err);
+   emit(cmd, &l, err, "CmdClearColorImage");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -646,5 +702,5 @@ mali_meta_CmdClearDepthStencilImage(VkCommandBuffer h, VkImage image, VkImageLay
          err = clear_range(&l, img, asp, &r[i], cst);
       }
    }
-   emit(cmd, &l, err);
+   emit(cmd, &l, err, "CmdClearDepthStencilImage");
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* M5 offline tests: format table, image layout, descriptor bytes vs libkbase (hardware-proven). No GPU. Usage: t_image [-v] */
 #include "../src/mali_image.h"
+#include "../src/mali_crc.h"
 #include "../src/mali_rtfmt_tab.h"
 #include "../../libkbase/include/kbase_draw.h"
 
@@ -114,6 +115,30 @@ test_rgba8(unsigned arch)
 }
 
 static void
+test_view_min_lod(unsigned arch)
+{
+   /* VK_EXT_image_view_min_lod: minLod counts from image level 0; the descriptor's minimum-LOD field (word 3, 8.8 fixed) from the view's first level. */
+   struct mali_image_desc d = { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, { 8, 8, 1 }, 4, 1, 1, false };
+   struct mali_image_layout l;
+   CHECK(mali_image_layout_init(arch, &d, &l) == 0, "min_lod layout");
+   const struct { unsigned base, levels; float min_lod; bool storage; unsigned want; } c[] = {
+      { 0, 4, 0.0f, false, 0 }, { 0, 4, 2.5f, false, 640 }, { 1, 3, 2.5f, false, 384 },
+      { 2, 2, 2.0f, false, 0 }, { 1, 3, 0.0f, false, 0 }, { 0, 4, 2.5f, true, 0 },
+   };
+   for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+      struct mali_view_desc v = { .format = d.format, .type = VK_IMAGE_VIEW_TYPE_2D, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .base_level = c[i].base, .levels = c[i].levels, .base_layer = 0, .layers = 1, .min_lod = c[i].min_lod,
+                                  .storage = c[i].storage,
+                                  .swizzle = { VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A } };
+      uint32_t payload[64] = { 0 };
+      struct mali_hw_desc tex;
+      CHECK(mali_view_payload_entries(&l, &v) <= 16, "min_lod case %u payload", i);
+      CHECK(mali_view_emit(arch, &l, 0x7f0000100000ull, &v, payload, 0x7f0000300000ull, &tex) == 0, "min_lod case %u emit", i);
+      CHECK((tex.w[3] & 0x1fff) == c[i].want, "min_lod case %u (base %u, minLod %.1f, storage %d): field %u want %u", i, c[i].base, c[i].min_lod, c[i].storage, tex.w[3] & 0x1fff, c[i].want);
+   }
+}
+
+static void
 test_attr(unsigned arch)
 {
    struct mali_fmt f;
@@ -150,6 +175,29 @@ test_depth(unsigned arch)
    /* the clump format differs per element size; compare address, size, stride, dims only (words 1..7) */
    CHECK(payload[1] == gp[1] && payload[2] == gp[2] && payload[3] == gp[3], "depth plane addr/size words");
    CHECK(((tex.w[0] >> 10) & 0x3fffff) == f.plane[0].hw || f.plane[0].hw == 0, "depth tex hw");
+   CHECK((tex.w[2] & 0xfff) == (0 | (4 << 3) | (4 << 6) | (5 << 9)), "depth RG01 swizzle %03x", tex.w[2] & 0xfff);
+   v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                      VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A };
+   CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "depth identity emit");
+   CHECK((tex.w[2] & 0xfff) == (0 | (4 << 3) | (4 << 6) | (5 << 9)), "depth identity RG01 %03x", tex.w[2] & 0xfff);
+   v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R,
+                                      VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_G };
+   CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "depth mapped emit");
+   CHECK((tex.w[2] & 0xfff) == (5 | (0 << 3) | (5 << 6) | (4 << 9)), "depth mapped %03x", tex.w[2] & 0xfff);
+   d.format = VK_FORMAT_D16_UNORM;
+   CHECK(mali_image_layout_init(arch, &d, &l) == 0, "d16 layout");
+   v.format = d.format;
+   v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                      VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_IDENTITY };
+   CHECK(mali_view_emit(arch, &l, 0x1000, &v, payload, 0x2000, &tex) == 0, "d16 rgbi emit");
+   CHECK(((tex.w[2] >> 9) & 7) == 5, "d16 gather alpha must select one");
+   uint32_t sampled_word = tex.w[2];
+   mali_input_attachment_desc(VK_IMAGE_ASPECT_DEPTH_BIT, &tex);
+   CHECK((tex.w[2] & 0xfff) == 0x688, "d16 input descriptor identity %03x", tex.w[2] & 0xfff);
+   CHECK((tex.w[2] & ~0xfffu) == (sampled_word & ~0xfffu), "input descriptor retained non-swizzle bits");
+   tex.w[2] = sampled_word;
+   mali_input_attachment_desc(VK_IMAGE_ASPECT_COLOR_BIT, &tex);
+   CHECK(tex.w[2] == sampled_word, "color input descriptor changed");
 }
 
 static void
@@ -196,6 +244,13 @@ test_layout(unsigned arch)
    CHECK(mali_image_layout_init(arch, &ds, &l) == 0, "ds layout");
    CHECK(l.nplanes == 2 && l.plane[1].offset >= l.plane[0].size, "ds planes %u", l.nplanes);
 
+   /* the largest tiled image the limits allow: R8 at 16384x16384 is 256 MiB of whole 16x16 tiles, no stride wrap anywhere
+    * (16384/16 = 1024 tile columns * 16 B/clump). t_vk_feat imgmax is the device half: it creates, clears and samples it. */
+   struct mali_image_desc b2 = { VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D, { MALI_MAX_DIM_2D, MALI_MAX_DIM_2D, 1 }, 1, 1, 1, true };
+   CHECK(mali_image_layout_init(arch, &b2, &l) == 0, "max 2d tiled layout");
+   CHECK(l.size == (uint64_t)MALI_MAX_DIM_2D * MALI_MAX_DIM_2D, "max 2d size %llu", (unsigned long long)l.size);
+   CHECK(l.plane[0].array_stride == 1ull << 28, "max 2d array stride %llu", (unsigned long long)l.plane[0].array_stride);
+
    /* out of range */
    struct mali_image_desc big = { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, { MALI_MAX_DIM_2D + 1, 8, 1 }, 1, 1, 1, false };
    CHECK(mali_image_layout_init(arch, &big, &l) != 0, "oversize accepted");
@@ -217,6 +272,17 @@ test_sampler(unsigned arch)
    /* bits 21 (round to nearest even) and 26 (clamp integer array index) are genxml defaults libkbase omits */
    cmp_words("sampler", o.w, g, (1u << 21) | (1u << 26));
 
+   /* vkcube capture: nearest, normalised clamp-to-edge on all axes, LOD 0,
+    * compare disabled, opaque white float border. The runtime supplies the border value. */
+   ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+   ci.maxAnisotropy = 1.0f;
+   for (unsigned i = 0; i < 4; i++) s.border_color_value.float32[i] = 1.0f;
+   mali_sampler_pack(arch, &ci, &s, &o);
+   CHECK(o.w[0] == 0x1a899901 && o.w[1] == 0 && o.w[2] == 0 && o.w[3] == 0,
+         "vkcube sampler state %08x %08x %08x %08x", o.w[0], o.w[1], o.w[2], o.w[3]);
+   CHECK(o.w[4] == 0x3f800000 && o.w[5] == 0x3f800000 && o.w[6] == 0x3f800000 && o.w[7] == 0x3f800000,
+         "vkcube border %08x %08x %08x %08x", o.w[4], o.w[5], o.w[6], o.w[7]);
+
    ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
    ci.magFilter = VK_FILTER_LINEAR;
@@ -236,7 +302,9 @@ test_sampler(unsigned arch)
    mali_sampler_pack(arch, &ci, &s, &o);
    CHECK((o.w[0] >> 27 & 1) == 1 && (o.w[0] >> 28 & 1) == 0, "filters %08x", o.w[0]);
    CHECK((o.w[0] >> 30) == 3, "mipmap mode");
-   CHECK(((o.w[1] >> 13) & 7) == 1, "compare func %u", (o.w[1] >> 13) & 7);
+   /* LESS packs GREATER (4): the hardware compares the reference against the texel, Vulkan the texel against the reference
+    * (pan_encoder.h:161-175 pan_flip_compare_func, used by the sampler at panvk_vX_sampler.c:55-61) */
+   CHECK(((o.w[1] >> 13) & 7) == 4, "compare func %u (VK_COMPARE_OP_LESS flips to GREATER)", (o.w[1] >> 13) & 7);
    CHECK(((o.w[1] >> 16) & 0x1fff) == 1024, "max lod %u", (o.w[1] >> 16) & 0x1fff);
 
    /* border colour swizzle: unset mapping is identity; BGRA view mapping swaps R/B in the descriptor; ONE/ZERO channels do not move data */
@@ -251,6 +319,12 @@ test_sampler(unsigned arch)
    bcm.components = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R };
    mali_sampler_pack(arch, &ci, &s, &o);
    CHECK(o.w[4] == 4 && o.w[5] == 2 && o.w[6] == 3 && o.w[7] == 4, "one/a->r border %u %u %u %u", o.w[4], o.w[5], o.w[6], o.w[7]);
+   ci.pNext = NULL;
+   ci.addressModeU = ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+   for (unsigned i = 0; i < 4; i++) s.border_color_value.float32[i] = 1.0f;
+   mali_sampler_pack(arch, &ci, &s, &o);
+   CHECK(o.w[4] == 0x3f800000 && o.w[5] == 0x3f800000 &&
+         o.w[6] == 0x3f800000 && o.w[7] == 0x3f800000, "custom float border packed");
 }
 
 static void
@@ -295,7 +369,8 @@ test_format_table(unsigned arch)
    VkImageFormatProperties p;
    CHECK(mali_image_format_properties(arch, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &p) == VK_SUCCESS, "rgba8 props");
-   CHECK(p.maxExtent.width == MALI_MAX_DIM_2D && p.maxArrayLayers == MALI_MAX_LAYERS && p.maxMipLevels == 13 && p.maxMipLevels <= MALI_MAX_MIPS, "rgba8 limits");
+   /* maxMipLevels = log2(maxImageDimension) + 1: 15 for the 16384-wide 2D limit (13 while it was 4096) */
+   CHECK(p.maxExtent.width == MALI_MAX_DIM_2D && p.maxArrayLayers == MALI_MAX_LAYERS && p.maxMipLevels == 15 && p.maxMipLevels <= MALI_MAX_MIPS, "rgba8 limits");
    CHECK(mali_image_format_properties(arch, VK_FORMAT_UNDEFINED, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, 0, &p) ==
             VK_ERROR_FORMAT_NOT_SUPPORTED, "undefined format accepted");
    CHECK(mali_image_format_properties(arch, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -311,9 +386,76 @@ test_format_table(unsigned arch)
    if (g_verbose) printf("  arch %u: %u formats\n", arch, n);
 }
 
+/* MALI_AFBC wiring: off = byte-identical to the plain layout; on = eligible colour images get the AFBC size/alignment. */
+static void
+test_afbc_wiring(unsigned arch)
+{
+   VkImageCreateInfo ci = { .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { 64, 64, 1 }, .mipLevels = 3,
+                            .arrayLayers = 1, .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
+   struct mali_image_desc d = { ci.format, ci.imageType, ci.extent, 3, 1, 1, false };
+   struct mali_image_layout plain, off, on;
+   CHECK(mali_image_layout_init(arch, &d, &plain) == 0, "afbc plain");
+   CHECK(mali_image_plain_layout(arch, &ci, &d, false, &off) == 0, "afbc off");
+   CHECK(!off.afbc && off.size == plain.size && off.alignment == plain.alignment, "flag off changed layout");
+   CHECK(!memcmp(&off, &plain, sizeof plain), "flag off not byte-identical");
+   CHECK(mali_image_plain_layout(arch, &ci, &d, true, &on) == 0, "afbc on");
+   /* 64x64 RGBA8 3 mips, hand-derived in t_afbc: 16640 + 4224 + 1152 = 22016 B per layer */
+   CHECK(on.afbc && on.size == 22016, "afbc size %llu want 22016", (unsigned long long)on.size);
+   CHECK(on.size > plain.size && on.alignment == 128, "afbc align %u", on.alignment);
+   CHECK(on.afbc_lay.level_offset[1] == 16640, "afbc level1 off");
+   CHECK(on.plane[0].slice[0].row_stride == plain.plane[0].slice[0].row_stride, "linear planes must stay untouched");
+   /* ineligible stays plain even with the flag on */
+   VkImageCreateInfo c2 = ci; c2.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+   CHECK(mali_image_plain_layout(arch, &c2, &d, true, &on) == 0 && !on.afbc && on.size == plain.size, "storage image AFBC");
+   c2 = ci; c2.tiling = VK_IMAGE_TILING_LINEAR;
+   CHECK(mali_image_plain_layout(arch, &c2, &d, true, &on) == 0 && !on.afbc, "linear image AFBC");
+   c2 = ci; c2.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   CHECK(mali_image_plain_layout(arch, &c2, &d, true, &on) == 0 && !on.afbc, "modifier image AFBC");
+   c2 = ci; c2.format = VK_FORMAT_R16G16B16A16_SFLOAT; struct mali_image_desc d2 = d; d2.format = c2.format;
+   CHECK(mali_image_plain_layout(arch, &c2, &d2, true, &on) == 0 && !on.afbc, "float image AFBC");
+   /* layers multiply */
+   c2 = ci; c2.arrayLayers = 4; d2 = d; d2.layers = 4;
+   CHECK(mali_image_plain_layout(arch, &c2, &d2, true, &on) == 0 && on.afbc && on.size == 4 * on.afbc_lay.array_stride, "afbc layers");
+}
+
+static void
+test_crc_groundwork(void)
+{
+   uint32_t stride;
+   uint64_t size;
+   CHECK(mali_crc_layout(11, 1, 1, &stride, &size) && stride == 64 && size == 192, "v11 1x1 CRC layout");
+   CHECK(mali_crc_layout(13, 1, 1, &stride, &size) && stride == 64 && size == 320, "v13 1x1 CRC layout");
+   CHECK(mali_crc_layout(10, 1920, 1080, &stride, &size) && stride == 960 && size == 65344, "v10 1080p CRC layout");
+   for (unsigned arch = 10; arch <= 11; arch++) {
+      CHECK(mali_crc_layout(arch, 1600, 720, &stride, &size) && stride == 832 && size == 38336,
+            "v%u 1600x720 CRC layout", arch);
+      CHECK(mali_crc_layout(arch, 1664, 704, &stride, &size) && stride == 832 && size == 36672,
+            "v%u 1664x704 CRC layout", arch);
+   }
+   CHECK(!mali_crc_layout(11, 0, 1, &stride, &size), "zero width rejected");
+   CHECK(!mali_crc_layout(9, 1, 1, &stride, &size), "unknown arch rejected");
+   CHECK(!mali_crc_layout(11, UINT32_MAX, 1, &stride, &size), "stride overflow rejected");
+   struct mali_crc_candidate c = { .format = VK_FORMAT_R8G8B8A8_UNORM, .width = 64, .height = 32,
+      .framebuffer_width = 64, .framebuffer_height = 32, .samples = 1, .layers = 1,
+      .view_layers = 1, .rt_count = 1, .colour = true };
+   CHECK(mali_crc_eligible(&c), "eligible CRC");
+   const VkFormat formats[] = { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+   for (unsigned i = 0; i < 3; i++) { c.format = formats[i]; CHECK(mali_crc_eligible(&c), "eligible format"); }
+   c.format = VK_FORMAT_R16_SFLOAT; CHECK(!mali_crc_eligible(&c), "format rejected");
+   c.format = VK_FORMAT_R8G8B8A8_UNORM;
+#define REJECT(field, value) do { struct mali_crc_candidate q = c; q.field = value; CHECK(!mali_crc_eligible(&q), #field " rejected"); } while (0)
+   REJECT(samples, 4); REJECT(layers, 2); REJECT(view_layers, 2); REJECT(mip, 1);
+   REJECT(rt_index, 1); REJECT(rt_count, 2); REJECT(colour, false);
+   REJECT(framebuffer_width, 63); REJECT(framebuffer_height, 31);
+   REJECT(external, true); REJECT(imported, true); REJECT(exported, true); REJECT(wsi, true);
+#undef REJECT
+}
+
 int
 main(int argc, char **argv)
 {
+   test_crc_groundwork();
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
    struct timespec t0, t1;
@@ -323,9 +465,11 @@ main(int argc, char **argv)
       unsigned a = archs[i];
       printf("arch v%u\n", a);
       test_format_table(a);
+      test_afbc_wiring(a);
       test_rgba8(a);
       test_rtfmt(a);
       test_attr(a);
+      test_view_min_lod(a);
       test_depth(a);
       test_layout(a);
       test_sampler(a);

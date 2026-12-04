@@ -7,16 +7,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "kbase_draw.h"
+#include "kbase_cs.h"
 #include "mali_image.h"
+#include "mali_crc.h"
+#include "mali_cs_emit.h"
+#include "kbase_fb.h"
 #include "mali_pipeline_layout.h"
 #include "mali_queue.h"
 #include "vk_buffer.h"
+#include "genxml/v10_pack.h"
+#include "lib/pan_encoder.h"
 
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
+VKAPI_ATTR void VKAPI_CALL mali_CmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
 
 static int g_fail;
+
+/* Linked with -Wl,--wrap=memset: counts memset(NULL, _, 0), which is UB even for n == 0 (UBSan nonnull-attribute). */
+extern void *__real_memset(void *, int, size_t);
+static int g_null_memset;
+void *__wrap_memset(void *p, int c, size_t n);
+void *__wrap_memset(void *p, int c, size_t n)
+{
+   if (!p && !n)
+      g_null_memset++;
+   return __real_memset(p, c, n);
+}
 #define CHECK(c, ...)                                                                                                    \
    do {                                                                                                                  \
       if (!(c)) {                                                                                                        \
@@ -108,10 +127,153 @@ run(void)
    CHECK(p_AllocateMemory(dev, &mai, NULL, &mem) == VK_SUCCESS, "memory");
    CHECK(p_BindBufferMemory(dev, buf, mem, 0) == VK_SUCCESS, "bind buffer");
    CHECK(p_BindImageMemory(dev, img, mem, img_off) == VK_SUCCESS, "bind image");
+   {
+      VkImage crc_image;
+      VkImageCreateInfo crc_ci = ici2;
+      crc_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      VkMemoryAllocateInfo cmai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 16384, .memoryTypeIndex = 0};
+      VkDeviceMemory cmem;
+      CHECK(p_AllocateMemory(dev, &cmai, NULL, &cmem) == VK_SUCCESS, "CRC memory");
+      unsigned before = mali_fake_live_bos(md->kdev);
+      CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "CRC image");
+      CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind CRC image");
+      struct mali_image *crc_img = mali_image_from_handle(crc_image);
+      const char *crc_env = getenv("MALI_CRC");
+      bool expected = crc_env && !strcmp(crc_env, "1") && (arch == 10 || arch == 11);
+      CHECK(crc_img->crc_have == expected, "CRC allocation switch");
+      CHECK(mali_fake_live_bos(md->kdev) == before + (unsigned)expected, "CRC BO count after bind");
+      if (expected)
+         CHECK(crc_img->crc_bo.cpu && crc_img->crc_bo.size >= 192 && crc_img->crc_row_stride == 64,
+               "CRC BO layout");
+      if (expected && !strcmp(crc_env, "1")) {
+         struct mali_env env = {.arch = arch, .tile_log2 = 10};
+         struct mali_frame frame = {.width = 8, .height = 8, .area = {0, 0, 8, 8},
+                                    .has_colour = true, .samples = 1};
+         frame.colour.va = crc_img->va;
+         frame.colour.row_stride = 32;
+         frame.colour.store = true;
+         frame.colour.crc_va = crc_img->crc_bo.gpu_va;
+         frame.colour.crc_row_stride = crc_img->crc_row_stride;
+         frame.colour.crc_state = crc_img->crc_state;
+         uint8_t fbd[KB_FB_DESC_SIZE_ZS];
+         uint32_t flags;
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC before barrier pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "CRC before barrier");
+         VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = crc_image};
+         VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                 .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+         mali_CmdPipelineBarrier2(VK_NULL_HANDLE, &dep);
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "CRC after barrier pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "CRC survives UNDEFINED barrier");
+      }
+      p_DestroyImage(dev, crc_image, NULL);
+      CHECK(mali_fake_live_bos(md->kdev) == before, "CRC BO released with image");
+       VkExternalMemoryImageCreateInfo external = {
+          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+          .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+       };
+       for (unsigned k = 0; k < 11; k++) {
+         VkImageCreateInfo bad = crc_ci;
+         if (k == 0) bad.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+         if (k == 1) bad.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+         if (k == 2) bad.tiling = VK_IMAGE_TILING_LINEAR;
+         if (k == 3) bad.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+          if (k == 4) bad.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+          if (k == 5) bad.samples = VK_SAMPLE_COUNT_4_BIT;
+          if (k == 6) bad.arrayLayers = 2;
+          if (k == 7) bad.mipLevels = 2;
+          if (k == 8) bad.pNext = &external;
+          if (k == 9) bad.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+          if (k == 10) bad.format = VK_FORMAT_R8_UNORM;
+         CHECK(p_CreateImage(dev, &bad, NULL, &crc_image) == VK_SUCCESS, "ineligible image %u", k);
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind ineligible %u", k);
+         CHECK(!mali_image_from_handle(crc_image)->crc_have, "CRC ineligible %u", k);
+         p_DestroyImage(dev, crc_image, NULL);
+      }
+      CHECK(mali_fake_live_bos(md->kdev) == before, "ineligible images leaked BO");
+      if (expected) {
+         VkBuffer alias;
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "alias buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind buffer first");
+         CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after buffer");
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind overlapping image");
+         CHECK(!mali_image_from_handle(crc_image)->crc_have, "prior overlapping buffer disables CRC");
+          p_DestroyImage(dev, crc_image, NULL);
+          p_DestroyBuffer(dev, alias, NULL);
+          CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "prior disjoint buffer");
+          CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind prior disjoint buffer");
+          CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image after disjoint buffer");
+          CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image disjoint");
+          CHECK(mali_image_from_handle(crc_image)->crc_have, "prior disjoint buffer retains CRC");
+          p_DestroyImage(dev, crc_image, NULL);
+          p_DestroyBuffer(dev, alias, NULL);
+         CHECK(p_CreateImage(dev, &crc_ci, NULL, &crc_image) == VK_SUCCESS, "image before buffer");
+         CHECK(p_BindImageMemory(dev, crc_image, cmem, 0) == VK_SUCCESS, "bind image first");
+         CHECK(mali_image_from_handle(crc_image)->crc_have, "unaliased image gets CRC");
+         struct mali_image *aliased = mali_image_from_handle(crc_image);
+         struct mali_env env = {.arch = arch, .tile_log2 = 10};
+         struct mali_frame frame = {.width = 8, .height = 8, .area = {0, 0, 8, 8},
+                                    .has_colour = true, .samples = 1};
+         frame.colour.va = aliased->va; frame.colour.row_stride = 32; frame.colour.store = true;
+         frame.colour.crc_va = aliased->crc_bo.gpu_va;
+         frame.colour.crc_row_stride = aliased->crc_row_stride; frame.colour.crc_state = aliased->crc_state;
+         uint8_t fbd[KB_FB_DESC_SIZE_ZS]; uint32_t flags;
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias baseline pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK((flags & (3u << 30)) == (3u << 30), "alias baseline CRC read/write");
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "later alias buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 4096) == VK_SUCCESS, "bind disjoint buffer");
+         CHECK(!atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "disjoint buffer keeps CRC");
+         p_DestroyBuffer(dev, alias, NULL);
+         CHECK(p_CreateBuffer(dev, &bci, NULL, &alias) == VK_SUCCESS, "overlap buffer");
+         CHECK(p_BindBufferMemory(dev, alias, cmem, 0) == VK_SUCCESS, "bind later overlap");
+         CHECK(atomic_load(&mali_image_from_handle(crc_image)->crc_state->dead), "later buffer kills CRC");
+         CHECK(!mali_render_pack_fbd(&env, &frame, fbd, 0, 0), "alias post-write pack");
+         memcpy(&flags, fbd + 12 * 4, sizeof flags);
+         CHECK(!(flags & (3u << 30)), "alias disables subsequent CRC read/write");
+         if (getenv("MALI_PROF")) {
+            FILE *counter = tmpfile(); int saved = dup(STDERR_FILENO);
+            CHECK(counter && saved >= 0, "alias counter capture");
+            if (counter && saved >= 0) {
+               fflush(stderr); dup2(fileno(counter), STDERR_FILENO); mali_crc_dead_print();
+               fflush(stderr); dup2(saved, STDERR_FILENO); close(saved);
+               rewind(counter); char line[1024] = {0}; if (!fgets(line, sizeof line, counter)) line[0] = '\0';
+               CHECK(strstr(line, "dead_by_alias=1"), "one alias death: %s", line);
+               fclose(counter);
+            }
+         }
+         p_DestroyBuffer(dev, alias, NULL);
+         p_DestroyImage(dev, crc_image, NULL);
+      }
+      p_FreeMemory(dev, cmem, NULL);
+   }
    struct mali_memory *mm = mali_memory_from_handle(mem);
    struct mali_buffer *mb = mali_buffer_from_handle(buf);
    CHECK(mb->vk.device_address == mm->bo.gpu_va, "buffer va");
    CHECK(mali_image_from_handle(img)->va == mm->bo.gpu_va + img_off, "image va");
+   /* F (#240): Vulkan 1.4 moves the usage mask into VkBufferUsageFlags2CreateInfoKHR, and VkBufferCreateInfo::usage must
+    * then be 0. The front end reads vk.usage for every usage decision (INDIRECT: host touch at bind time, indirect memory
+    * types), so a chain-only buffer must still record INDIRECT. */
+   VkBufferUsageFlags2CreateInfoKHR u2ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR,
+                                            .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+   VkBufferCreateInfo u2bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096, .pNext = &u2ci,
+                               .usage = 0, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+   VkBuffer u2buf;
+   CHECK(p_CreateBuffer(dev, &u2bci, NULL, &u2buf) == VK_SUCCESS, "chain-only usage buffer");
+   const VkBufferUsageFlags u2 = mali_buffer_from_handle(u2buf)->vk.usage;
+   CHECK(u2 & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, "VkBufferUsageFlags2CreateInfoKHR ignored: usage %08x", u2);
+   CHECK(u2 & VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "chain-only TRANSFER_SRC lost: usage %08x", u2);
+   p_DestroyBuffer(dev, u2buf, NULL);
+   /* negative control: the bit must come from the mask, not from "any chain is indirect" */
+   u2ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   CHECK(p_CreateBuffer(dev, &u2bci, NULL, &u2buf) == VK_SUCCESS, "chain-only TRANSFER_SRC buffer");
+   CHECK(!(mali_buffer_from_handle(u2buf)->vk.usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
+         "a chain-only TRANSFER_SRC buffer gained INDIRECT");
+   p_DestroyBuffer(dev, u2buf, NULL);
    /* view, sampler, texel buffer view */
    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                 .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -155,6 +317,23 @@ run(void)
    VkDescriptorSet set;
    CHECK(p_AllocateDescriptorSets(dev, &dai, &set) == VK_SUCCESS, "set");
 
+   {  /* zero-capacity pool + zero-binding layout: alloc_set must not memset(NULL, 0, 0) */
+      VkDescriptorSetLayoutCreateInfo elci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      VkDescriptorSetLayout edsl;
+      CHECK(p_CreateDescriptorSetLayout(dev, &elci, NULL, &edsl) == VK_SUCCESS, "empty dsl");
+      VkDescriptorPoolCreateInfo epci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1};
+      VkDescriptorPool epool;
+      CHECK(p_CreateDescriptorPool(dev, &epci, NULL, &epool) == VK_SUCCESS, "empty pool");
+      VkDescriptorSetAllocateInfo edai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = epool,
+                                          .descriptorSetCount = 1, .pSetLayouts = &edsl};
+      VkDescriptorSet eset;
+      int before = g_null_memset;
+      CHECK(p_AllocateDescriptorSets(dev, &edai, &eset) == VK_SUCCESS, "empty set");
+      CHECK(g_null_memset == before, "memset(NULL,0,0) in alloc_set");
+      p_DestroyDescriptorPool(dev, epool, NULL);
+      p_DestroyDescriptorSetLayout(dev, edsl, NULL);
+   }
+
    VkDescriptorBufferInfo bi0 = {buf, 256, 512}, bi2 = {buf, 1024, VK_WHOLE_SIZE};
    VkDescriptorImageInfo ii = {smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
    VkWriteDescriptorSet w[4] = {
@@ -178,11 +357,15 @@ run(void)
    CHECK(mali_image_view_desc(view, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tex_e) == 0, "view desc");
    CHECK(iv->payload_va != 0 && tex_e.w[4] == (uint32_t)iv->payload_va, "texture payload pointer");
    e[1] = tex_e;
-   /* M5 sampler = libkbase's nearest/clamp sampler (mali_pack_sampler) plus genxml defaults (bits 21, 26) and maxLod (word 1) */
+   /* M5 sampler = libkbase's nearest/clamp sampler (mali_pack_sampler) plus maxLod (word 1). Bit 21 (round-to-nearest-even) is
+    * NOT set for NEAREST/NEAREST and bit 26 (clamp integer array indices) is never set (audit-descriptors.md #4,
+    * panvk_vX_sampler.c:112-118): the two bits are the whole difference to libkbase's reference. */
    struct mali_hw_desc ks;
    mali_pack_sampler(arch, &ks, 1, 1, 9);
    e[2] = mali_sampler_from_handle(smp)->hw;
-   CHECK((e[2].w[0] ^ ks.w[0]) == ((1u << 21) | (1u << 26)), "sampler word0 %08x vs %08x", e[2].w[0], ks.w[0]);
+   CHECK(!(e[2].w[0] & ((1u << 21) | (1u << 26))), "sampler word0 %08x: NEAREST clears 21, 26 stays clear", e[2].w[0]);
+   CHECK((e[2].w[0] & ~((1u << 21) | (1u << 26))) == (ks.w[0] & ~((1u << 21) | (1u << 26))),
+         "sampler word0 %08x vs %08x outside those two bits", e[2].w[0], ks.w[0]);
    CHECK(!memcmp(&e[2].w[2], &ks.w[2], 24), "sampler tail");
    mali_pack_buffer(arch, &e[3], va + 1024, 4096 - 1024);
    struct mali_fmt f;
@@ -245,6 +428,76 @@ static int
 test_attr_instance(void)
 {
    uint32_t a[8];
+   /* Execute the actual generated CSF arithmetic for indirect firstInstance,
+    * including both signed halves of the input domain and wraparound. */
+   static const uint32_t bases[] = {0, 1, 3, 4, 20, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+   static const uint32_t strides[] = {0, 1, 4, 12, 20, 0xffffffffu};
+   for (unsigned i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+      for (unsigned j = 0; j < sizeof(strides) / sizeof(strides[0]); j++) {
+         uint64_t ins[160];
+         uint32_t regs[4] = {bases[i], 0, 0, 0};
+         unsigned n = kb_cs_mul_imm32(ins, 1, 2, 0, strides[j], 17);
+         CHECK(n <= 160, "indirect multiply overflow");
+         for (unsigned pc = 0; pc < n; pc++) {
+            uint64_t w = ins[pc];
+            unsigned op = w >> 56, dst = (w >> 48) & 255, src = (w >> 40) & 255;
+            if (op == KB_CS_OP_MOVE32) regs[dst] = (uint32_t)w;
+            else if (op == KB_CS_OP_ADD_IMM32) regs[dst] = regs[src] + (uint32_t)w;
+            else if (op == KB_CS_OP_BRANCH) {
+               unsigned cond = (w >> 28) & 15;
+               if (cond == 6 || (cond == 5 && (int32_t)regs[src] >= 0))
+                  pc += (int16_t)w;
+            } else CHECK(0, "unknown multiply opcode %u", op);
+         }
+         CHECK(regs[1] == 17u + bases[i] * strides[j] && regs[0] == bases[i],
+               "indirect base %u stride %u result %u", bases[i], strides[j], regs[1]);
+         static const uint32_t divs[] = {0, 1, 4, 20};
+         for (unsigned d = 0; d < sizeof(divs) / sizeof(divs[0]); d++)
+            for (uint32_t instance = 0; instance < 42; instance++) {
+               uint32_t advance = divs[d] ? instance / divs[d] : 0;
+               uint32_t actual = regs[1] + advance * strides[j];
+               uint32_t want = 17u + (bases[i] + advance) * strides[j];
+               CHECK(actual == want, "indirect divisor %u instance %u", divs[d], instance);
+            }
+      }
+   }
+   static const uint32_t base_divisors[] = {0, 1, 4, 20};
+   for (unsigned i = 0; i < sizeof(base_divisors) / sizeof(base_divisors[0]); i++) {
+      uint32_t divisor = base_divisors[i];
+      kb_draw_attr_1d(a, 0x123, 0, 18, 16, 12);
+      kb_draw_attr_instance_base(a, divisor, 12, 3);
+      CHECK(a[2] == 52 && a[4] == (divisor ? 12u : 0u),
+            "direct firstInstance 3 divisor %u offset %u stride %u", divisor, a[2], a[4]);
+      for (uint32_t instance = 0; instance < 45; instance++) {
+         uint32_t hw = a[2] + (divisor ? instance / divisor * a[4] : 0);
+         uint32_t expected = 16 + (3 + (divisor ? instance / divisor : 0)) * 12;
+         CHECK(hw == expected, "direct instance %u divisor %u", instance, divisor);
+      }
+   }
+   /* Compare the entire descriptor against Mesa's generated v10 packer and
+    * divisor helper, including the POT and NPOT cases used by CTS. */
+   static const uint32_t divisors[] = {1, 2, 4, 8, 3, 5, 7, 20, 1000, 65535, 0xfffffff};
+   for (unsigned i = 0; i < sizeof(divisors) / sizeof(divisors[0]); i++) {
+      uint32_t d = divisors[i];
+      struct MALI_ATTRIBUTE m = {
+         MALI_ATTRIBUTE_header,
+         .attribute_type = MALI_ATTRIBUTE_TYPE_1D,
+         .frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE,
+         .format = 0x123, .buffer_index = 18, .offset = 16, .stride = 8,
+      };
+      if (d > 1 && !(d & (d - 1))) {
+         m.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
+         m.divisor_r = __builtin_ctz(d);
+      } else if (d > 1) {
+         m.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
+         m.divisor_d = pan_compute_npot_divisor(d, &m.divisor_r, &m.divisor_e);
+      }
+      struct mali_attribute_packed expected;
+      MALI_ATTRIBUTE_pack(&expected, &m);
+      kb_draw_attr_1d(a, 0x123, 0, 18, 16, 8);
+      kb_draw_attr_instance(a, d);
+      CHECK(!memcmp(a, &expected, sizeof(a)), "Mesa descriptor divisor %u", d);
+   }
    kb_draw_attr_1d(a, 0x123, 0, 18, 16, 8);
    kb_draw_attr_instance(a, 1);
    CHECK(((a[0] >> 4) & 0xf) == 1 && !(a[0] & (1u << 8)) && ((a[1] >> 6) & 3) == 1 && a[5] == 0 && a[2] == 16 && a[3] == 18 && a[4] == 8,
