@@ -273,6 +273,7 @@ for g in v11 v13; do
    run "vk_ref $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_ref" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader"
 done
 run "refdiff selftest" 0 python3 -I "$V/tests/refdiff.py" --selftest
+run "pacing report selftest" 0 python3 -I "$V/../tools/steam-present/test_pacing_report.py"
 
 # R4-B2: DXVK-required core feature tests (pixels only on hardware).
 for g in v11 v13; do
