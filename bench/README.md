@@ -69,4 +69,13 @@ median frame-time difference, not isolated display time. These differences are e
 render sizes. CPU present/acquire remains `cpu_ms.present_acquire`. Timestamps are bottom-of-pipe, and on Mali the
 tiler job of one pass overlaps the previous pass's fragment job, so per-pass numbers are attribution rather than a
 strict partition; `gpu_ms` is the whole frame. An incomplete run saves its diagnostic JSON and exits nonzero.
+Each invocation writes a unique receipt, even with the same device, label and start time. `--out` refuses an
+existing file; choose a fresh path for each run. Receipts are published atomically without replacing earlier
+evidence. The JSON retains complete SHA-256 digests of the driver, benchmark and reaper bytes verified by
+`Phone.push`, runner source hashes, the runner checkout commit/dirty state, UTC timestamps, exact variant
+arguments, full successful benchmark results and failure notes. The checkout commit describes the runner;
+it does not assert which commit produced a supplied binary. `--summarize` still accepts old receipts, shows
+actual render dimensions and completion state, and warns about missing provenance or differing benchmark,
+device and workload settings before comparing runs. Driver hashes and environment changes remain visible
+for intentional A/B comparisons.
 Test: `python3 -I tools/test_frametime.py`.

@@ -65,16 +65,17 @@ class T(unittest.TestCase):
         missing = FT.row(res(3.0, width=None, height=None))
         self.assertNotIn("present_cost_ms", FT.buckets({"full": missing, "offscreen": missing}))
 
-    def run_cli(self, outcomes, health=(None, None)):
+    def run_cli(self, outcomes, health=(None, None), directory=None, explicit=True):
         # No real bench2 import or process: every Phone operation is a fake.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() if directory is None else contextlib.nullcontext(directory) as tmp:
             out = Path(tmp) / "run.json"
+            previous = set(Path(tmp).glob("frametime-*.json"))
             fake_artifact = str(Path(tmp) / "stub")
             Path(fake_artifact).touch()
             ph = Mock(root=tmp, alias="fake")
             ph.admit.return_value = None
             ph.focus_ok.return_value = True, None
-            ph.push.return_value = "synthetic-artifact"
+            ph.push.side_effect = ["a" * 64, "b" * 64, "c" * 64]
             ph.session.return_value = True
             ph.health.side_effect = health
             ph.run.side_effect = outcomes
@@ -83,10 +84,19 @@ class T(unittest.TestCase):
                                       L=SimpleNamespace(load_devices=lambda: ({}, {"fake": dev}),
                                                         load_config=dict))
             argv = ["frametime", "fake", "--only", "full,offscreen", "--so",
-                    fake_artifact, "--out", str(out)]
-            with patch.object(FT, "load_bench2", return_value=backend), patch.object(sys, "argv", argv):
+                    fake_artifact, "--label", "repeat"]
+            if explicit:
+                argv.extend(["--out", str(out)])
+            default_output = FT.default_output
+            with patch.object(FT, "load_bench2", return_value=backend), patch.object(sys, "argv", argv), \
+                    patch.object(FT, "source_checkout", return_value={"commit": "d" * 40, "dirty": False}), \
+                    patch.object(FT, "default_output", side_effect=lambda run: default_output(run, tmp)):
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = FT.main()
+            if not explicit:
+                created = set(Path(tmp).glob("frametime-*.json")) - previous
+                self.assertEqual(len(created), 1)
+                out = created.pop()
             ph.lock.release.assert_called_once_with()
             return 0 if result is None else result, json.loads(out.read_text()), ph.run.call_count
 
@@ -117,6 +127,77 @@ class T(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(list(receipt["rows"]), ["full", "offscreen"])
         self.assertEqual(receipt["errors"], {})
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(receipt["so_sha"], "c" * 64)
+        self.assertEqual(receipt["mdbench_sha256"], "a" * 64)
+        self.assertEqual(receipt["reaper_sha256"], "b" * 64)
+        self.assertEqual(receipt["source_checkout"], {"commit": "d" * 40, "dirty": False})
+        self.assertEqual(set(receipt["runner_sha256"]), {"frametime", "bench2"})
+        self.assertTrue(all(len(digest) == 64 for digest in receipt["runner_sha256"].values()))
+        self.assertEqual(receipt["raw_results"], {"full": res(3.0), "offscreen": res(3.0)})
+        self.assertEqual(receipt["variants"]["offscreen"], dict(FT.variants("1920x1080", 120)["offscreen"], env=[]))
+        self.assertTrue(receipt["date"].endswith("+00:00"))
+
+    def test_same_label_same_time_keeps_complete_and_partial_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(FT.datetime, "datetime") as clock:
+            clock.now.return_value.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+            status, first, _ = self.run_cli(((res(3.0), ""), (res(3.0), "")), directory=tmp, explicit=False)
+            original = {p: p.read_bytes() for p in Path(tmp).glob("frametime-*.json")}
+            status2, second, _ = self.run_cli(((res(4.0), ""), (None, "no data")), directory=tmp, explicit=False)
+            self.assertEqual((status, status2), (0, 1))
+            self.assertEqual(len(list(Path(tmp).glob("frametime-*.json"))), 2)
+            self.assertNotEqual(first["run_id"], second["run_id"])
+            self.assertEqual(first["date"], second["date"])
+            self.assertFalse(second["complete"])
+            for path, data in original.items():
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_explicit_existing_output_is_rejected_before_backend_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "existing.json"
+            out.write_text("prior evidence")
+            with patch.object(FT, "load_bench2") as loader, \
+                    patch.object(sys, "argv", ["frametime", "fake", "--out", str(out)]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                FT.main()
+            self.assertEqual(exc.exception.code, 2)
+            loader.assert_not_called()
+            self.assertEqual(out.read_text(), "prior evidence")
+
+    def test_atomic_publication_never_replaces_existing_file_or_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "existing.json"
+            FT.write_receipt(str(out), {"evidence": "first"})
+            alias = Path(tmp) / "alias.json"
+            alias.symlink_to(out)
+            for path in (out, alias):
+                with self.assertRaises(FileExistsError):
+                    FT.write_receipt(str(path), {"evidence": "second"})
+            self.assertEqual(json.loads(out.read_text()), {"evidence": "first"})
+            self.assertEqual(set(Path(tmp).iterdir()), {out, alias})
+
+    def test_serialization_failure_does_not_publish_partial_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "new.json"
+            with self.assertRaises(TypeError):
+                FT.write_receipt(str(out), {"invalid": object()})
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_default_filename_keeps_label_as_text_without_paths(self):
+        run = {"device": "fake", "label": "../../repeat/label", "run_id": "a" * 32, "so_sha": "b" * 64}
+        out = Path(FT.default_output(run, "/tmp"))
+        self.assertEqual(out.parent, Path("/tmp"))
+        self.assertTrue(out.name.endswith("-" + "a" * 32 + ".json"))
+
+    def test_summary_warns_on_workload_mismatch_and_legacy_receipts(self):
+        first = {"rows": {}, "device": "fake", "mdbench_sha256": "a" * 64,
+                 "variants": {"full": {}}, "size": "1920x1080", "hz": 120, "secs": 8}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            FT.table([first, dict(first, mdbench_sha256="b" * 64, secs=16)])
+        self.assertIn("mdbench_sha256, secs", output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            FT.table([first, {"rows": {}}])
+        self.assertIn("legacy receipt lacks", output.getvalue())
 
     def test_variants_args(self):
         v = FT.variants("1920x1080", 120)
