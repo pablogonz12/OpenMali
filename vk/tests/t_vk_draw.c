@@ -103,7 +103,16 @@ static struct st_state g_st2;  /* second pipeline (s->pipe2) for the LOAD pass: 
 
 /* MODE_SHAREIDX stays BELOW MODE_PUSHFS: the >= MODE_PUSHFS test means "the full-screen indexed quad", and that branch must not bind
  * an index buffer of its own before the share_idx draws (the point of that case is the exact index-buffer register sequence). */
-enum { MODE_TRI, MODE_IDX16, MODE_IDX32, MODE_CLEARATT, MODE_CLEARQUAD, MODE_SCISSOR, MODE_VPORT, MODE_MVP, MODE_SHAREIDX, MODE_PUSHFS, MODE_TEX, MODE_UBO, MODE_DESCUPD, MODE_MDI, MODE_SETS8, MODE_INDGPU };
+enum { MODE_TRI, MODE_IDX16, MODE_IDX32, MODE_CLEARATT, MODE_CLEARQUAD, MODE_SCISSOR, MODE_VPORT, MODE_MVP, MODE_SHAREIDX, MODE_PUSHFS, MODE_TEX, MODE_UBO, MODE_DESCUPD, MODE_MDI, MODE_SETS8, MODE_INDGPU, MODE_MDI_GPU };
+
+/* Two different halves of the quad, with padding to exercise the indirect stride. */
+static const struct {
+   VkDrawIndexedIndirectCommand draw;
+   uint32_t padding;
+} mdi_gpu_args[] = {
+   {{.indexCount = 3, .instanceCount = 1, .vertexOffset = 3}, 0},
+   {{.indexCount = 3, .instanceCount = 1, .firstIndex = 3, .vertexOffset = 3}, 0},
+};
 
 #define CASE_ON(n) ((!g_only || !strcmp(g_only, n)) && !case_skipped(n))
 /* MALI_SKIP_CASES="a,b": cases to leave out (farm --env route: lets one failing case be isolated without a phone shell) */
@@ -140,7 +149,7 @@ case_skipped(const char *n)
    X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer)        \
    X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor)  \
    X(CmdBindVertexBuffers) X(CmdBindVertexBuffers2) X(CmdPushConstants) X(CmdDraw) X(CmdDrawIndexed) X(CmdBindIndexBuffer) X(CmdDrawIndexedIndirect)  \
-   X(CmdDrawIndirect) X(CreateComputePipelines) X(CmdDispatch) \
+   X(CmdDrawIndirect) X(CmdUpdateBuffer) X(CreateComputePipelines) X(CmdDispatch) \
    X(CmdClearAttachments) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout)  \
    X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) \
    X(DestroySampler) X(CmdBindDescriptorSets) X(CreateQueryPool) X(DestroyQueryPool)       \
@@ -221,7 +230,7 @@ struct scene {
    VkDescriptorSet dset[2];
    VkDescriptorSet dset8[8]; /* MODE_SETS8: eight sets bound in one draw */
    VkDescriptorSetLayout dsl8[8]; /* persistent set-layout array (a stack array dangled behind the pipeline layout) */
-   VkBuffer args;            /* MODE_INDGPU: the VkDrawIndirectCommand array a compute job writes (zeroed by the host) */
+   VkBuffer args;            /* MODE_INDGPU and MODE_MDI_GPU: draw commands written during execution */
    VkDeviceMemory argsmem;
    uint8_t *argsp;           /* mapped, 64 bytes: read back after the fence to see what the GPU wrote */
    VkShaderModule csm;       /* MODE_INDGPU: indargs.comp */
@@ -663,6 +672,19 @@ scene_create(struct scene *s, int depth)
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    CHECK(CreateCommandPool(dev, &pci, NULL, &s->pool) == VK_SUCCESS, "pool");
 
+   if (mode == MODE_MDI_GPU) {
+      VkBufferCreateInfo abi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof mdi_gpu_args,
+                                .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
+      CHECK(CreateBuffer(dev, &abi, NULL, &s->args) == VK_SUCCESS, "indexed indirect args buffer");
+      GetBufferMemoryRequirements(dev, s->args, &mr);
+      int args_type = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      CHECK(args_type >= 0, "indexed indirect args require device-local memory");
+      VkMemoryAllocateInfo aai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+                                  .memoryTypeIndex = args_type};
+      CHECK(AllocateMemory(dev, &aai, NULL, &s->argsmem) == VK_SUCCESS, "indexed indirect args memory");
+      /* The application never maps or initializes the destination. The transfer writes every byte the draws read. */
+      CHECK(BindBufferMemory(dev, s->args, s->argsmem, 0) == VK_SUCCESS, "bind indexed indirect args");
+   }
    if (mode == MODE_INDGPU) {
       /* One VkDrawIndirectCommand the GPU writes: {vertexCount, instanceCount, firstVertex, firstInstance}. The host
        * zeroes it and does not touch it again, so the draw is empty unless the command stream itself reads it after the
@@ -805,6 +827,16 @@ scene_draw(struct scene *s, int n, const float (*rot)[4], VkFence fence)
       VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
       CmdPipelineBarrier2(cb, &di);
    }
+   if (s->mode == MODE_MDI_GPU) {
+      CmdUpdateBuffer(cb, s->args, 0, sizeof mdi_gpu_args, mdi_gpu_args);
+      VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                             .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                             .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
+      VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+      CmdPipelineBarrier2(cb, &di);
+   }
    CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
    CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->second && g_st2.on && s->pipe2 ? s->pipe2 : s->pipe);
    VkViewport vp = {0, 0, W, H, 0.0f, 1.0f};
@@ -881,7 +913,10 @@ scene_draw(struct scene *s, int n, const float (*rot)[4], VkFence fence)
    } else
    CmdBindVertexBuffers(cb, 0, 2, vbs, offs);
    /* the core 1.3 two-form (what zink always calls) must land on the same binding; strides NULL = the pipeline's. A draw that follows is the test. */
-   { VkDeviceSize sizes[2] = {VK_WHOLE_SIZE, VK_WHOLE_SIZE}; CmdBindVertexBuffers2(cb, 0, 2, vbs, offs, sizes, NULL); }
+   if (s->mode != MODE_MDI_GPU) {
+      VkDeviceSize sizes[2] = {VK_WHOLE_SIZE, VK_WHOLE_SIZE};
+      CmdBindVertexBuffers2(cb, 0, 2, vbs, offs, sizes, NULL);
+   }
    if (s->mode == MODE_IDX16) CmdBindIndexBuffer(cb, s->ib, 0, VK_INDEX_TYPE_UINT16);
    if (s->mode >= MODE_PUSHFS || s->mode == MODE_IDX32 || s->mode == MODE_MDI || s->mode == MODE_SCISSOR || s->mode == MODE_VPORT || s->mode == MODE_MVP) CmdBindIndexBuffer(cb, s->ib, 16, VK_INDEX_TYPE_UINT32);
    if ((s->mode == MODE_TEX || s->mode == MODE_UBO) && !g_dyn)
@@ -931,6 +966,8 @@ scene_draw(struct scene *s, int n, const float (*rot)[4], VkFence fence)
          CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, 0, 1, &s->dset[i & 1], 0, NULL);
       if (s->mode == MODE_MDI)
          CmdDrawIndexedIndirect(cb, s->ib, 64, 2, 20);   /* multiDrawIndirect: drawCount 2 */
+      else if (s->mode == MODE_MDI_GPU)
+         CmdDrawIndexedIndirect(cb, s->args, 0, sizeof mdi_gpu_args / sizeof mdi_gpu_args[0], sizeof mdi_gpu_args[0]);
       else if (s->mode == MODE_INDGPU)
          CmdDrawIndirect(cb, s->args, 0, 1, 16);   /* the command the compute job above wrote */
       else if (s->mode >= MODE_PUSHFS)
@@ -953,7 +990,7 @@ scene_draw(struct scene *s, int n, const float (*rot)[4], VkFence fence)
    CmdEndRenderPass(cb);
    /* the mapped colour image is read on the host after the fence wait: colour-attachment writes are not visible to the
     * host by themselves and a fence wait is not a memory dependency (g_hostread: the view-format test reads pixels) */
-   if (g_hostread) {
+   if (g_hostread || s->mode == MODE_MDI_GPU) {
       VkMemoryBarrier2 hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
          .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
          .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
@@ -1567,6 +1604,33 @@ test_indirect_gpu(void)
       CHECK(cmd[0] == 3 && cmd[1] == 1 && cmd[2] == 0 && cmd[3] == 0,
             "compute job wrote {vertexCount %u, instanceCount %u, firstVertex %u, firstInstance %u}", cmd[0], cmd[1], cmd[2], cmd[3]);
    int ok = report("indirect_gpu", &s, 8192.0, 1.0, 0);
+   scene_destroy(&s);
+   DestroyFence(dev, f, NULL);
+   return ok;
+}
+
+static int
+test_mdi_gpu(void)
+{
+   CHECK(g_feat.multiDrawIndirect, "mdi_gpu requires multiDrawIndirect");
+   struct scene s = {.mode = MODE_MDI_GPU};
+   VkFence f;
+   VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   CHECK(CreateFence(dev, &fi, NULL, &f) == VK_SUCCESS, "fence");
+   int ok = scene_create(&s, 0);
+   if (ok) {
+      const float rot[1][4] = {{1, 0, 0, 0}};
+      ok = scene_draw(&s, 1, rot, f);
+   }
+   if (ok && !g_fake) {
+      VkMappedMemoryRange mr = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s.colmem, .size = VK_WHOLE_SIZE};
+      ok = InvalidateMappedMemoryRanges(dev, 1, &mr) == VK_SUCCESS;
+      if (!ok)
+         puts("{\"fail\":\"mdi_gpu colour readback invalidate\"}");
+   }
+   /* The quad spans half the viewport in each dimension. Either indexed command alone covers only half that area. */
+   if (ok)
+      ok = report("mdi_gpu", &s, (W / 2) * (H / 2), 0, 0);
    scene_destroy(&s);
    DestroyFence(dev, f, NULL);
    return ok;
@@ -3498,6 +3562,7 @@ main(int argc, char **argv)
    }
    if (CASE_ON("triangle") || CASE_ON("rot")) ok &= test_triangle();
    if (ok && g_only && CASE_ON("indirect_gpu")) ok &= test_indirect_gpu();
+   if (ok && g_only && CASE_ON("mdi_gpu")) ok &= test_mdi_gpu();
    if (ok && g_only && CASE_ON("blitreplay")) ok &= test_blitreplay();   /* --only only: it allocates two 800x600 images */
    if (ok && g_only && CASE_ON("blitwin")) { setenv("BLITREPLAY", "6", 1); ok &= test_blitreplay(); unsetenv("BLITREPLAY"); }   /* the twin control: our own shaders */
    if (ok && CASE_ON("sparse_loc")) { g_sparse = 1; ok &= test_triangle(); g_sparse = 0; }   /* same triangle as "triangle" through attribute locations 0 and 2 */

@@ -347,6 +347,8 @@ done
 # in mode INTERSECT (one RUN_IDVS less, DCD pointers in live BOs, RT Clean Tile Write off); the mandatory-ALWAYS cases (colour +
 # depth/stencil LOAD, 4x + resolve) and switch 0 give byte-identical streams. The default build is covered by the goldens above.
 for g in v10 v11 v13; do run "preload intersect CS $g" 0 python3 -I "$V/tests/t_preload_stream.py" "$OUT" "$V/shader" $g; done
+# mdi_gpu: check transfer and draw ordering in the stream separately from the hardware pixel oracle.
+for g in v11 v13; do run "late indexed indirect CS $g" 0 python3 -I "$V/tests/check_mdi_gpu.py" "$OUT" "$V/shader" $g; done
 # share_idx (tests/check_share_idx.py): the frame-build fast path skips the per-draw register packing when nothing differs
 # (mali_cs_emit.c same_draw_words). vkCmdBindIndexBuffer sets no dirty bit, so the index-buffer VA is only protected by being part
 # of that key: four draws with identical per-draw words and the index buffer alternating A B A B (an identical pipeline rebind
