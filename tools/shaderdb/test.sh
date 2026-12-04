@@ -51,4 +51,22 @@ grep -qF "$T/c/t.spv" "$OUT" || fail "same-basename shader collapsed"
 [ "$(cut -f1 "$OUT" | grep -c "/t\.spv$")" = 2 ] || fail "expected 2 distinct t.spv rows"
 # 3. a missing corpus path is an error, not a silent skip
 if SHADERDB_NO_DXVK=1 SHADERDB_CACHE=$T/cache "$D/tools/shaderdb/run.sh" -n -a 11 -o "$T/x.tsv" "$T/nope.spv" 2>/dev/null; then fail "missing path accepted"; fi
+# 4. A failed stderr redirect must become an ERR row, not silently compile.
+cat > "$T/fail-freopen.c" <<'C'
+#include <stdio.h>
+#include <errno.h>
+FILE *freopen(const char *path, const char *mode, FILE *stream)
+{
+   (void)path; (void)mode; (void)stream;
+   errno = EACCES;
+   return NULL;
+}
+FILE *freopen64(const char *path, const char *mode, FILE *stream)
+{
+   return freopen(path, mode, stream);
+}
+C
+cc -shared -fPIC -o "$T/fail-freopen.so" "$T/fail-freopen.c"
+env -u SHADERDB_V LD_PRELOAD="$T/fail-freopen.so" MALI_SHADERDB_REPS=1 "$D/vk/out/native/shaderdb" -a 11 "$T/c/t.spv" > "$T/fail.tsv"
+grep -q $'\tERR\t' "$T/fail.tsv" || fail "failed stderr redirect did not produce ERR"
 echo "shaderdb test OK"

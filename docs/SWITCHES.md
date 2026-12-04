@@ -1,69 +1,113 @@
-# MALI_* switches
+# Compile version numbers (MALI_COMPILE_VERSION)
 
-Scope: `origin/main` at the commit this file was written against (compile version 22). A switch is **in code** only
-if the string is read with `getenv` (or set by a test/script) on main; PR-only switches are listed separately.
-"Verified" means a named test exercises it; hardware verification is stated only where a note or doc says so.
-Defaults were read from the cited line. Anything not read is marked `?`.
+`MALI_COMPILE_VERSION` in `vk/src/mali_compile.c` is one global, monotonically
+increasing counter for the shader compiler. It is part of the disk-cache key and
+of the pipeline-cache UUID, so a wrong number leaves stale GPU code in users'
+caches (the v19/v20 dynamic-buffer incident).
 
-## Driver switches in `vk/src` (main)
+Rules:
 
-| switch | default | effect | where | verified |
-|---|---|---|---|---|
-| `MALI_EXPERIMENTAL_MSAA` | off | `=1` advertises 4x sample counts and allows 4x pipelines; without it 4x pipelines are rejected | `mali_msaa.h:13`, `mali_pipeline.c:176` | host: `t_vk_draw msaa_*`, `check.sh` "msaa gate"; hardware: README says experimental, 4x `a2r10g10b10` flakes |
-| `MALI_WSI` | auto | WSI backend select (`sw` needed on Xwayland, no DRM node) | `mali_wsi.c:51` | X8 guest run per steam-resume note (value `sw`); other values ? |
-| `MALI_BACKEND` | kbase | `fake` selects the host fake backend | `mali_backend_fake.c:570` | used by every host test |
-| `MALI_TRACE` | off | trace file path | `mali_instance.c:145` | `t_vk_trace` |
-| `MALI_SHADER_CACHE` | disk cache default | cache directory | `mali_compile.c:220` | `t_compile`, `check.sh` |
-| `MALI_OPT_GCM` | off | run `nir_opt_gcm` (compute only; bypasses disk cache) | `mali_compile.c`, `t_compile.c:202` | host only |
-| `MALI_NO_MERGE` | off | disable workgroup merging for compute | `mali_compile.c:543` | ? |
-| `MALI_IMAGE_TILED` | off | tiled image layout experiment | `mali_image.c:24` | ? hardware A/B in `vk/GPU-GAP.md` |
-| `MALI_RING` | 1 MiB | kbase ring size | `mali_backend_kbase.c:122` | measured use in GPU-GAP; no test |
-| `MALI_SUBMIT_DBG` | off | submit debug print | `mali_backend_kbase.c:119` | n/a (debug) |
-| `MALI_INT_NOCOH` | on for arch 11 only | interconnect non-coherent flag | `mali_backend_kbase.c:291` | hardware A/B, GPU-GAP |
-| `MALI_BO_COHERENT_LOCAL` / `MALI_BO_POOL_MB` | ? | BO coherency / pool size | `t_bopool.c:24-25` (test sets them) | `t_bopool`; the read site is not in the listing above, so defaults are `?` |
-| `MALI_FRAME_TIMEOUT_MS` | ? | frame wait timeout | `mali_queue.c:435` | `t_fault`/fault harness (PR #220, unmerged) |
-| `MALI_HEAP_CHUNK`, `MALI_HEAP_INIT` | `HEAP_CHUNK` / 4 | tiler heap sizing | `mali_queue.c:446-447` | ? |
-| `MALI_SYNC_SUBMIT` | off | disables async submit when frames are in flight | `mali_queue.c:293` | ? |
-| `MALI_FENCE_ALWAYS`, `MALI_QUEUE_CPU_WAIT`, `MALI_OPS_FLUSH` | off | submit/fence behaviour toggles | `mali_queue.c:578,517`, `mali_event.c:93` | ? |
-| `MALI_PROF`, `MALI_PIPE_DBG`, `MALI_META_DBG`, `MALI_CSDUMP`, `MALI_ALLOC_STATS`, `MALI_IOCTL_PROF` | off | debug/profile output | `mali_queue.c:342,347,331`, `mali_meta_vk.c:99`, `libkbase/src/ctx.c:42` | n/a (diagnostics) |
-| `MALI_GEOM_SIZE`, `MALI_TASK_THREADS`, `MALI_CHF`, `MALI_HF`, `MALI_CV`, `MALI_CV_OTHER`, `MALI_ZR`, `MALI_NOTF`, `MALI_DIRTY_CHECK` | see source | command-stream emit tuning/A-B knobs (`MALI_HF`/`MALI_CHF` default 0x332) | `mali_cs_emit.c:235,893-1100` | hardware A/B experiments only |
+1. Bump by exactly one (`n` -> `n + 1`) when a change can alter the default
+   shader binary, the serialized `struct mali_compiled` layout, or the meaning
+   or value of cached metadata consumed by the pipeline. NIR lowering, backend
+   options, descriptor/push layouts, and Mesa codegen changes can affect the
+   binary. Changing how `allow_merge` is computed also needs a bump even if
+   the binary and struct layout are unchanged: a cache hit restores the old
+   workgroup-merge flag.
+2. Edits that cannot change default output do **not** bump: input validation,
+   cache bookkeeping/statistics, logging, comments, or pure refactors. Re-bless
+   `vk/tests/compile-guard.txt` with `vk/tests/compile-guard.sh --bless` at the
+   existing version instead.
+3. If an opt-in switch changes compiled code or cached metadata, include its
+   mode in the disk-cache key or bypass both cache reads and writes in the
+   nondefault mode (as `MALI_OPT_GCM` does). A global version bump invalidates
+   old entries but cannot distinguish two modes running the same version.
+4. Never reuse a number and never pick one at branch-creation time. Open PRs are
+   numbered in merge order: a PR takes `main + 1` when it is rebased onto main,
+   and every later PR shifts up. Record the decision with the PR head and
+   integration base in the PR description. A local reservation list is not
+   authoritative, and stacking alone does not exempt a cache-changing PR.
+5. The version line and the re-blessed guard record go in the same commit.
+   `vk/tests/compile-guard.sh` checks that the current hash and version match
+   the record in this tree; it does not compare the PR with its base or decide
+   whether a semantic cache-compatibility change requires a bump.
 
-## Fake-backend / test-only switches
+## Audited MALI environment switches
 
-`MALI_FAKE_GPU` (`v11`/`v13`), `MALI_FAKE_SLOW_US`, `MALI_FAKE_DUMP`, `MALI_FAKE_BADFLAGS` (`mali_backend_fake.c:120,287`),
-`MALI_FAULT_INJECT` (`t_queue.c:538`), `MALI_PRESENT_FENCE` (`t_queue.c:661`), `MALI_SKIP_CASES`, `MALI_MANY_COUNTS|DYN|REPS`
-(`t_vk_draw.c`), `MALI_TEST_FORCE_DIDX_BUF` (`t_vk_feat.c:2839`), `MALI_ICD` (`vk/deqp/vkshim.c:12`), `MALI_SHADERDB_REPS`.
-Host-only by construction.
+Source audit: 4 December 2026 at
+[`00e27c6efc334330d62597f54fca74dbbdf66864`][snapshot].
+The table covers the switches inspected for this document, not every MALI
+variable. Defaults are read from executable conditions, not nearby comments.
+Links identify immutable source files; the named functions locate each read.
+This audit is source evidence and adds no hardware verification.
 
-## Farm switches (`tools/farm`)
-
-`MALI_FARM_*` (DEVICES, STATE, SWEEP_*, MENUBENCH, RUNAWAY_SECS, HB_*, DOWN_AFTER, AUTO_*, CONFIG, ...) are read by the farm
-scripts. Not individually verified here; see `tools/farm/README.md`.
-
-## Documented but NOT in main's code
-
-| switch | where documented | finding |
+| Switch | Unset default | Effect and source |
 |---|---|---|
-| `MALI_ADVERTISE_GS`, `MALI_ADVERTISE_CULL`, `MALI_ADVERTISE_DESCIDX` | `tools/megabonk/README.md:17,24`, `run.sh:101-103` | **Do not exist on main.** They are implemented only in unmerged PRs #230 (GS), #164 (cull), #166 (descidx). On main, setting them does nothing. |
-| `MALI_ZS_CTW`, `MALI_WSI_HEAP`, `MALI_MEMSYNC_EX`, `MALI_COH_ON` | `vk/GPU-GAP.md:90-102` | Experiment knobs from past A/B sessions; no `getenv` on main. Historical. |
-| `MALI_META_BC_FIRST`, `MALI_META_NSHADERS`, `MALI_DYN_TABLE`, `MALI_BO_EVENT/EXEC`, `MALI_DEVICE_API_VERSION` | R3/R4 plans, `vk/package/README.md:63` | C macros / enum names, not env vars. |
-| `MALI_SAN`, `MALI_TARGET`, `MALI_COMPILER`, `MALI_FARM_DIR`, `MALI_FARM_RUNAWAY_CPU` | `vk/deqp/README.md`, farm README | Build/script variables outside `vk/src` (not checked further). |
+| `MALI_BACKEND` | kbase | Only the exact value `fake` selects the host backend. `mali_backend_select` in [mali_backend_fake.c][fake]. |
+| `MALI_FAKE_GPU` | v11 | Selects the fake GPU; the source also handles v10 and v13. `fake_probe` in [mali_backend_fake.c][fake]. |
+| `MALI_SHADER_CACHE` | Cache directory selected from `XDG_CACHE_HOME`, then `HOME`; no cache if neither is usable | `cache_dir` in [mali_compile.c][compile]. A caller-supplied cache directory takes precedence. An explicitly empty directory disables disk caching. |
+| `MALI_OPT_GCM` | GCM experiment off; normal disk-cache use | Presence of this variable enables GCM for eligible compute shaders and bypasses disk-cache reads and writes. The value is not parsed. `gcm_enabled` and `mali_compile` in [mali_compile.c][compile]. |
+| `MALI_NO_MERGE` | Eligible compute workgroup merging allowed | Presence disables `can_merge`; eligibility still depends on stage, architecture and compiler analysis. `do_compile` in [mali_compile.c][compile]. |
+| `MALI_EXPERIMENTAL_MSAA` | **Enabled by the executable predicate** | Only a value beginning with `0` disables `mali_experimental_msaa()` in [mali_msaa.h][msaa]. The header comment and older README prose disagree with that predicate at this revision. This table does not claim hardware correctness. |
+| `MALI_EXPERIMENTAL_TF` | Enabled | A value beginning with `0` opts out. `mali_experimental_tf` in [mali_tf.h][tf]; feature and UBO-limit consequences are in [mali_physical_device.c][properties]. |
+| `MALI_WSI` | Backend and surface-dependent selection | `mali_wsi_use_sw` and swapchain creation in [mali_wsi.c][wsi] distinguish software, dma-buf and strict diagnostic paths. The automatic path can fall back per X11 swapchain. |
+| `MALI_IMAGE_TILED` | Disabled | `mali_image_wants_tiled` in [mali_image.c][image] also requires an eligible tiling, image type and sample count. |
+| `MALI_TRACE` | No trace path | Supplies the trace destination to instance initialization in [mali_instance.c][instance]. |
+| `MALI_RING` | 1 MiB | Ring size passed to `kb_queue_create` by `kbase_device_create` in [mali_backend_kbase.c][kbase]. |
+| `MALI_BO_POOL_MB` | **64 MiB** | `POOL_DEFAULT_BYTES` and `kbase_device_create` in [mali_backend_kbase.c][kbase]. The configured value is interpreted in MiB; zero disables retention. |
+| `MALI_BO_COHERENT_LOCAL` | Enabled for arch 10, 11 and 13 | The condition in `kbase_device_create` in [mali_backend_kbase.c][kbase] sets the extra BO flag. A present value overrides the condition according to its first character. Older comments describing only v11 are not the current default. |
+| `MALI_INT_NOCOH` | Enabled for arch 11, disabled for arch 10 and 13 | Internal-BO allocation policy in `kbase_bo_alloc`, [mali_backend_kbase.c][kbase]; specific allocation classes remain excluded. |
+| `MALI_FRAME_TIMEOUT_MS` | **10000 ms** | `mali_hw_init` assigns `h->wait_ms` in [mali_queue.c][queue]. |
+| `MALI_FAULT_INJECT` | Disabled | Read by both the [fake backend][fake] and `kbase_device_create` in the [kbase backend][kbase]. The hardware path deliberately submits a faulting instruction. This is a hardware-affecting fault diagnostic, not a host-only test variable. |
+| `MALI_PRESENT_FENCE` | Automatic WSI sync-file decision, with waiting for the software-present path | `mali_present_fence_ok` in [mali_queue.c][queue]. An override changes whether a present submission can return before rendering completes. Forcing support without a working fence path can expose an unfinished frame to the compositor. |
+| `MALI_QUEUE_CPU_WAIT` | No override | Presence forces the wait decision in `mali_present_fence_ok`, [mali_queue.c][queue], before the present-fence override is considered. |
 
-## Exist on main, previously undocumented
+`MALI_FAULT_INJECT`, `MALI_PRESENT_FENCE`, coherency and queue overrides affect
+real hardware. Their inclusion here is not permission to run them or a tuning
+recommendation. Device work still uses the approved orchestrator lane, its
+ownership checks and its safety gates.
 
-`MALI_ALLOC_STATS`, `MALI_BO_POOL_MB`, `MALI_CSDUMP`, `MALI_CV_OTHER`, `MALI_DIRTY_CHECK`, `MALI_FENCE_ALWAYS`,
-`MALI_MANY_*`, `MALI_OPS_FLUSH`, `MALI_QUEUE_CPU_WAIT`, `MALI_SKIP_CASES`, `MALI_SYNC_SUBMIT`, `MALI_TEST_FORCE_DIDX_BUF`,
-`MALI_ZR` (all listed above).
+### Fake-backend reads and other test controls
 
-## Switches that exist only in open PRs (not on main)
+`MALI_FAKE_SLOW_US`, `MALI_FAKE_DUMP` and `MALI_FAKE_BADFLAGS` are read in
+[mali_backend_fake.c][fake]. `MALI_FAULT_INJECT` is intentionally excluded
+from that classification because kbase also reads it.
+A variable appearing in a test does not make its driver-side effect host-only.
 
-| switch | PR | default | note |
-|---|---|---|---|
-| `MALI_ADVERTISE_GS` | #230 | off | GS shim; pipelines still refused until a draw path exists (gs-plan PR 4) |
-| `MALI_ADVERTISE_CULL` | #164 (#233 advertises it directly) | off | cull-distance writes ignored |
-| `MALI_ADVERTISE_DESCIDX` | #166 | off | descriptorIndexing shim; #244 is the honest-subset alternative |
-| `MALI_CULLDIST=1` | #203 | off | cull as clip, stage 1 |
-| `MALI_AFBC` | #169 and the AFBC stack (#190-#209) | off, unused on main | layout maths only; hardware evidence in #216 |
-| `MALI_OPT_GCM=post` | #159/#161 | off | register-pressure guard |
-| `MALI_DESCIDX_FLAGS` | #176 (stages in #177, #188) | off | per-binding descriptor-indexing flags; read at `getenv` on lane/descidx2 |
-| `MALI_TSAN` build flag | #211 | n/a | build option |
+Build and farm variables are separate interfaces. See
+[CONTRIBUTING.md](../CONTRIBUTING.md), the
+[offline guide](../.opencode/skills/mali-open/OFFLINE.md) and
+[farm documentation](../tools/farm/README.md). The
+[worker rules](../.opencode/skills/mali-open/SKILL.md) state that the farm
+remains stopped unless the orchestrator authorizes it.
+
+### The `MALI_OPT_GCM=post` distinction
+
+At this source revision, assigning the value `post` still makes `MALI_OPT_GCM`
+present. It therefore enables the ordinary eligible compute GCM pass and
+bypasses disk-cache access, just like other present values. The separate
+post-pass/register-pressure behavior proposed in [PR #159][gcm-pr] is not
+implemented by this revision's `gcm_enabled` predicate. The proposed mode
+must not be described as making the assignment inert on main.
+
+To refresh this bounded audit, inspect the reads in the intended revision:
+
+```sh
+rg -n 'getenv\("MALI_' vk/src libkbase/src
+```
+
+Read each surrounding default and its call sites. Do not copy line numbers
+or hardware-verification claims from an older branch.
+
+[snapshot]: https://github.com/pablogonz12/OpenMali/commit/00e27c6efc334330d62597f54fca74dbbdf66864
+[fake]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_backend_fake.c
+[compile]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_compile.c
+[msaa]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_msaa.h
+[tf]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_tf.h
+[properties]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_physical_device.c
+[wsi]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_wsi.c
+[image]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_image.c
+[instance]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_instance.c
+[kbase]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_backend_kbase.c
+[queue]: https://github.com/pablogonz12/OpenMali/blob/00e27c6efc334330d62597f54fca74dbbdf66864/vk/src/mali_queue.c
+[gcm-pr]: https://github.com/pablogonz12/OpenMali/pull/159
