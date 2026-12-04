@@ -128,6 +128,7 @@ struct mali_image {
    bool native_view;   /* ETC2 / EAC: `bc` marks the decoded blit-source shadow, but views and descriptors use the native `lay` */
    struct mali_bc_layout bc_lay;
    struct mali_image_layout sh_lay;
+   uint64_t wsi_acquire_ns;      /* opt-in profiler sample, consumed by the next present of this image */
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 

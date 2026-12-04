@@ -148,6 +148,9 @@ eval "$CC -I$GEN -I$V/src -I$KB/include -Wno-unused-parameter -Wno-unused-functi
 $CXX -o "$OUT/t_resources" $OBJ/t_resources.o $OBJS \
    -Wl,--wrap=memset -Wl,--whole-archive -Wl,--start-group $WHOLE -Wl,--no-whole-archive $LIBS $LDSYS ${MALI_EXTRA_LD:-} -Wl,--end-group
 
+eval "$CC -I$V/src -Wall -Wextra -Werror -o $OBJ/t_frameprof_wsi.o -c $V/tests/t_frameprof_wsi.c"
+$CXX -o "$OUT/t_frameprof_wsi" "$OBJ/t_frameprof_wsi.o" "$OBJ/mali_fprof.o"
+
 # 4c. shaderdb: offline compile statistics over a SPIR-V corpus (tools/shaderdb/run.sh).
 eval "$CC -I$GEN -I$V/src -I$KB/include -Wno-unused-parameter -o $OBJ/shaderdb.o -c $D/tools/shaderdb/shaderdb.c"
 # shellcheck disable=SC2086
