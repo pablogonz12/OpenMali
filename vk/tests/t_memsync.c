@@ -45,6 +45,46 @@ int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
 static int fails;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
+/* Exercise only the concurrent request flag. The fake GPU shadow and MEM_SYNC
+ * copies are not thread-safe, so payload writes happen outside these workers.
+ * Each round has one request and two waits: the first races the request,
+ * the second runs after publication. Exactly one sweep must cover the BO. */
+struct sweep_stress {
+   struct mali_kdev *k;
+   struct mali_bo *bo;
+   unsigned rounds, bad_rounds;
+   pthread_barrier_t barrier;
+};
+
+static void *
+stress_marker(void *arg)
+{
+   struct sweep_stress *s = arg;
+   for (unsigned i = 0; i < s->rounds; i++) {
+      pthread_barrier_wait(&s->barrier);
+      mali_backend_kbase.bo_wrote(s->k, NULL);
+      pthread_barrier_wait(&s->barrier);
+   }
+   return NULL;
+}
+
+static void *
+stress_waiter(void *arg)
+{
+   struct sweep_stress *s = arg;
+   volatile uint64_t cnt = 1;
+   for (unsigned i = 0; i < s->rounds; i++) {
+      unsigned before = kb_fake_memsync_count(s->bo->gpu_va);
+      pthread_barrier_wait(&s->barrier);
+      int r1 = mali_backend_kbase.wait_counter(s->k, &cnt, 1, 100);
+      pthread_barrier_wait(&s->barrier);
+      int r2 = mali_backend_kbase.wait_counter(s->k, &cnt, 1, 100);
+      if (r1 || r2 || kb_fake_memsync_count(s->bo->gpu_va) != before + 1)
+         s->bad_rounds++;
+   }
+   return NULL;
+}
+
 struct race_ctx {
    const struct mali_backend_ops *b;
    struct mali_kdev *k;
@@ -339,6 +379,46 @@ int main(void)
       unsigned after_sweep = kb_fake_memsync_count(wb[0].gpu_va);
       b->wait_counter(k, &c3, 1, 100);
       EXPECT(kb_fake_memsync_count(wb[0].gpu_va) == after_sweep, "the sweep is one-shot: tracking resumes");
+
+      /* (h) a CPU->device sync cannot sweep, so it must not consume a pending device->CPU sweep request:
+       * a plain read-then-clear in mem_sync_bos() dropped an unplaced write there and it was never CSYNCed. */
+      uint32_t hval = 0x0c0c0c0c;
+      b->bo_wrote(k, NULL);                /* the front end could not place a write: sweep at the next wait */
+      b->host_sync(k);                     /* op 1: CPU -> device, cannot sweep: must leave the request alone */
+      EXPECT(kb_fake_gpu_write(wb[3].gpu_va, 4, &hval, sizeof hval) == 0, "fake GPU writes unplaced payload");
+      EXPECT(b->wait_counter(k, &c3, 1, 100) == 0, "device->CPU fallback wait completes");
+      memcpy(&seen, wb[3].cpu + 4, sizeof seen);
+      EXPECT(seen == 0x0c0c0c0c, "a CPU->device sync does not discard the pending sweep (read 0x%08x)", seen);
+
+      /* (i) Race request publication with a sweep, then drain the request
+       * after both workers reach the barrier. Fail closed on any join error:
+       * another wait could otherwise hang behind a stalled worker. */
+      struct sweep_stress st = {.k = k, .bo = &wb[4], .rounds = 1000};
+      pthread_t mth, wth;
+      if (pthread_barrier_init(&st.barrier, NULL, 2) ||
+          pthread_create(&mth, NULL, stress_marker, &st) ||
+          pthread_create(&wth, NULL, stress_waiter, &st)) {
+         fprintf(stderr, "FAIL  cannot start fallback sweep stress\n");
+         return 1;
+      }
+      struct timespec dl;
+      if (clock_gettime(CLOCK_REALTIME, &dl))
+         return 1;
+      dl.tv_sec += 60;
+      int j1 = pthread_timedjoin_np(mth, NULL, &dl);
+      int j2 = pthread_timedjoin_np(wth, NULL, &dl);
+      if (j1 || j2) {
+         fprintf(stderr, "FAIL  fallback sweep stress timed join %d/%d\n", j1, j2);
+         return 1;
+      }
+      pthread_barrier_destroy(&st.barrier);
+      EXPECT(st.bad_rounds == 0, "exactly one sweep per request in %u concurrent rounds (%u bad)", st.rounds, st.bad_rounds);
+      uint32_t last = 0xfacade11;
+      EXPECT(kb_fake_gpu_write(wb[4].gpu_va, 8, &last, sizeof last) == 0, "fake GPU writes after worker joins");
+      b->bo_wrote(k, NULL);
+      EXPECT(b->wait_counter(k, &c3, 1, 100) == 0, "final fallback sweep completes");
+      memcpy(&seen, wb[4].cpu + 8, sizeof seen);
+      EXPECT(seen == last, "after the stress the last unplaced write is swept (0x%08x)", seen);
 
       /* (g) escape hatch: MALI_SYNC_ALL=1 restores the old behaviour (every mapped BO, every wait) */
       setenv("MALI_SYNC_ALL", "1", 1);
