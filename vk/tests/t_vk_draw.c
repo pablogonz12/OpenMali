@@ -15,6 +15,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +81,9 @@ static int g_dirty;   /* share_dirty: 1 viewport / 2 cull mode changes between d
                         (push constants: the caller passes different rot[] values) */
 static int g_inst;   /* share_inst: per-instance attribute pipeline; 1 = firstInstance / vertex-buffer-offset changes between draws, 2 = four identical draws */
 static int g_dxvk;   /* dxvk_frame: second pipeline (cull back + alpha blend) and six dynamic states so the draw loop can churn state like DXVK */
+static int g_material; /* opt-in fragment UBO array + nonzero offset regression */
+static int g_material_template; /* strided descriptor-template update */
+static int g_material_sparse; /* consecutive update across absent binding numbers */
 static int g_dyn;   /* many_draws: dynamic-UBO descriptor offset per draw (the mdbench triangle shape) */
 static PFN_vkCmdSetPolygonModeEXT CmdSetPolygonModeEXT_;
 static PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT_;   /* blitreplay: depthClipEnable via the dynamic state, if the extension is there */
@@ -153,6 +157,9 @@ case_skipped(const char *n)
 
 #define DECL(n) static PFN_vk##n n;
 DEV_FNS(DECL)
+static PFN_vkCreateDescriptorUpdateTemplate CreateDescriptorUpdateTemplate;
+static PFN_vkUpdateDescriptorSetWithTemplate UpdateDescriptorSetWithTemplate;
+static PFN_vkDestroyDescriptorUpdateTemplate DestroyDescriptorUpdateTemplate;
 static VkDevice dev;
 static VkQueue queue;
 static VkPhysicalDeviceMemoryProperties memprops;
@@ -257,6 +264,7 @@ scene_create(struct scene *s, int depth)
    if (mode == MODE_TEX) { vsn = "tex.vert.spv"; fsn = "tex.frag.spv"; }
    if (mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) fsn = "ubo.frag.spv";
    if (mode == MODE_SETS8) fsn = "sets8.frag.spv";
+   if (g_material) fsn = g_material_sparse ? "material_sparse.frag.spv" : "material_ubo.frag.spv";
    if (mode == MODE_PUSHFS) fsn = "pc.frag.spv";
    s->vs = load_spv(vsn);
    s->fs = load_spv(fsn);
@@ -268,17 +276,21 @@ scene_create(struct scene *s, int depth)
    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
    if (mode == MODE_TEX || mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) {
-      VkDescriptorSetLayoutBinding lb = {.binding = 0, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      VkDescriptorSetLayoutBinding lb = {.binding = g_material ? 9 : 0, .descriptorCount = g_material ? 4 : 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
          .descriptorType = mode == MODE_TEX ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : g_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+      VkDescriptorSetLayoutBinding sparse[2] = {lb, lb};
+      sparse[0].descriptorCount = 3;
+      sparse[1].binding = 12;
+      sparse[1].descriptorCount = 1;
       VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                             .bindingCount = 1, .pBindings = &lb};
+         .bindingCount = g_material_sparse ? 2 : 1, .pBindings = g_material_sparse ? sparse : &lb};
       CHECK(CreateDescriptorSetLayout(dev, &dli, NULL, &s->dsl) == VK_SUCCESS, "dsl");
       for (unsigned i = 0; i < 8; i++) s->dsl8[i] = s->dsl;
       VkDescriptorSetLayout *l8 = s->dsl8;
       unsigned nset = mode == MODE_SETS8 ? 8 : 2;   /* MODE_SETS8: eight identical layouts, all bound in one draw */
-      pli.setLayoutCount = mode == MODE_SETS8 ? 8 : 1;
+      pli.setLayoutCount = mode == MODE_SETS8 ? 8 : g_material ? 2 : 1;
       pli.pSetLayouts = l8;
-      VkDescriptorPoolSize ps = {lb.descriptorType, nset};
+      VkDescriptorPoolSize ps = {lb.descriptorType, nset * lb.descriptorCount};
       VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = nset,
                                         .poolSizeCount = 1, .pPoolSizes = &ps};
       CHECK(CreateDescriptorPool(dev, &dpi, NULL, &s->dpool) == VK_SUCCESS, "dpool");
@@ -475,12 +487,12 @@ scene_create(struct scene *s, int depth)
    if (mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) {
       /* 256-byte uniform buffers in one allocation; colours written by the test. MODE_SETS8: one per set (0..7) */
       const unsigned nubo = mode == MODE_SETS8 ? 8 : 3;
-      VkBufferCreateInfo ui = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256,
+      VkBufferCreateInfo ui = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = g_material ? 512 : 256,
                                .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
       VkDeviceSize step = 0;
       for (unsigned i = 0; i < nubo; i++) CHECK(CreateBuffer(dev, &ui, NULL, &s->ubo[i]) == VK_SUCCESS, "ubo");
       GetBufferMemoryRequirements(dev, s->ubo[0], &mr);
-      step = (256 + mr.alignment - 1) & ~(mr.alignment - 1);
+      step = ((g_material ? mr.size : 256) + mr.alignment - 1) & ~(mr.alignment - 1);
       VkMemoryAllocateInfo ua = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = step * nubo,
                                  .memoryTypeIndex = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
       CHECK(AllocateMemory(dev, &ua, NULL, &s->ubomem) == VK_SUCCESS, "ubo mem");
@@ -491,10 +503,34 @@ scene_create(struct scene *s, int depth)
          /* MODE_SETS8: only set 7 is green. UBO/DESCUPD: ubo[2] is the green one the descriptor update binds */
          const float *c = i == 0 ? colA : i == 1 ? colB : (mode == MODE_SETS8 ? i == 7 : i == 2) ? colC : colD;
          memcpy(s->ubop + step * i, c, 16);
+         if (g_material) {
+            /* Wrong descriptor, base and member offsets must not accidentally produce the expected colour. */
+            static const float poison[4] = {0, 0, 1, 1};
+            for (unsigned j = 0; j < 512; j += 16)
+               memcpy(s->ubop + step * i + j, poison, 16);
+            memcpy(s->ubop + step * i + 256 + 64, c, 16);
+         }
       }
       for (unsigned i = 0; i < nubo; i++) CHECK(BindBufferMemory(dev, s->ubo[i], s->ubomem, step * i) == VK_SUCCESS, "bind ubo");
       /* set 0 = colour A, set 1 = colour B, MODE_SETS8: set i = ubo[i], the shader reads set 7 = colour C */
-      for (unsigned i = 0; i < (mode == MODE_SETS8 ? 8u : 2u); i++) {
+      if (g_material) {
+         VkDescriptorBufferInfo infos[4] = {{s->ubo[0], 0, 96}, {s->ubo[1], 0, 96},
+                                            {s->ubo[2], 0, 96}, {s->ubo[0], 256, 96}};
+         VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->dset[0], .dstBinding = 9,
+            .descriptorCount = 4, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = infos};
+         if (g_material_sparse) {
+            /* Initialize both bindings separately. A broken spill now reads
+             * defined blue poison, not an uninitialized descriptor. */
+            w.descriptorCount = 3;
+            UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+            w.dstBinding = 12;
+            w.descriptorCount = 1;
+            w.pBufferInfo = &infos[1];
+         }
+         UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s->ubomem, .size = VK_WHOLE_SIZE};
+         CHECK(FlushMappedMemoryRanges(dev, 1, &range) == VK_SUCCESS, "flush material UBO");
+      } else for (unsigned i = 0; i < (mode == MODE_SETS8 ? 8u : 2u); i++) {
          VkDescriptorBufferInfo bi2 = {s->ubo[i], 0, 16};
          VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = mode == MODE_SETS8 ? s->dset8[i] : s->dset[i], .dstBinding = 0,
                                    .descriptorCount = 1, .descriptorType = g_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi2};
@@ -885,7 +921,7 @@ scene_draw(struct scene *s, int n, const float (*rot)[4], VkFence fence)
    if (s->mode == MODE_IDX16) CmdBindIndexBuffer(cb, s->ib, 0, VK_INDEX_TYPE_UINT16);
    if (s->mode >= MODE_PUSHFS || s->mode == MODE_IDX32 || s->mode == MODE_MDI || s->mode == MODE_SCISSOR || s->mode == MODE_VPORT || s->mode == MODE_MVP) CmdBindIndexBuffer(cb, s->ib, 16, VK_INDEX_TYPE_UINT32);
    if ((s->mode == MODE_TEX || s->mode == MODE_UBO) && !g_dyn)
-      CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, 0, 1, &s->dset[0], 0, NULL);
+      CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, g_material ? 1 : 0, 1, &s->dset[0], 0, NULL);
    if (s->mode == MODE_SETS8)
       CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, 0, 8, s->dset8, 0, NULL);
    if (s->mode == MODE_SHAREIDX) {
@@ -3131,7 +3167,41 @@ test_quad(const char *name, int mode)
    if (!scene_create(&s, 0)) return 0;
    float one[1][4] = {{1, 0, 0, 0}};
    float two[2][4] = {{.5f, 0, -.5f, 0}, {.5f, 0, .5f, 0}};
+   struct material_entry { VkDescriptorBufferInfo info; uint64_t padding[2]; };
+   struct material_data { uint64_t prefix[2]; struct material_entry entries[2]; };
+   VkDescriptorUpdateTemplate templ = VK_NULL_HANDLE;
+   if (g_material_template) {
+      VkDescriptorUpdateTemplateEntry entry = {.dstBinding = 9, .dstArrayElement = 2, .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .offset = offsetof(struct material_data, entries),
+         .stride = sizeof(struct material_entry)};
+      VkDescriptorUpdateTemplateCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 1, .pDescriptorUpdateEntries = &entry,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, .descriptorSetLayout = s.dsl};
+      CHECK(CreateDescriptorUpdateTemplate(dev, &ti, NULL, &templ) == VK_SUCCESS, "material template");
+   }
+   if (g_material_sparse) {
+      if (!scene_draw(&s, 1, one, f)) return 0;
+      if (!g_fake) {
+         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s.colmem, .size = VK_WHOLE_SIZE};
+         CHECK(InvalidateMappedMemoryRanges(dev, 1, &range) == VK_SUCCESS, "invalidate sparse control");
+         const uint8_t *l = s.px + 128 * s.pitch + 64 * 4, *r = s.px + 128 * s.pitch + 192 * 4;
+         CHECK(count_cov(&s) == W * H && near3(l, 0, 0, 255, 2) && near3(r, 0, 0, 255, 2) &&
+               l[3] == 255 && r[3] == 255, "sparse initial blue control");
+      }
+   }
    for (int i = 0; i < g_loop; i++) {
+      if (g_material) {
+         VkDescriptorBufferInfo bi = {s.ubo[(i & 1) ? 2 : 0], 256, 96};
+         VkDescriptorBufferInfo infos[2] = {{s.ubo[(i & 1) ? 0 : 2], 256, 96}, bi};
+         VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s.dset[0], .dstBinding = 9,
+            .dstArrayElement = g_material_sparse ? 2 : 3, .descriptorCount = g_material_sparse ? 2 : 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = g_material_sparse ? infos : &bi};
+         if (g_material_template) {
+            struct material_data data = {.entries = {{{s.ubo[1], 0, 96}, {0, 0}}, {bi, {0, 0}}}};
+            if (g_material_sparse) data.entries[0].info = infos[0];
+            UpdateDescriptorSetWithTemplate(dev, s.dset[0], templ, &data);
+         } else UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+      }
       if (mode == MODE_DESCUPD) {   /* rewrite set 1 -> buffer B or C between submissions, then two draws with two sets */
          VkDescriptorBufferInfo bi = {s.ubo[1 + (i & 1)], 0, 16};
          VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s.dset[1], .dstBinding = 0,
@@ -3140,12 +3210,25 @@ test_quad(const char *name, int mode)
       }
       if (!scene_draw(&s, mode == MODE_DESCUPD ? 2 : 1, mode == MODE_DESCUPD ? two : one, f)) return 0;
       if (g_fake) continue;
+      if (g_material) {
+         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s.colmem, .size = VK_WHOLE_SIZE};
+         CHECK(InvalidateMappedMemoryRanges(dev, 1, &range) == VK_SUCCESS, "invalidate material colour");
+      }
       uint32_t cov = count_cov(&s);
       double expect = mode == MODE_DESCUPD ? 32768.0 : 65536.0;
       CHECK(cov == (uint32_t)expect, "%s iteration %d coverage %u expect %.0f", name, i, cov, expect);
       const uint8_t *c = s.px + 128 * s.pitch + 128 * 4;
       if (mode == MODE_PUSHFS) CHECK(near3(c, 191, 64, 128, 2), "pc colour %u,%u,%u,%u", c[0], c[1], c[2], c[3]);
-      if (mode == MODE_UBO) CHECK(near3(c, 64, 128, 191, 2), "ubo colour %u,%u,%u,%u", c[0], c[1], c[2], c[3]);
+      if (g_material_sparse) {
+         const uint8_t *l = s.px + 128 * s.pitch + 64 * 4, *r = s.px + 128 * s.pitch + 192 * 4;
+         CHECK(((i & 1) ? near3(l, 64, 128, 191, 2) : near3(l, 0, 255, 0, 2)) && l[3] == 255,
+               "sparse iteration %d first binding colour %u,%u,%u,%u", i, l[0], l[1], l[2], l[3]);
+         CHECK(((i & 1) ? near3(r, 0, 255, 0, 2) : near3(r, 64, 128, 191, 2)) && r[3] == 255,
+               "sparse iteration %d spilled binding colour %u,%u,%u,%u", i, r[0], r[1], r[2], r[3]);
+      } else if (g_material) {
+         CHECK((i & 1) ? near3(c, 0, 255, 0, 2) : near3(c, 64, 128, 191, 2),
+               "material iteration %d colour %u,%u,%u,%u", i, c[0], c[1], c[2], c[3]);
+      } else if (mode == MODE_UBO) CHECK(near3(c, 64, 128, 191, 2), "ubo colour %u,%u,%u,%u", c[0], c[1], c[2], c[3]);
       /* set 7 carries colour C and the shader reads ONLY set 7: the last of eight bound sets must reach the SRT */
       if (mode == MODE_SETS8) CHECK(near3(c, 0, 255, 0, 2), "sets8 colour %u,%u,%u,%u (set 7's UBO)", c[0], c[1], c[2], c[3]);
       if (mode == MODE_DESCUPD) {
@@ -3168,6 +3251,7 @@ test_quad(const char *name, int mode)
       }
    }
    printf("{\"test\":\"%s\",\"n\":%d,\"ok\":true%s}\n", name, g_loop, g_fake ? ",\"skipped\":\"pixels: fake backend\"" : "");
+   if (templ) DestroyDescriptorUpdateTemplate(dev, templ, NULL);
    scene_destroy(&s);
    DestroyFence(dev, f, NULL);
    return 1;
@@ -3476,6 +3560,11 @@ main(int argc, char **argv)
    if (CreateDevice(pd, &di, NULL, &dev) != VK_SUCCESS) { printf("{\"fail\":\"CreateDevice\"}\n"); return 1; }
 #define LOAD(n) n = (PFN_vk##n)GDPA(dev, "vk" #n); if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
    DEV_FNS(LOAD)
+   if (g_only && (CASE_ON("material_ubo_template") || CASE_ON("material_sparse_template"))) {
+      LOAD(CreateDescriptorUpdateTemplate)
+      LOAD(UpdateDescriptorSetWithTemplate)
+      LOAD(DestroyDescriptorUpdateTemplate)
+   }
    CmdBindVertexBuffers2_ = (PFN_vkCmdBindVertexBuffers2)GDPA(dev, "vkCmdBindVertexBuffers2");
    CmdSetPolygonModeEXT_ = (PFN_vkCmdSetPolygonModeEXT)GDPA(dev, "vkCmdSetPolygonModeEXT");
    CmdSetDepthClipEnableEXT_ = g_have_dyn_dclip ? (PFN_vkCmdSetDepthClipEnableEXT)GDPA(dev, "vkCmdSetDepthClipEnableEXT") : NULL;
@@ -3592,6 +3681,25 @@ main(int argc, char **argv)
    if (ok && CASE_ON("occlusion")) ok &= test_occ();
    if (ok && CASE_ON("pushfs")) ok &= test_quad("pushfs", MODE_PUSHFS);
    if (ok && CASE_ON("ubo")) ok &= test_quad("ubo", MODE_UBO);
+   if (ok && g_only && CASE_ON("material_ubo")) {
+      g_material = g_hostread = 1;
+      if (g_loop < 4) g_loop = 4;
+      ok &= test_quad("material_ubo", MODE_UBO);
+      g_material = g_hostread = 0;
+   }
+   if (ok && g_only && CASE_ON("material_ubo_template")) {
+      g_material = g_material_template = g_hostread = 1;
+      if (g_loop < 4) g_loop = 4;
+      ok &= test_quad("material_ubo_template", MODE_UBO);
+      g_material = g_material_template = g_hostread = 0;
+   }
+   if (ok && g_only && (CASE_ON("material_sparse") || CASE_ON("material_sparse_template"))) {
+      g_material = g_material_sparse = g_hostread = 1;
+      g_material_template = CASE_ON("material_sparse_template");
+      if (g_loop < 4) g_loop = 4;
+      ok &= test_quad(g_only, MODE_UBO);
+      g_material = g_material_sparse = g_material_template = g_hostread = 0;
+   }
    if (ok && g_only && CASE_ON("sets8")) ok &= test_quad("sets8", MODE_SETS8);   /* explicit only: the 8-set layout is not in the goldens */
    if (ok && CASE_ON("descupd")) ok &= test_quad("descupd", MODE_DESCUPD);
    if (ok && CASE_ON("texture")) ok &= test_quad("texture", MODE_TEX);
