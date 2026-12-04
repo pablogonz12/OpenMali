@@ -8,11 +8,12 @@
  *   - v13: FS FAU words 4,5 = blend descriptor words 2,3; FAU blocks sized by R2_FAU_BYTES (VS and FS blocks never overlap);
  *     tiler flags | env.tf_or (0x40000); heap context in r88; RUN_IDVS2(0,0); VS FAU count from the compiled shader
  *   - FAU pointers are written as two MOVE32 (a MOVE48 would drop the entry count in bits 63:56)
- * A shadow-register cache emits MOVEs only for changed registers (the CS ring is only 4 KiB). It is valid because each frame's CS
- * starts empty and every register is (re)written by the first draw. */
+ * A shadow-register cache emits MOVEs only for changed registers (the CS ring is only 4 KiB). Its known bits start empty for
+ * every frame, including frames appended to a stream containing earlier work. */
 #include <stdio.h>
 #include <time.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -90,28 +91,54 @@ mali_crc_prof_print(void)
 /* FAU block size in bytes: the qword count given to the hardware, rounded up to 64 B (V13-NEXT2.md). */
 #define FAU_BYTES(words32) (((((size_t)(words32) + 1) / 2) * 8 + 63) & ~(size_t)63)
 
+/* Keep the byte count representable in both size_t and unsigned, with room
+ * for the backend's unsigned ring-piece iteration to advance after the tail. */
+#define CS_MAX_WORDS (UINT_MAX / sizeof(uint64_t))
+
 struct cs {
-   uint64_t *v;
-   unsigned n, cap;
+   struct mali_cs_buffer buf;
    int err;
    uint32_t sh[128];
    uint8_t sv[16];   /* bitmap of known shadow registers */
 };
 
+static int
+cs_reserve(struct mali_cs_buffer *buf, unsigned extra)
+{
+   if (extra > CS_MAX_WORDS - buf->count)
+      return -EOVERFLOW;
+   unsigned need = buf->count + extra;
+   if (need <= buf->capacity)
+      return 0;
+   unsigned cap = buf->capacity ? buf->capacity : 256;
+   while (cap < need)
+      cap = cap <= CS_MAX_WORDS / 2 ? cap * 2 : CS_MAX_WORDS;
+   uint64_t *words = realloc(buf->words, (size_t)cap * sizeof *words);
+   if (!words)
+      return MALI_FRAME_APPEND_HOST_OOM;
+   buf->words = words;
+   buf->capacity = cap;
+   return 0;
+}
+
 static void
 E(struct cs *c, uint64_t i)
 {
-   if (c->n == c->cap) {
-      unsigned nc = c->cap ? c->cap * 2 : 256;
-      uint64_t *nv = realloc(c->v, nc * sizeof *nv);
-      if (!nv) {
-         c->err = -ENOMEM;
+   if (c->buf.count == c->buf.capacity) {
+      if (c->err || (c->err = cs_reserve(&c->buf, 1)))
          return;
-      }
-      c->v = nv;
-      c->cap = nc;
    }
-   c->v[c->n++] = i;
+   c->buf.words[c->buf.count++] = i;
+}
+
+/* Keep any grown allocation, but commit the new words only on success. */
+static int
+cs_finish(struct mali_cs_buffer *buf, struct cs *c, int rc)
+{
+   if (rc)
+      c->buf.count = buf->count;
+   *buf = c->buf;
+   return rc;
 }
 
 static bool
@@ -1017,20 +1044,17 @@ tls_fill(const struct mali_hw *hw, const struct mali_env *env, uint32_t *tsd, un
 }
 
 static int
-build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **out, unsigned *nout)
+build_compute(const struct mali_hw *hw, const struct mali_frame *f, struct mali_cs_buffer *buf)
 {
    const struct mali_env *env = &hw->env;
    const struct mali_dispatch *d = &f->disp;
    const struct mali_compiled *cs = d->cs;
    bool v13 = env->arch == 13;
    const struct regs *R = v13 ? &R13 : &R11;
-   struct cs c;
    uint64_t va_spd, va_set, va_srt, va_fau, va_tsd, va_wls = 0;
    uint32_t *spd, *tsd, *fau;
    uint8_t *set;
 
-   *out = NULL;
-   *nout = 0;
    if (!cs || !cs->bin_size || !d->cs_va)
       return -EINVAL;
    for (int i = 0; i < 3; i++)
@@ -1107,7 +1131,7 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       memcpy((uint8_t *)fau + base, d->push, n);
    }
 
-   memset(&c, 0, sizeof c);
+   struct cs c = {.buf = *buf};
    E(&c, kb_cs_nop());
    if (getenv("MALI_ZR")) for (unsigned r = 0; r < (unsigned)atoi(getenv("MALI_ZR")); r++) if (r != R->flush_id) M32(&c, r, 0);
    {
@@ -1196,13 +1220,7 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
    M48(&c, R->sync_addr, env->sync_va);
    M48(&c, R->sync_val, 1);
    E(&c, kb_cs_sync_add64(R->sync_addr, R->sync_val, KB_CS_SCOPE_SYSTEM));
-   if (c.err) {
-      free(c.v);
-      return c.err;
-   }
-   *out = c.v;
-   *nout = c.n;
-   return 0;
+   return cs_finish(buf, &c, c.err);
 }
 
 /* MALI_PRELOAD_INTERSECT=1: the colour preload draw (draws[0]) as pre-frame shader 0. Its fragment-side blocks come from
@@ -1259,13 +1277,12 @@ build_frame_shader(const struct mali_hw *hw, const struct mali_env *env, const s
    return 0;
 }
 
-int
-mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **out, unsigned *nout)
+static int
+build_graphics(const struct mali_hw *hw, const struct mali_frame *f, struct mali_cs_buffer *buf)
 {
    const struct mali_env *env = &hw->env;
    bool v13 = env->arch == 13;
    const struct regs *R = v13 ? &R13 : &R11;
-   struct cs c;
    /* One draw at a time: build_draw_descs only compares against the previous draw's blocks and emit_draw_regs only needs
     * this draw's, so two slots are enough (a per-frame array of ndraws cost a calloc + free of ndraws blocks per frame). */
    struct ddesc dd, dd_prev;
@@ -1274,34 +1291,11 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    uint64_t va_smp = 0, va_tctx = 0, va_fbd = 0, va_tsd = 0;
    unsigned tls_have = 0;
 
-   if (f->nops)
-      return mali_ops_build(env, f->ops, f->nops, out, nout);
-   if (hw->soft) {
-      /* MALI_SOFT=1: render on the CPU instead of encoding a command stream. A frame the rasteriser cannot do is a hard
-       * error (-ENOTSUP), never a silent no-op: the whole point of the harness is that nothing passes unnoticed.
-       * This branch comes BEFORE the compute dispatch: with a software backend there is nothing that could execute a
-       * dispatch, so a compute frame must not be built and accepted. Reserve the placeholder word first too, so an
-       * allocation failure is reported before the rasteriser has written into the attachments. */
-      uint64_t *keep = calloc(1, sizeof *keep);   /* callers free() it: a valid pointer with ninstr 0 */
-      if (!keep)
-         return -ENOMEM;
-      if (!hw->soft(hw->user, f)) {
-         free(keep);
-         return -ENOTSUP;
-      }
-      *out = keep;
-      *nout = 0;
-      return 0;
-   }
-   if (f->compute)
-      return build_compute(hw, f, out, nout);
-   *out = NULL;
-   *nout = 0;
    if (f->ncolour > 1)
       return -ENOTSUP;   /* MRT frames exist for the software rasteriser only (maxColorAttachments = 1) */
    if ((env->arch != 10 && env->arch != 11 && env->arch != 13) || !(f->has_colour || f->has_zs || f->has_st || f->width))
       return -EINVAL;
-   memset(&c, 0, sizeof c);
+   struct cs c = {.buf = *buf};
    /* MALI_PRELOAD_INTERSECT=1: the colour preload (draws[0]) runs as pre-frame shader 0 in mode INTERSECT instead of as a
     * draw (mali_preload_mode: only where that is safe; every other frame is built exactly as before). d0 = first tiled draw. */
    const enum mali_pf_mode pfm = mali_preload_mode(f);
@@ -1471,14 +1465,72 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    M48(&c, R->sync_addr, env->sync_va);
    M48(&c, R->sync_val, 1);
    E(&c, kb_cs_sync_add64(R->sync_addr, R->sync_val, KB_CS_SCOPE_SYSTEM));
-   rc = c.err;
 out:
-   if (rc) {
-      free(c.v);
+   return cs_finish(buf, &c, c.err ? c.err : rc);
+}
+
+int
+mali_frame_append(const struct mali_hw *hw, const struct mali_frame *f, struct mali_cs_buffer *buf)
+{
+   if (buf->count > buf->capacity || buf->capacity > CS_MAX_WORDS)
+      return -EOVERFLOW;
+   if (f->nops) {
+      /* The standalone ops encoder grows by doubling an unsigned capacity.
+       * Bound its worst case (six words per op plus head and tail) before
+       * calling it. It also owns the light_pending bookkeeping. */
+      if (f->nops > (CS_MAX_WORDS - 7) / 6)
+         return -EOVERFLOW;
+      uint64_t *words;
+      unsigned count;
+      int rc = mali_ops_build(&hw->env, f->ops, f->nops, &words, &count);
+      if (rc)
+         return rc == -ENOMEM ? MALI_FRAME_APPEND_HOST_OOM : rc;
+      rc = cs_reserve(buf, count);
+      if (!rc) {
+         memcpy(buf->words + buf->count, words, (size_t)count * sizeof *words);
+         buf->count += count;
+      }
+      free(words);
       return rc;
    }
-   *out = c.v;
-   *nout = c.n;
+   if (hw->soft)
+      return hw->soft(hw->user, f) ? 0 : -ENOTSUP;
+
+   return f->compute ? build_compute(hw, f, buf) : build_graphics(hw, f, buf);
+}
+
+int
+mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **out, unsigned *nout)
+{
+   if (f->nops)
+      return mali_ops_build(&hw->env, f->ops, f->nops, out, nout);
+   if (hw->soft) {
+      /* MALI_SOFT=1: render on the CPU instead of encoding a command stream. A frame the rasteriser cannot do is a hard
+       * error (-ENOTSUP), never a silent no-op: the whole point of the harness is that nothing passes unnoticed.
+       * This branch comes BEFORE the compute dispatch: with a software backend there is nothing that could execute a
+       * dispatch, so a compute frame must not be built and accepted. Reserve the placeholder word first too, so an
+       * allocation failure is reported before the rasteriser has written into the attachments. */
+      uint64_t *keep = calloc(1, sizeof *keep);   /* callers free() it: a valid pointer with ninstr 0 */
+      if (!keep)
+         return -ENOMEM;
+      if (!hw->soft(hw->user, f)) {
+         free(keep);
+         return -ENOTSUP;
+      }
+      *out = keep;
+      *nout = 0;
+      return 0;
+   }
+   *out = NULL;
+   *nout = 0;
+   struct mali_cs_buffer buf = {0};
+   int rc = mali_frame_append(hw, f, &buf);
+   if (rc) {
+      free(buf.words);
+      return rc == MALI_FRAME_APPEND_HOST_OOM ? -ENOMEM : rc;
+   }
+   *out = buf.words;
+   *nout = buf.count;
    return 0;
 }
 
