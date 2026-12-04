@@ -79,6 +79,14 @@ if op == "push":
     else:
         shutil.copy(a[1], P(a[2]))
 elif op == "pull":
+    if a[1].endswith(".log") and "/t_vk_" in a[1]:
+        counter = R + "/smoke-pulls"
+        n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+        open(counter, "w").write(str(n))
+        if os.environ.get("FAKE_ADB_PULL_FAIL_AT") == str(n):
+            print("error: simulated log transfer failure"); sys.exit(1)
+        if os.environ.get("FAKE_ADB_PULL_MISSING_AT") == str(n):
+            sys.exit(0)                 # a successful transport status alone is not a local log
     if os.path.exists(P(a[1])):
         shutil.copy(P(a[1]), a[2])
     else:
@@ -135,7 +143,13 @@ elif op == "shell":
     elif "./t_vk_" in c:
         d = re.split(r";|&&", c[len("cd "):])[0].strip()
         n = re.search(r"\./(t_vk_\w+)", c).group(1)
-        open(P(d) + "/" + n + ".log", "w").write('{"pass":true}\n{"pass":true}\n')
+        logs = {"empty": "", "incomplete": '{"test":"triangle","ok":true}\n',
+                "truncated": '{"pass":true',
+                "skipped": '{"test":"triangle","skipped":"feature not advertised","ok":true}\n{"pass":true}\n',
+                "failed": '{"pass":false}\n'}
+        mode = os.environ.get("FAKE_ADB_SMOKE_LOG", "")
+        if mode != "missing":
+            open(P(d) + "/" + n + ".log", "w").write(logs.get(mode, '{"pass":true}\n{"pass":true}\n'))
         print("rc=0")
     else:
         for m in re.finditer(r"rm -(?:rf|f) ([^;&]+)", c):
@@ -310,6 +324,38 @@ class ShellRoute(unittest.TestCase):
         self.assertIn('"test":"t_vk_draw","rc":0,"fail_lines":0,"pass_lines":2', o)
         rc, o = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_CORRUPT": "1"})
         self.assertEqual(rc, 77)
+
+    def test_smoke_missing_log_is_transport_failure(self):
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": "missing"})
+        self.assertEqual(rc, 79, out)
+        self.assertIn("smoke log unavailable", out)
+        self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_failed_pull_cannot_reuse_previous_draw_log(self):
+        # Full-suite draw is followed by many_draws using the same binary name.
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_PULL_FAIL_AT": "2"})
+        self.assertEqual(rc, 79, out)
+        self.assertIn("smoke log unavailable", out)
+        self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_missing_local_file_cannot_reuse_previous_draw_log(self):
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_PULL_MISSING_AT": "2"})
+        self.assertEqual(rc, 79, out)
+        self.assertIn("smoke log unavailable", out)
+        self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_requires_complete_terminal_pass_record(self):
+        for mode in ("empty", "incomplete", "truncated", "failed"):
+            with self.subTest(mode=mode):
+                rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": mode})
+                self.assertIn('"test":"summary","ok":false', out)
+                self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_preserves_explicit_feature_skips(self):
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": "skipped"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('"test":"summary","ok":true', out)
+        self.assertIn('"pass_lines":1', out)
 
 
     # ---- resource guards: the 2026-11-19 kernel panic (oom_score_adj=-1000 inherited from adbd, unbounded deqp, blind retry after the reboot)
@@ -2396,6 +2442,44 @@ class SmokeRoute(unittest.TestCase):
         bad = SMOKE_OUT.replace('"test":"t_vk_draw","rc":0', '"test":"t_vk_draw","rc":1').replace('"ok":true', '"ok":false')
         f.run_shellroute = lambda job, dev, mode, rid, extra, tmo, nodim=False: (0, bad)
         self.assertEqual(f.suite_smoke(dict(self.JOB), self.dev)["verdict"], "fail")
+
+    def smoke_result(self, out, rc=0, only=""):
+        f = self.farm(fallback=False)
+        f.smoke_guest = lambda *a, **k: (rc, out)
+        return f.suite_smoke(dict(self.JOB, only=only), self.dev)
+
+    def test_smoke_summary_alone_is_not_evidence(self):
+        result = self.smoke_result('{"test":"summary","ok":true}')
+        self.assertEqual(result["verdict"], "error", result)
+        self.assertEqual(result["counts"]["tests"], 0)
+
+    def test_smoke_each_binary_needs_terminal_pass_evidence(self):
+        for value in (0, -1, None, "1", True):
+            with self.subTest(pass_lines=value):
+                rows = [json.loads(line) for line in SMOKE_OUT.splitlines()]
+                rows[1]["pass_lines"] = value
+                result = self.smoke_result("\n".join(json.dumps(r) for r in rows))
+                self.assertEqual(result["verdict"], "fail", result)
+                self.assertEqual(result["counts"]["failed"], 1)
+
+    def test_smoke_incomplete_suite_is_not_a_pass(self):
+        for binary in ("t_vk_draw", "t_vk_compute", "t_vk_meta"):
+            with self.subTest(binary=binary):
+                out = "\n".join(line for line in SMOKE_OUT.splitlines() if binary not in line)
+                result = self.smoke_result(out)
+                self.assertEqual(result["verdict"], "error", result)
+                self.assertIn(binary, result["notes"])
+
+    def test_smoke_nonzero_runner_status_cannot_pass(self):
+        result = self.smoke_result(SMOKE_OUT, rc=1)
+        self.assertEqual(result["verdict"], "fail", result)
+
+    def test_smoke_selected_subset_with_completed_skip_still_passes(self):
+        # A feature-gated skip still reaches the binary's final {"pass":true}.
+        out = '\n'.join(['{"test":"t_vk_feat","rc":0,"fail_lines":0,"pass_lines":1}',
+                         '{"test":"summary","ok":true}'])
+        result = self.smoke_result(out, only="ycbcr")
+        self.assertEqual(result["verdict"], "pass", result)
 
     def test_job_built_before_the_fallback_gets_its_bionic_build_on_demand(self):
         f = self.farm()
