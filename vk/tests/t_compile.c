@@ -131,6 +131,34 @@ test_pairing(void)
    free(vs.w); free(fs.w);
 }
 
+/* A normal VS with no gl_ClipDistance writes must not advertise a spurious
+ * clip-distance output. The GS pass-through interface and fragment clip
+ * lowering use vs_clip_distances to decide whether to consume the varying.
+ * Compare against an actual 3-distance VS on all Valhall generations. */
+static void
+test_clip_metadata(void)
+{
+   printf("clip-distance VS metadata\n");
+   struct spv plain = load("rot.vert.spv"), clip = load("clip.vert.spv");
+   if (!plain.w || !clip.w) {
+      free(plain.w); free(clip.w);
+      return;
+   }
+   for (unsigned arch = 10; arch <= 13; arch++) {
+      if (arch == 12) continue;
+      struct mali_compiled c;
+      if (!compile(arch, MALI_STAGE_VERTEX, &plain, NULL, "", &c)) {
+         CHECK(c.vs_clip_distances == 0, "v%u plain VS falsely exports %u clip distances", arch, c.vs_clip_distances);
+         mali_compiled_free(&c);
+      } else g_fail++;
+      if (!compile(arch, MALI_STAGE_VERTEX, &clip, NULL, "", &c)) {
+         CHECK(c.vs_clip_distances == 3, "v%u clip VS exports %u instead of 3 distances", arch, c.vs_clip_distances);
+         mali_compiled_free(&c);
+      } else g_fail++;
+   }
+   free(plain.w); free(clip.w);
+}
+
 static void
 test_helper_threads(void)
 {
@@ -740,6 +768,7 @@ main(int argc, char **argv)
    if (getenv("T_COMPILE_GOLDEN")) test_golden();
    else printf("golden: skipped (stale, T_COMPILE_GOLDEN=1 to run)\n");
    test_pairing();
+   test_clip_metadata();
    test_helper_threads();
    test_compute();
    test_num_workgroups();
