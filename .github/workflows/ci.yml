@@ -33,6 +33,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Synthetic mapped-trace provenance (no device)
+        run: python3 -B tools/trace-analysis/test_mapped_vec4.py -v
       - name: private-lint
         run: tools/private-lint.sh
       - name: skill-lint
