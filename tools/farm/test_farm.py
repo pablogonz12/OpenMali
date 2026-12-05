@@ -2991,6 +2991,55 @@ class ReadyTests(unittest.TestCase):
                 self.assertEqual(state, expect)
                 self.assertEqual(self.row([j], exact_ci=state, statusCheckRollup=rollup)["verdict"] == "READY", expect == "ok")
 
+    def test_fork_ci_requires_provider_step_and_verified_workflow(self):
+        import base64
+        import ready as R
+        head, base = self.HEAD, self.OLD
+        source = {"id": "fork-node", "name": "OpenMali"}
+        links = [{"__typename": "CheckRun", "workflowName": "CI", "name": name,
+                  "detailsUrl": f"https://github.com/pablogonz12/OpenMali/actions/runs/101/job/{jid}"}
+                 for name, jid in (("lint", 200), ("check", 201))]
+        pr = self.pr(isCrossRepository=True, headRefName="driver-test", headRepository=source,
+                     headRepositoryOwner={"login": "contributor"}, baseRefOid=base, statusCheckRollup=links)
+        marker = f"{R.FORK_STEP_PREFIX} 7 main {head}"
+        run = self.workflow(pull_requests=[], head_repository={"node_id": source["id"], "full_name": "contributor/OpenMali"},
+                            head_branch="driver-test", repository={"full_name": "pablogonz12/OpenMali"},
+                            display_title=marker, node_id="run-node")
+        proof = {"databaseId": 101, "file": {"path": R.PR_CI_PATH, "repositoryName": "pablogonz12/OpenMali",
+                 "repositoryFileUrl": f"https://github.com/pablogonz12/OpenMali/blob/{head}/{R.PR_CI_PATH}"}}
+        def blob(text):
+            return {"type": "file", "encoding": "base64", "content": base64.b64encode(text.encode()).decode(), "sha": "b" * 40}
+        trusted = blob(R.FORK_STEP_EXPR + chr(10))
+        good = [self.ci_job("lint", id=200, steps=[{"name": marker, "status": "completed", "conclusion": "success"}]),
+                self.ci_job("check", id=201)]
+        self.assertEqual(R.select_pr_ci(pr, [run]), (run, True))
+        self.assertTrue(R.verified_fork_workflow(pr, run, proof, trusted, trusted))
+        self.assertTrue(R.fork_jobs_bound(pr, run, good))
+        # Neither an exact-looking title nor another associated check can supply the provider's lint step.
+        self.assertFalse(R.fork_jobs_bound(pr, run, [self.ci_job("lint", id=200), good[1]]))
+        self.assertFalse(R.fork_jobs_bound(pr, run, [self.ci_job("lint", id=200, steps=[dict(good[0]["steps"][0], name=marker.replace("PR 7 ", "PR 8 "))]), good[1]]))
+        self.assertFalse(R.fork_jobs_bound(dict(pr, statusCheckRollup=links[:1]), run, good))
+        self.assertFalse(R.verified_fork_workflow(pr, run, proof, trusted, blob("modified fork workflow")))
+        self.assertFalse(R.verified_fork_workflow(pr, run, proof, blob("legacy workflow"), blob("legacy workflow")))
+        self.assertFalse(R.verified_fork_workflow(pr, run, dict(proof, file=dict(proof["file"], repositoryFileUrl="https://github.com/contributor/OpenMali")), trusted, trusted))
+        self.assertEqual(R.select_pr_ci(pr, [dict(run, repository={"full_name": "contributor/OpenMali"})]), (None, False))
+        self.assertEqual(R.select_pr_ci(pr, [dict(run, head_repository=dict(run["head_repository"], node_id="other-fork"))]), (None, False))
+        self.assertEqual(R.select_pr_ci(pr, [dict(run, event="pull_request_target")]), (None, False))
+        self.assertEqual(R.select_pr_ci(pr, [dict(run, pull_requests=[{"number": 8}])]), (None, False))
+
+    def test_legacy_fork_receipt_without_marker_is_manual(self):
+        import ready as R
+        from unittest.mock import patch
+        pr = self.pr(isCrossRepository=True, headRefName="topic", headRepository={"id": "fork", "name": "OpenMali"},
+                     headRepositoryOwner={"login": "contributor"}, baseRefOid=self.OLD)
+        run = self.workflow(pull_requests=[], head_repository={"node_id": "fork", "full_name": "contributor/OpenMali"},
+                            head_branch="topic", repository={"full_name": "pablogonz12/OpenMali"})
+        runs = json.dumps([{"workflow_runs": [run]}])
+        jobs = json.dumps([{"jobs": [self.ci_job("lint"), self.ci_job("check")]}])
+        with patch.object(R, "gh", side_effect=[runs, jobs]) as gh:
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr), ("missing", R.FORK_UNVERIFIED))
+            self.assertEqual(gh.call_count, 2)
+
     def test_exact_ci_rechecks_pr_identity_and_newest_attempt(self):
         import ready as R
         from unittest.mock import patch

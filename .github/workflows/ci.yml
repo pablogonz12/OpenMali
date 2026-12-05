@@ -33,6 +33,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # GitHub's event-derived step name helps bind fork runs whose REST PR association is absent.
+      - name: ${{ github.event_name == 'pull_request' && format('OpenMali CI provenance v1 PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.base.ref, github.event.pull_request.head.sha) || 'OpenMali CI provenance v1 push' }}
+        run: ":"
       - name: Synthetic mapped-trace provenance (no device)
         run: python3 -B tools/trace-analysis/test_mapped_vec4.py -v
       - name: private-lint
