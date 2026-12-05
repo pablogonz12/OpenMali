@@ -199,6 +199,33 @@ class T(unittest.TestCase):
             FT.table([first, {"rows": {}}])
         self.assertIn("legacy receipt lacks", output.getvalue())
 
+    def test_actual_present_mode_survives_summary_row(self):
+        for actual, requested in (("fifo", "mailbox"), ("mailbox", "mailbox"), ("none(headless)", "mailbox")):
+            with self.subTest(actual=actual, requested=requested):
+                raw = res(3.0)
+                raw["mdbench"].update(present_mode=actual, present_mode_requested=requested)
+                row = FT.row(raw)
+                self.assertEqual(row["present_mode"], actual)
+                self.assertEqual(row["present_mode_requested"], requested)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    FT.table([{"rows": {"mailbox": row}}])
+                self.assertIn(f"actual={actual} requested={requested}", output.getvalue())
+                self.assertEqual("(fallback)" in output.getvalue(), actual == "fifo")
+
+    def test_legacy_summary_uses_raw_measurement_and_never_uses_variant_name(self):
+        row = FT.row(res(3.0))
+        row.pop("present_mode", None)
+        row.pop("present_mode_requested", None)
+        run = {"rows": {"mailbox": row}, "variants": {"mailbox": {"mode": "mailbox"}}}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            FT.table([run])
+        self.assertIn("actual=unknown requested=unknown", output.getvalue())
+        old = res(3.0)
+        old["mdbench"].update(present_mode="fifo", present_mode_requested="mailbox")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            FT.table([dict(run, raw_results={"mailbox": old})])
+        self.assertIn("actual=fifo requested=mailbox (fallback)", output.getvalue())
+
     def test_variants_args(self):
         v = FT.variants("1920x1080", 120)
         self.assertIn("--mega-scissor-px 64", v["scissor64"]["scene"])

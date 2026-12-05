@@ -85,11 +85,29 @@ def variants(size, hz):
     }
 
 
+def measurement_modes(m):
+    actual = m.get("present_mode")
+    requested = m.get("present_mode_requested")
+    return {
+        "present_mode": actual if actual in ("fifo", "mailbox", "immediate", "other", "none(headless)") else None,
+        "present_mode_requested": requested if requested in ("fifo", "mailbox", "immediate") else None,
+    }
+
+
+def mode_summary(measured, legacy):
+    # Old receipts may still have the actual mode in the raw mdbench result.
+    modes = measurement_modes(legacy) | {k: v for k, v in measurement_modes(measured).items() if v}
+    actual, requested = modes["present_mode"], modes["present_mode_requested"]
+    note = " (fallback)" if actual and requested and actual not in (requested, "none(headless)") else ""
+    return f"actual={actual or 'unknown'} requested={requested or 'unknown'}{note}"
+
+
 def row(r):
     m = r["mdbench"]
     return {
         "fps": m["fps"], "p50": m["frame_time_ms"]["all"]["p50"], "p99": m["frame_time_ms"]["all"]["p99"],
         "width": m.get("width"), "height": m.get("height"),
+        **measurement_modes(m),
         "budget_ms": m.get("budget_ms"), "over_budget": m.get("over_budget"), "over_budget_pct": m.get("over_budget_pct"),
         "gpu": (m.get("gpu_ms") or {}).get("mean"), "gpu_p99": (m.get("gpu_ms") or {}).get("p99"),
         "shadow": ((m.get("gpu_pass_ms") or {}).get("shadow") or {}).get("mean"), "scene": ((m.get("gpu_pass_ms") or {}).get("scene") or {}).get("mean"),
@@ -136,9 +154,11 @@ def table(runs):
     for run in runs:
         print(f"\n== {run.get('label')}  {run.get('device')}  so={run.get('so_sha')}  env={run.get('env') or '-'}")
         print(f"run={run.get('run_id', 'legacy')}  date={run.get('date')}  complete={run.get('complete', 'unknown')}  mdbench={run.get('mdbench_sha256', 'unknown')}")
-        print(f"{'variant':12s}" + "".join(f"{c:>12s}" for c in cols))
+        print(f"{'variant':12s}" + "".join(f"{c:>12s}" for c in cols) + "  presentation")
         for v, r in run["rows"].items():
-            print(f"{v:12s}" + "".join(f"{(r.get(c) if r.get(c) is not None else float('nan')):12.3f}" for c in cols))
+            legacy = (run.get("raw_results") or {}).get(v, {}).get("mdbench") or {}
+            metrics = "".join(f"{(r.get(c) if r.get(c) is not None else float('nan')):12.3f}" for c in cols)
+            print(f"{v:12s}{metrics}  {mode_summary(r, legacy)}")
         print("buckets:", json.dumps(run.get("buckets")))
 
 
@@ -210,7 +230,8 @@ def main():
                 continue
             rows[k] = row(r)
             raw_results[k] = r
-            print(f"{k}: fps {rows[k]['fps']:.1f} p99 {rows[k]['p99']:.2f} ms over-budget {rows[k]['over_budget_pct']}%")
+            print(f"{k}: fps {rows[k]['fps']:.1f} p99 {rows[k]['p99']:.2f} ms "
+                  f"over-budget {rows[k]['over_budget_pct']}% {mode_summary(rows[k], {})}")
         run = {"label": a.label, "device": dev["alias"], "so_sha": so_sha, "env": a.env, "size": a.size, "hz": a.hz, "secs": a.secs,
                "date": started, "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                "schema_version": 2, "run_id": run_id, "complete": len(rows) == len(V),
