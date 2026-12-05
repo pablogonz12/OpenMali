@@ -154,6 +154,9 @@ jobs:
             third_party/build-vk
           key: ${{ steps.mesa-cache.outputs.cache-primary-key }}
 
+      - name: Depth-LOAD framebuffer layout against Mesa genxml (no GPU)
+        run: timeout 60 vk/tests/build-t_fbd_genxml.sh
+
       - name: vk/check.sh (builds the ICD, fake backend)
         run: timeout 600 vk/check.sh
 
