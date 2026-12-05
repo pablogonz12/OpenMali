@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "spv_embed.h"
+#include "completed_window.h"
 
 /* ------------------------------------------------------------------ util */
 static double now_ms(void)
@@ -103,6 +105,7 @@ static struct {
    double target_fps, step_secs;
    int start_level, max_level;
    int fif, images, readback_every, fullscreen, gpu_time, no_teardown;
+   int completed_headless;
    int mega_skip, mega_scissor, shadow_size;     /* megabonk: skip bitmask 1 shadow 2 particles 4 post; scene-pass scissor NxN px (0 off); shadow map size */
    double target_hz;                             /* frame budget = 1000/target_hz ms */
    int draw_idx;                                 /* indices per draw (36 = whole cube, 3 = one triangle) */
@@ -124,6 +127,7 @@ static void usage(void)
       "  --auto-scale [gpu|cpu] --target-fps F --step-secs S --start-level L --max-level M   ramp 2^(level/4) until fps < target\n"
       "  --mode fifo|mailbox|immediate  --wsi auto|wayland|headless  --size WxH  --windowed  --images N  --frames-in-flight N\n"
       "  --seconds S | --frames N (measured frames)  --warmup N  --readback N (headless: full readback every N frames)\n"
+      "  --completed-headless   optional completed-work throughput with fixed headless --frames only\n"
       "  --icd lib.so (direct ICD)  --loader libvulkan.so.1  --spv-dir dir (override embedded shaders)\n"
       "  --filter nearest|linear|aniso  --tex-size P  --tex-layers N  --compute-iters N  --max-draws N  --max-groups N  --draw-idx I (indices per draw, 3 = triangle)\n"
       "  --json file  --csv file  --dump-ppm file (headless: last frame)  --label text  --gpu-time on|off|auto  --no-teardown\n");
@@ -198,6 +202,7 @@ static void parse_args(int argc, char **argv)
       else if (IS("--fullscreen")) O.fullscreen = 1;
       else if (IS("--gpu-time")) { const char *v = NEXT(); O.gpu_time = !strcmp(v, "off") ? 0 : !strcmp(v, "on") ? 2 : 1; }
       else if (IS("--no-teardown")) O.no_teardown = 1;
+      else if (IS("--completed-headless")) O.completed_headless = 1;
       else if (IS("--draw-idx")) { O.draw_idx = atoi(NEXT()); if (O.draw_idx < 3) O.draw_idx = 3; if (O.draw_idx > 36) O.draw_idx = 36; }
       else usage();
    }
@@ -298,6 +303,14 @@ static VkPhysicalDeviceFeatures pfeat;
 
 /* ------------------------------------------------------------------ wayland */
 static int g_headless = 1;
+
+static double completed_clock(void *unused) { (void)unused; return now_ms(); }
+static bool completed_drain(void *unused)
+{
+   (void)unused;
+   VK(DeviceWaitIdle(dev));
+   return true;
+}
 #ifdef MDB_WAYLAND
 static struct {
    struct wl_display *dpy; struct wl_registry *reg; struct wl_compositor *comp; struct xdg_wm_base *wm;
@@ -1118,6 +1131,10 @@ int main(int argc, char **argv)
          fprintf(stderr, "mdbench: fill after empty renderpass %08x\n", ((uint32_t *)sb.p)[1000]);
       }
    }
+   const bool count_completion = mb_completed_supported(O.completed_headless, g_headless, O.auto_scale, O.frames);
+   if (count_completion && (O.warmup < 0 || O.frames > LONG_MAX - O.warmup))
+      FAIL("invalid fixed frame or warmup count for completed-headless");
+   MbCompletedWindow completion = {0};
    long total_frames = O.frames > 0 ? O.frames + O.warmup : 0;
    double t_loop = now_ms();
    int level = O.auto_scale ? O.start_level : -1;
@@ -1138,6 +1155,12 @@ int main(int argc, char **argv)
       if (!auto_done) {
          if (total_frames ? (long)frame >= total_frames : (O.auto_scale ? 0 : (t0 - t_loop) >= O.seconds * 1e3)) break;
       } else break;
+      if (count_completion && frame == (uint64_t)O.warmup) {
+         if (!mb_completed_begin(&completion, (uint64_t)O.frames, O.warmup > 0,
+                                 completed_clock, completed_drain, NULL))
+            FAIL("completed-headless window did not start");
+         t0 = completion.start_ms;
+      }
 #ifdef MDB_WAYLAND
       if (!g_headless) { wl_display_dispatch_pending(W.dpy); if (W.closed) break; }
 #endif
@@ -1392,6 +1415,8 @@ int main(int argc, char **argv)
                          .commandBufferCount = 1, .pCommandBuffers = &cb, .signalSemaphoreCount = g_headless ? 0 : 1, .pSignalSemaphores = &sem_done[idx]};
       VK(QueueSubmit(queue, 1, &si, fen[fi]));
       double ts1 = now_ms();
+      if (completion.started && !mb_completed_submitted(&completion))
+         FAIL("unexpected frame count in completed-headless window");
       R.sub[k] = ts1 - tr1;
       double tq0 = ts1;
       if (!g_headless) {
@@ -1410,7 +1435,12 @@ int main(int argc, char **argv)
    }
    double t_end = now_ms();
    if (R.n) R.ft[R.n - 1] = t_end - R.t0[R.n - 1];
-   VK(DeviceWaitIdle(dev));
+   if (count_completion) {
+      if (!mb_completed_finish(&completion, completed_clock, completed_drain, NULL))
+         FAIL("completed-headless window did not finish");
+   } else {
+      VK(DeviceWaitIdle(dev));
+   }
    /* drain the last timestamps */
    if (have_ts) for (int i = 0; i < F; i++) if (slot_frame[i] >= 0) {
       uint64_t ts[TS_PER_FRAME] = {0};
@@ -1527,6 +1557,10 @@ int main(int argc, char **argv)
          }
          fprintf(o, "]},\"score\":%d,", best_step >= 0 ? steps[best_step].level : -1);
       }
+      if (completion.ready && n > 0 && nb_frac > 0.001)
+         fprintf(o, "\"completed_headless\":{\"frames\":%llu,\"duration_s\":%.9f,\"fps\":%.3f},",
+                 (unsigned long long)completion.submitted, completion.duration_ms / 1e3,
+                 (double)completion.submitted * 1e3 / completion.duration_ms);
       fprintf(o, "\"drawn\":%s},\"pass\":%s}\n", (g_headless ? nb_frac > 0.001 : 1) ? "true" : "false", (n > 0 && (!g_headless || nb_frac > 0.001)) ? "true" : "false");
       if (o == jo) fflush(jo);
    }

@@ -78,6 +78,11 @@ jobs:
             libvulkan-dev vulkan-tools mesa-vulkan-drivers \
             llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers
 
+      - name: mdbench completed window accounting (fake clock and callbacks, no device)
+        run: |
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror bench/mdbench/tests/test_completed_window.c -lm -o "$RUNNER_TEMP/mdbench-completed-window"
+          "$RUNNER_TEMP/mdbench-completed-window"
+
       - name: mdbench stream load planner (no GPU)
         run: |
           cc -std=gnu11 -O2 bench/mdbench/tests/test_stream_load.c -ldl -lm -o "$RUNNER_TEMP/mdbench-test-load"
