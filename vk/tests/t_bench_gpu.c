@@ -12,12 +12,15 @@
  * Loader client: dlopens libvulkan.so.1 unless --loader is given, so the ICD is whichever
  * one VK_ICD_FILENAMES/VK_DRIVER_FILES selects (the guest ICD the lanes deploy).
  */
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,8 +52,7 @@ static const char *loader_name;
    X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreateCommandPool) X(DestroyCommandPool)        \
    X(ResetCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer)       \
    X(EndCommandBuffer) X(CmdBeginRenderPass) X(CmdBindPipeline) X(CmdDraw) X(CmdEndRenderPass)     \
-   X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(QueueSubmit)                   \
-   X(QueueWaitIdle) X(DeviceWaitIdle)
+   X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(QueueSubmit)
 
 #define DECL(n) static PFN_vk##n n;
 INST_FNS(DECL)
@@ -63,6 +65,58 @@ die(const char *what, VkResult r)
 {
    printf("error=%s (%d)\n", what, (int)r);
    exit(1);
+}
+
+/* An unsuccessful API call may leave the other slot in flight. Do not
+ * destroy objects or run exit callbacks on that path; the process owns
+ * the device until termination. Print only the diagnostic and stop. */
+static _Noreturn void
+abort_benchmark_work(const char *what, VkResult r)
+{
+   printf("error=%s (%d)\n", what, (int)r);
+   fflush(stdout);
+   _Exit(EXIT_FAILURE);
+}
+
+struct bench_slot {
+   VkFence fence;
+   bool submitted;
+};
+
+/* A fence created unsignaled is not waitable until a submit owns it.
+ * A timeout/error is not completion; publish no metric on that path. */
+#define BENCH_WAIT_NS UINT64_C(60000000000)
+
+static void
+retire_slot(struct bench_slot *slot, bool reuse)
+{
+   if (!slot->submitted)
+      return;
+   VkResult r = WaitForFences(dev, 1, &slot->fence, VK_TRUE, BENCH_WAIT_NS);
+   if (r != VK_SUCCESS)
+      abort_benchmark_work("vkWaitForFences", r);
+   if (reuse) {
+      r = ResetFences(dev, 1, &slot->fence);
+      if (r != VK_SUCCESS)
+         abort_benchmark_work("vkResetFences", r);
+   }
+   slot->submitted = false;
+}
+
+static void
+drain_slots(struct bench_slot *slots, size_t count, bool reuse)
+{
+   for (size_t i = 0; i < count; i++)
+      retire_slot(&slots[i], reuse);
+}
+
+static void
+submit_slot(struct bench_slot *slot, const VkSubmitInfo *info)
+{
+   VkResult r = QueueSubmit(queue, 1, info, slot->fence);
+   if (r != VK_SUCCESS)
+      abort_benchmark_work("vkQueueSubmit", r);
+   slot->submitted = true;
 }
 
 static double
@@ -479,10 +533,10 @@ main(int argc, char **argv)
    if (r != VK_SUCCESS)
       die("vkEndCommandBuffer", r);
 
-   VkFence fences[2];
+   struct bench_slot slots[2] = {0};
    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    for (int i = 0; i < 2; i++) {
-      r = CreateFence(dev, &fci, NULL, &fences[i]);
+      r = CreateFence(dev, &fci, NULL, &slots[i].fence);
       if (r != VK_SUCCESS)
          die("vkCreateFence", r);
    }
@@ -492,38 +546,27 @@ main(int argc, char **argv)
 
    for (int i = 0; i < warmup; i++) {
       int s = i & 1;
-      if (i >= 2) {
-         WaitForFences(dev, 1, &fences[s], VK_TRUE, UINT64_MAX);
-         ResetFences(dev, 1, &fences[s]);
-      }
-      QueueSubmit(queue, 1, &si, fences[s]);
+      retire_slot(&slots[s], true);
+      submit_slot(&slots[s], &si);
    }
-   for (int i = 0; i < 2; i++) {
-      WaitForFences(dev, 1, &fences[i], VK_TRUE, UINT64_MAX);
-      ResetFences(dev, 1, &fences[i]);
-   }
+   drain_slots(slots, 2, true);
 
    double submit_us = 0;
    unsigned long frames = 0;
    double t0 = now_us();
    int slot = 0;
    for (;;) {
-      if (frames >= 2) {
-         WaitForFences(dev, 1, &fences[slot], VK_TRUE, UINT64_MAX);
-         ResetFences(dev, 1, &fences[slot]);
-      }
+      retire_slot(&slots[slot], true);
       double a = now_us();
-      r = QueueSubmit(queue, 1, &si, fences[slot]);
-      if (r != VK_SUCCESS)
-         die("vkQueueSubmit", r);
+      submit_slot(&slots[slot], &si);
       submit_us += now_us() - a;
       frames++;
       slot ^= 1;
       if ((now_us() - t0) / 1e6 >= seconds)
          break;
    }
-   for (int i = 0; i < 2; i++)
-      WaitForFences(dev, 1, &fences[i], VK_TRUE, UINT64_MAX);
+   /* Do not report a measurement or destroy device objects until all work retired. */
+   drain_slots(slots, 2, false);
    double wall = (now_us() - t0) / 1e6;
 
    const char *icd = getenv("VK_DRIVER_FILES");
@@ -547,9 +590,8 @@ main(int argc, char **argv)
    printf("frame_ms=%.3f\n", frames ? wall * 1e3 / (double)frames : 0.0);
    printf("cpu_ms_per_frame=%.4f\n", frames ? submit_us / (double)frames / 1e3 : 0.0);
 
-   DeviceWaitIdle(dev);
    for (int i = 0; i < 2; i++)
-      DestroyFence(dev, fences[i], NULL);
+      DestroyFence(dev, slots[i].fence, NULL);
    DestroyCommandPool(dev, pool, NULL);
    DestroyPipeline(dev, pipe, NULL);
    DestroyFramebuffer(dev, t.fb, NULL);

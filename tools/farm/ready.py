@@ -8,14 +8,31 @@ REPO_DEFAULT = "pablogonz12/mali-open"
 BAD_PATHS = ("third_party", "vk/deqp/lists", "vk/deqp/out")
 
 
+def draw_skip_mask(job):
+    """The operator's subset mask, not a feature-gated skip reported by a test."""
+    env = job.get("env") or ""
+    if isinstance(env, dict):
+        return bool(str(env.get("MALI_SKIP_CASES") or "").strip(","))
+    selected = ""
+    if isinstance(env, str):
+        for token in env.split():
+            key, sep, value = token.partition("=")
+            if sep and key == "MALI_SKIP_CASES":
+                selected = value  # the runners use the last assignment, including an explicit empty one
+    return bool(selected.strip(","))
+
+
 def covering_job(jobs, head, is_anc, suite="smoke"):
     """newest job of SUITE whose tested commit contains HEAD (head itself, or a --merge-with-main commit with head as parent).
     -> (job|None, stale_job|None, unknown_job|None): stale = newest job whose commit is an ANCESTOR of head (an older head was tested, the current one was not).
-    Jobs submitted with --only run a subset of the cases and never count as the full gate. is_anc returns True/False, or None when git
-    could not tell (e.g. a pruned --merge-with-main commit): such a job is reported as unknown, never as "not an ancestor"."""
+    Jobs submitted with --only or a non-empty draw skip mask run a subset and never count as the full smoke gate.
+    is_anc returns True/False, or None when git could not tell (e.g. a pruned --merge-with-main commit): such a job is
+    reported as unknown, never as "not an ancestor"."""
     cover = stale = unknown = None
     for j in reversed(jobs):
         if j.get("suite") != suite or j.get("dirty") or j.get("only") or not j.get("commit"):
+            continue
+        if suite == "smoke" and draw_skip_mask(j):
             continue
         c = j["commit"]
         a = c == head or is_anc(head, c)

@@ -369,10 +369,7 @@ class Farm:
 
     def upd(self, jid, fn):
         with self.jl:
-            j = L.read_json(L.job_path(jid))
-            fn(j)
-            L.write_json(L.job_path(jid), j)
-            return j
+            return L.update_job(jid, fn)
 
     # ---------- build
     def tree(self, jid):
@@ -491,11 +488,13 @@ class Farm:
 
     def harness(self, tree):
         """older commits predate the transport/env hooks of valrun.sh and qdeqp.py: install the farm checkout's copy of those two
-        harness scripts into the scratch tree when the hook is missing (the code under test is untouched)"""
+        harness scripts into the scratch tree when a required hook is missing (the code under test is untouched)"""
         base = os.path.dirname(os.path.dirname(HERE))
         # valrun.sh also needs the "this run's result only" fix of 4f24ee4 (-newer "$M"): a tree that has the SO hook but not that fix reported another
         # phone's old valguest result as this phone's smoke (v13 "pass" with Mali-G615 lines and "session not READY")
-        for rel, hooks in (("vk/tests/valrun.sh", ("VAL_SO_SHA256", '-newer "$M"')), ("vk/deqp/qdeqp.py", ("QDEQP_SO_SHA256",)), ("tools/dev-serial", ("ADB_SERIAL",))):
+        # Old wrappers can also turn a nonzero qdrv status into success even with a current-run receipt.
+        for rel, hooks in (("vk/tests/valrun.sh", ("VAL_SO_SHA256", '-newer "$M"', 'qdrv_status=${PIPESTATUS[0]}')),
+                           ("vk/deqp/qdeqp.py", ("QDEQP_SO_SHA256",)), ("tools/dev-serial", ("ADB_SERIAL",))):
             dst, src = os.path.join(tree, rel), os.path.join(base, rel)
             if os.path.exists(src) and (not os.path.exists(dst) or any(h not in open(dst).read() for h in hooks)):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -837,6 +836,8 @@ class Farm:
             return {"gated": True}
         if rc == 77:
             return {"verdict": "invalid", "notes": "driver on the phone was not this job's build (valrun sha256 check): " + out.strip()[-160:]}
+        if rc == 78:                                                   # a receipt exists but the guest transport failed
+            return {"verdict": "error", "notes": "aborted guest smoke; receipt discarded: " + out.strip()[-200:]}
         if smokeroute.guest_unusable(rc, out):                         # qdrv produced no result for this run: never judge the driver on it
             if self.smoke_fallback(dev):
                 return {"_session": "app session not READY (" + out.strip()[-80:].replace("\n", " ") + ")"}
@@ -884,19 +885,39 @@ class Farm:
         for l in out.splitlines():
             if l.startswith("{"):
                 try:
-                    recs.append(json.loads(l))
+                    rec = json.loads(l)
+                    if isinstance(rec, dict):
+                        recs.append(rec)
                 except ValueError:
                     pass
         self.keep_log(job, dev, "smoke", out, rc)
         summ = next((r for r in reversed(recs) if r.get("test") == "summary"), None)
         tests = [r for r in recs if "rc" in r]
-        failed = [[r["test"], f"rc={r['rc']} fail_lines={r.get('fail_lines')}"] for r in tests if r["rc"] != 0 or r.get("fail_lines")]
-        counts = {"tests": len(tests), "failed": len(failed), "pass_lines": sum(r.get("pass_lines", 0) for r in tests)}
+        def pass_count(rec):
+            n = rec.get("pass_lines")
+            return n if type(n) is int and n > 0 else 0
+        failed = [[r.get("test", "unknown"), f"rc={r['rc']} fail_lines={r.get('fail_lines')} pass_lines={r.get('pass_lines')}"]
+                  for r in tests if r["rc"] != 0 or r.get("fail_lines") or not pass_count(r)]
+        counts = {"tests": len(tests), "failed": len(failed), "pass_lines": sum(pass_count(r) for r in tests)}
         if summ is None:
             return {"verdict": "error", "counts": counts, "new_failures": failed, "newly_passing": [],
                     "notes": f"no summary (rc={rc}): {out.strip()[-200:]!r}"}
-        ok = summ.get("ok") and not failed
+        # A summary is not execution evidence. Full runs always invoke these three binaries; feature cases may
+        # legitimately be absent on older trees. Selected subsets still need at least one completed binary.
+        missing = sorted({"t_vk_draw", "t_vk_compute", "t_vk_meta"} - {r.get("test") for r in tests}) if not job.get("only") else []
+        if not tests or missing:
+            return {"verdict": "error", "counts": counts, "new_failures": failed, "newly_passing": [],
+                    "notes": "incomplete smoke evidence: " + (", ".join(missing) if missing else "no test records")}
+        ok = rc == 0 and summ.get("ok") is True and not failed
+        if ok and job.get("only"):
+            problem = smokeroute.selected_evidence_problem(job["only"], route, recs)
+            if problem:
+                return {"verdict": "error", "counts": counts, "new_failures": [], "newly_passing": [],
+                        "notes": "incomplete selected smoke evidence: " + problem}
         note = "" if route == "guest" else f"route={route}" + (f" ({why})" if why else "") + (" skipped: " + "; ".join(smokeroute.SKIPPED) if route == "shell-fallback" else "")
+        if ok and route == "guest" and job.get("only"):
+            # Preserve the diagnostic pass; it is not proof of the identity of each selected case.
+            note = "guest receipt has aggregate completion counts; requested cases are not verified individually"
         return {"verdict": "pass" if ok else "fail", "counts": counts, "new_failures": failed, "newly_passing": [], "notes": note}
 
     def suite_daily(self, job, dev):
@@ -1554,7 +1575,15 @@ class Farm:
                 self.hold_cleanup(dev)
                 self.restore_pending.discard(alias)
             touched = not menu                                  # menubench restores the phone itself
-            self.upd(jid, lambda x: x["parts"][cls].update(state="running", device=alias))
+            took = []
+            def go(x):                                              # only a still-pending part starts: a `farm cancel` since the tick snapshot wins
+                if x["parts"][cls]["state"] == "pending":
+                    x["parts"][cls].update(state="running", device=alias)
+                    took.append(1)
+            self.upd(jid, go)
+            if not took:                                         # cancelled, or another worker already took this part: only the one that made the transition runs it
+                log(f"{alias}: {jid}/{cls} was cancelled or already started by another worker; not starting")
+                return
             sha, why = self.build(job)
             if sha is None:
                 res = {"verdict": "error", "notes": why}
@@ -1920,8 +1949,7 @@ class Farm:
                 n = L.new_job(ref, commit, False, j["suite"], list(j["parts"]), j.get("env", ""), j.get("repo", ""), cases=j.get("cases"), repeat=j.get("repeat", 1),
                               only=j.get("only", ""), prio=L.job_prio(j), keep_old=True)
                 ids[ref] = n["id"]
-            j["bisect"] = ids
-            L.write_json(L.job_path(j["id"]), j)
+            L.update_job(j["id"], lambda x, ids=ids: x.update(bisect=ids))
             log(f"batch {j['id']} failed: bisecting per branch: " + " ".join(f"{r}={i}" for r, i in ids.items()))
 
     def auto_daily(self, att, jobs):
@@ -2007,16 +2035,19 @@ class Farm:
                 self.prebuild_t.start()
         self.threads = {a: t for a, t in self.threads.items() if t.is_alive()}
         for h in H.list_holds():                                                  # farmd restarted mid-hold: its lock died with it
-            if h["state"] == "active" and not any(t.name == "hold/" + h["device"] for t in self.threads.values()):
+            if h["state"] in ("active", "ending") and not any(t.name == "hold/" + h["device"] for t in self.threads.values()):
                 h.update(state="done", ended=L.now(), reason="farmd restarted", clean=False, clean_note="restore runs before the next job or hold")
                 L.write_json(H.path(h["id"]), h)
                 self.restore_pending.add(h["device"])
         H.gc()
         for j in B.order_jobs(jobs):                                             # explicit jobs first, auto bench after them (sweep is last: real_pending)
             for cls, p in j["parts"].items():
-                if p["state"] == "running" and not any(t.name.startswith(j["id"] + "/" + cls) for t in self.threads.values()):
-                    self.part_set(j["id"], cls, state="pending")   # farmd restarted mid-run
-                    p["state"] = "pending"
+                if p["state"] == "running" and not any(t.name.startswith(j["id"] + "/" + cls + "/") for t in self.threads.values()):
+                    def reset(x, c=cls):                                               # re-checked on the CURRENT file: the worker may have finished since the snapshot
+                        part = x["parts"][c]
+                        if part["state"] == "running" and part.get("verdict") not in self.TERMINAL_VERDICTS:
+                            part["state"] = "pending"
+                    p["state"] = self.upd(j["id"], reset)["parts"][cls]["state"]       # farmd restarted mid-run
                 if p["state"] != "pending":
                     continue
                 if j["suite"] == "menu" and self.menu_stale(j):

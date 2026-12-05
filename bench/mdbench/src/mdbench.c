@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "spv_embed.h"
+#include "completed_window.h"
 
 /* ------------------------------------------------------------------ util */
 static double now_ms(void)
@@ -83,8 +85,8 @@ static void m_scale(mat4 m, float s) { m_ident(m); m[0] = m[5] = m[10] = s; }
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 
 /* ------------------------------------------------------------------ options */
-enum { SC_CUBE, SC_DRAWCALLS, SC_OVERDRAW, SC_ALU, SC_TEX, SC_COMPUTE, SC_MIXED };
-static const char *scene_names[] = {"cube", "drawcalls", "overdraw", "alu", "tex", "compute", "mixed"};
+enum { SC_CUBE, SC_DRAWCALLS, SC_OVERDRAW, SC_ALU, SC_TEX, SC_COMPUTE, SC_MIXED, SC_STREAM, SC_STATE, SC_MEGA, SC_N };
+static const char *scene_names[] = {"cube", "drawcalls", "overdraw", "alu", "tex", "compute", "mixed", "stream", "state", "megabonk"};
 static struct {
    int scene;
    const char *wsi;       /* auto|wayland|headless */
@@ -95,7 +97,7 @@ static struct {
    int warmup;
    const char *dump_ppm, *icd, *loader, *spv_dir, *json_path, *csv_path, *label;
    double gpu_scale, cpu_scale;
-   long n_draws, layers, iters, tex, groups;     /* base knobs (-1 = scene default) */
+   long n_draws, layers, iters, tex, groups, stream;     /* base knobs (-1 = scene default) */
    double cpu_work;                              /* base CPU busy work in 1000-iteration units (-1 = scene default) */
    int compute_iters, tex_layers, tex_size, max_draws, max_groups;
    const char *filter;
@@ -103,22 +105,29 @@ static struct {
    double target_fps, step_secs;
    int start_level, max_level;
    int fif, images, readback_every, fullscreen, gpu_time, no_teardown;
+   int completed_headless;
+   int mega_skip, mega_scissor, shadow_size;     /* megabonk: skip bitmask 1 shadow 2 particles 4 post; scene-pass scissor NxN px (0 off); shadow map size */
+   double target_hz;                             /* frame budget = 1000/target_hz ms */
    int draw_idx;                                 /* indices per draw (36 = whole cube, 3 = one triangle) */
 } O = {.scene = SC_CUBE, .wsi = "auto", .mode = "fifo", .seconds = 10, .warmup = 30, .gpu_scale = 1, .cpu_scale = 1,
-       .n_draws = -1, .layers = -1, .iters = -1, .tex = -1, .groups = -1, .cpu_work = -1, .compute_iters = 16, .tex_layers = 16,
+       .n_draws = -1, .layers = -1, .iters = -1, .tex = -1, .groups = -1, .stream = -1, .cpu_work = -1, .compute_iters = 16, .tex_layers = 16,
        .tex_size = 256, .max_draws = 20000, .max_groups = 4096, .filter = "linear", .auto_axis = "", .target_fps = 60,
-       .step_secs = 3, .max_level = 48, .fif = 2, .fullscreen = 1, .gpu_time = 1, .draw_idx = 36};
+       .step_secs = 3, .max_level = 48, .fif = 2, .fullscreen = 1, .gpu_time = 1, .draw_idx = 36, .target_hz = 120, .shadow_size = 2048};
 
 static void usage(void)
 {
    fprintf(stderr,
       "usage: mdbench [--scene NAME[:K]] [options]\n"
-      "  scenes: cube | drawcalls[:N] | overdraw[:L] | alu[:K] | tex[:T] | compute[:C] | mixed\n"
-      "  --n N --layers L --iters K --tex T --groups C   base knobs (override scene[:K]); --cpu-work U (x1000 busy iterations/frame)\n"
+      "  scenes: cube | drawcalls[:N] | overdraw[:L] | alu[:K] | tex[:T] | compute[:C] | mixed | megabonk |\n"
+      "          stream[:U] (U x 4 MB texture uploads/frame, then sampled) | state[:N] (N small draws with pipeline/descriptor/push/scissor/vertex-buffer changes, Unity/DXVK-like)\n"
+      "  megabonk: shadow pass + scene pass (cubes + blended particles) + post pass; --mega-skip shadow,particles,post  --mega-scissor-px N  --shadow-size P\n"
+      "  --target-hz H   frame budget for the over_budget count (default 120)\n"
+      "  --n N --layers L --iters K --tex T --groups C --stream U   base knobs (override scene[:K]); --cpu-work U (x1000 busy iterations/frame)\n"
       "  --gpu-scale X   scales layers/iters/tex/groups;  --cpu-scale X   scales draws and the CPU busy work\n"
       "  --auto-scale [gpu|cpu] --target-fps F --step-secs S --start-level L --max-level M   ramp 2^(level/4) until fps < target\n"
       "  --mode fifo|mailbox|immediate  --wsi auto|wayland|headless  --size WxH  --windowed  --images N  --frames-in-flight N\n"
       "  --seconds S | --frames N (measured frames)  --warmup N  --readback N (headless: full readback every N frames)\n"
+      "  --completed-headless   optional completed-work throughput with fixed headless --frames only\n"
       "  --icd lib.so (direct ICD)  --loader libvulkan.so.1  --spv-dir dir (override embedded shaders)\n"
       "  --filter nearest|linear|aniso  --tex-size P  --tex-layers N  --compute-iters N  --max-draws N  --max-groups N  --draw-idx I (indices per draw, 3 = triangle)\n"
       "  --json file  --csv file  --dump-ppm file (headless: last frame)  --label text  --gpu-time on|off|auto  --no-teardown\n");
@@ -136,12 +145,23 @@ static void parse_args(int argc, char **argv)
          char *col = strchr(v, ':');
          if (col) { *col = 0; long k = atol(col + 1);
             O.scene = -1;
-            for (int s = 0; s < 7; s++) if (!strcmp(v, scene_names[s])) O.scene = s;
+            for (int s = 0; s < SC_N; s++) if (!strcmp(v, scene_names[s])) O.scene = s;
             if (O.scene == SC_DRAWCALLS) O.n_draws = k; else if (O.scene == SC_OVERDRAW) O.layers = k;
             else if (O.scene == SC_ALU) O.iters = k; else if (O.scene == SC_TEX) O.tex = k; else if (O.scene == SC_COMPUTE) O.groups = k;
-         } else { O.scene = -1; for (int s = 0; s < 7; s++) if (!strcmp(v, scene_names[s])) O.scene = s; }
+            else if (O.scene == SC_STREAM) O.stream = k; else if (O.scene == SC_STATE) O.n_draws = k;
+         } else { O.scene = -1; for (int s = 0; s < SC_N; s++) if (!strcmp(v, scene_names[s])) O.scene = s; }
          if (O.scene < 0) usage();
       }
+      else if (IS("--mega-skip")) {
+         char *v = strdup(NEXT());
+         for (char *t = strtok(v, ","); t; t = strtok(NULL, ",")) {
+            if (!strcmp(t, "shadow")) O.mega_skip |= 1; else if (!strcmp(t, "particles")) O.mega_skip |= 2; else if (!strcmp(t, "post")) O.mega_skip |= 4; else usage();
+         }
+         free(v);
+      }
+      else if (IS("--mega-scissor-px")) O.mega_scissor = atoi(NEXT());
+      else if (IS("--shadow-size")) O.shadow_size = atoi(NEXT());
+      else if (IS("--target-hz")) O.target_hz = atof(NEXT());
       else if (IS("--wsi")) O.wsi = NEXT();
       else if (IS("--mode")) O.mode = NEXT();
       else if (IS("--size")) { if (sscanf(NEXT(), "%dx%d", &O.w, &O.h) != 2) usage(); }
@@ -162,6 +182,7 @@ static void parse_args(int argc, char **argv)
       else if (IS("--iters")) O.iters = atol(NEXT());
       else if (IS("--tex")) O.tex = atol(NEXT());
       else if (IS("--groups")) O.groups = atol(NEXT());
+      else if (IS("--stream")) O.stream = atol(NEXT());
       else if (IS("--cpu-work")) O.cpu_work = atof(NEXT());
       else if (IS("--compute-iters")) O.compute_iters = atoi(NEXT());
       else if (IS("--tex-layers")) O.tex_layers = atoi(NEXT());
@@ -181,6 +202,7 @@ static void parse_args(int argc, char **argv)
       else if (IS("--fullscreen")) O.fullscreen = 1;
       else if (IS("--gpu-time")) { const char *v = NEXT(); O.gpu_time = !strcmp(v, "off") ? 0 : !strcmp(v, "on") ? 2 : 1; }
       else if (IS("--no-teardown")) O.no_teardown = 1;
+      else if (IS("--completed-headless")) O.completed_headless = 1;
       else if (IS("--draw-idx")) { O.draw_idx = atoi(NEXT()); if (O.draw_idx < 3) O.draw_idx = 3; if (O.draw_idx > 36) O.draw_idx = 36; }
       else usage();
    }
@@ -192,13 +214,16 @@ static void parse_args(int argc, char **argv)
 }
 
 /* effective load for a given (gpu_scale, cpu_scale) */
-typedef struct { int draws, layers, iters, tex, groups; double cpu_iters; int cubes, particles_on, fs_blend; } Load;
+typedef struct { int draws, layers, iters, tex, groups, stream; double cpu_iters; int cubes, particles_on, fs_blend, mega; } Load;
+#define MAX_STREAM 8                  /* uploads of STREAM_BYTES per frame (cap) */
+#define STREAM_DIM 1024              /* 1024x1024 RGBA8 = 4 MiB per upload */
+#define STREAM_BYTES (STREAM_DIM * STREAM_DIM * 4)
 static long ovr(long v, long d) { return v >= 0 ? v : d; }
 static long scaled(long base, double s, long minv) { long v = (long)floor(base * s + 0.5); return v < minv ? minv : v; }
 static Load make_load(double gs, double cs, int *capped)
 {
    Load l = {0};
-   long N = 0, L = 0, K = 0, T = 0, C = 0; double cw = 0;
+   long N = 0, L = 0, K = 0, T = 0, C = 0, S = 0; double cw = 0;
    switch (O.scene) {
    case SC_CUBE: N = 1; break;
    case SC_DRAWCALLS: N = ovr(O.n_draws, 1000); break;
@@ -206,16 +231,20 @@ static Load make_load(double gs, double cs, int *capped)
    case SC_ALU: K = ovr(O.iters, 64); break;
    case SC_TEX: T = ovr(O.tex, 8); break;
    case SC_COMPUTE: C = ovr(O.groups, 256); break;
+   case SC_STREAM: S = ovr(O.stream, 1); break;
+   case SC_STATE: N = ovr(O.n_draws, 2000); break;
+   case SC_MEGA: N = ovr(O.n_draws, 1500); C = ovr(O.groups, 128); cw = 0; break;
    case SC_MIXED: N = ovr(O.n_draws, 300); L = ovr(O.layers, 2); K = ovr(O.iters, 16); T = ovr(O.tex, 4); C = ovr(O.groups, 64); cw = 100; break;
    }
    /* explicit knobs also work on the scenes that would not use them (e.g. cube + --layers 2) */
    if (O.scene != SC_MIXED) {
-      if (O.n_draws >= 0 && O.scene != SC_DRAWCALLS) N = O.n_draws;
+      if (O.n_draws >= 0 && O.scene != SC_DRAWCALLS && O.scene != SC_STATE) N = O.n_draws;
       if (O.layers >= 0 && O.scene != SC_OVERDRAW) L = O.layers;
       if (O.iters >= 0 && O.scene != SC_ALU) K = O.iters;
       if (O.tex >= 0 && O.scene != SC_TEX) T = O.tex;
       if (O.groups >= 0 && O.scene != SC_COMPUTE) C = O.groups;
    }
+   if (O.stream >= 0 && O.scene != SC_STREAM) S = O.stream;
    if (O.cpu_work >= 0) cw = O.cpu_work;
    l.draws = N ? (int)scaled(N, N == 1 && O.scene == SC_CUBE ? 1 : cs, 1) : 0;
    if (O.scene == SC_CUBE) l.draws = 1;
@@ -223,11 +252,14 @@ static Load make_load(double gs, double cs, int *capped)
    l.layers = L ? (int)scaled(L, gs, 1) : 0;
    l.iters = K ? (int)scaled(K, gs, 1) : 0;
    l.tex = T ? (int)scaled(T, gs, 1) : 0;
+   l.stream = S ? (int)scaled(S, gs, 1) : 0;
+   if (l.stream > MAX_STREAM) { l.stream = MAX_STREAM; if (capped) *capped |= 4; }
    l.groups = C ? (int)scaled(C, gs, 1) : 0;
    if (l.groups > O.max_groups) { l.groups = O.max_groups; if (capped) *capped |= 2; }
    l.cpu_iters = cw * 1000.0 * cs;
    l.cubes = l.draws > 0;
-   l.particles_on = l.groups > 0;
+   l.particles_on = l.groups > 0 && !(O.scene == SC_MEGA && (O.mega_skip & 2));
+   l.mega = O.scene == SC_MEGA;
    l.fs_blend = (O.scene == SC_MIXED);
    return l;
 }
@@ -271,6 +303,14 @@ static VkPhysicalDeviceFeatures pfeat;
 
 /* ------------------------------------------------------------------ wayland */
 static int g_headless = 1;
+
+static double completed_clock(void *unused) { (void)unused; return now_ms(); }
+static bool completed_drain(void *unused)
+{
+   (void)unused;
+   VK(DeviceWaitIdle(dev));
+   return true;
+}
 #ifdef MDB_WAYLAND
 static struct {
    struct wl_display *dpy; struct wl_registry *reg; struct wl_compositor *comp; struct xdg_wm_base *wm;
@@ -324,22 +364,29 @@ static uint32_t TW, TH;
 static VkSurfaceKHR surface;
 static VkSwapchainKHR swapchain;
 static VkPresentModeKHR pmode;
-static VkRenderPass rp;
+static VkRenderPass rp, rp_shadow, rp_scene;
 static VkCommandPool cpool;
 static VkSampler sampler;
 static VkDescriptorSetLayout dsl_gfx, dsl_cmp;
 static VkPipelineLayout pl_gfx, pl_cmp;
-static VkPipeline pipe_cube, pipe_overdraw, pipe_alu, pipe_alu_b, pipe_tex, pipe_tex_b, pipe_part, pipe_cmp;
+static VkPipeline pipe_shadow, pipe_post, pipe_cube, pipe_overdraw, pipe_alu, pipe_alu_b, pipe_tex, pipe_tex_b, pipe_part, pipe_cmp, pipe_stream, pipe_st_nd, pipe_st_b;
 static VkDescriptorPool dpool;
 static uint32_t g_ubo_stride;
+static VkDescriptorSet dset_str[8];
 
 typedef struct { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceSize size; } Buf;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; } Img;
+static Buf str_stg[8];
+static Img str_img[8];
+static void *str_src;
 #define MAXT 8
 static uint32_t ntargets;
 static Img tcolor[MAXT], tdepth[MAXT];       /* tcolor: headless owns; swapchain only view */
 static VkImage sc_images[MAXT];
 static VkFramebuffer tfb[MAXT];
+static Img scene_img[MAXT], shadow_img[8];            /* megabonk offscreen scene colour (per target), shadow map (per frame in flight) */
+static VkFramebuffer fb_scene[MAXT], fb_shadow[8];
+static VkDescriptorSet dset_post[MAXT];
 static Buf readback_buf[MAXT];
 #define MAXF 4
 static int F;
@@ -350,6 +397,7 @@ static VkDescriptorSet dset[MAXF], dset_cmp;
 static Buf ubo[MAXF], vbuf, ibuf, pbuf;
 static Img tex0, texa;
 static VkQueryPool qpool;
+#define TS_PER_FRAME 5   /* frame start/end, shadow end, scene end, shadow start (after compute) */
 static Buf g_sb, g_early;
 static char g_grid[16 * 9 * 6 + 1];
 static int have_ts;
@@ -423,9 +471,9 @@ static VkShaderModule mkshader(const char *name)
 }
 
 /* kind: 0 none (fullscreen triangle), 1 cube, 2 particle instances */
-static VkPipeline mkgfx(const char *vs, const char *fs, int kind, int depth, int blend)
+static VkPipeline mkgfx(VkRenderPass render_pass, const char *vs, const char *fs, int kind, int depth, int blend)
 {
-   VkShaderModule v = mkshader(vs), f = mkshader(fs);
+   VkShaderModule v = mkshader(vs), f = fs ? mkshader(fs) : VK_NULL_HANDLE;   /* fs == NULL: depth-only pipeline for rp_shadow */
    VkPipelineShaderStageCreateInfo st[2] = {
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main"},
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main"}};
@@ -444,19 +492,62 @@ static VkPipeline mkgfx(const char *vs, const char *fs, int kind, int depth, int
    VkPipelineColorBlendAttachmentState cba = {.blendEnable = blend, .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
       .colorBlendOp = VK_BLEND_OP_ADD, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO, .alphaBlendOp = VK_BLEND_OP_ADD,
       .colorWriteMask = 0xf};
-   VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
+   VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = fs ? 1 : 0, .pAttachments = &cba};
    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
    VkPipelineDynamicStateCreateInfo dsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
-   VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vi,
+   VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = fs ? 2 : 1, .pStages = st, .pVertexInputState = &vi,
       .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
-      .pColorBlendState = &cb, .pDynamicState = &dsi, .layout = pl_gfx, .renderPass = rp, .subpass = 0};
+      .pColorBlendState = &cb, .pDynamicState = &dsi, .layout = pl_gfx, .renderPass = render_pass, .subpass = 0};
    VkPipeline p;
    VkResult pr = CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gi, NULL, &p);
-   if (pr != VK_SUCCESS && kind == 2) { /* instance-rate vertex input: optional for the ICD, only compute/mixed scenes need it */
+   if (pr != VK_SUCCESS && kind == 2) { /* instance-rate vertex input: only required by scenes drawing particles */
       fprintf(stderr, "mdbench: particle pipeline (instance-rate vertex input) failed: %d\n", (int)pr); p = VK_NULL_HANDLE; pr = VK_SUCCESS; }
    VK(pr);
-   DestroyShaderModule(dev, v, NULL); DestroyShaderModule(dev, f, NULL);
+   DestroyShaderModule(dev, v, NULL); if (f) DestroyShaderModule(dev, f, NULL);
    return p;
+}
+
+static void create_graphics_pipelines(void)
+{
+   VkRenderPass scene_pass = O.scene == SC_MEGA ? rp_scene : rp;
+   pipe_cube = mkgfx(scene_pass, "cube.vert", "cube.frag", 1, 1, 0);
+   pipe_overdraw = mkgfx(scene_pass, "fs.vert", "overdraw.frag", 0, 0, 1);
+   pipe_alu = mkgfx(scene_pass, "fs.vert", "alu.frag", 0, 0, 0);
+   pipe_alu_b = mkgfx(scene_pass, "fs.vert", "alu.frag", 0, 0, 1);
+   pipe_tex = mkgfx(scene_pass, "fs.vert", "tex.frag", 0, 0, 0);
+   pipe_tex_b = mkgfx(scene_pass, "fs.vert", "tex.frag", 0, 0, 1);
+   pipe_stream = mkgfx(scene_pass, "fs.vert", "stream.frag", 0, 0, 0);
+   pipe_st_nd = mkgfx(scene_pass, "cube.vert", "cube.frag", 1, 0, 0);
+   pipe_st_b = mkgfx(scene_pass, "cube.vert", "cube.frag", 1, 1, 1);
+   pipe_part = mkgfx(scene_pass, "particle.vert", "particle.frag", 2, 0, 1);
+   if (O.scene == SC_MEGA) {
+      pipe_shadow = mkgfx(rp_shadow, "cube.vert", NULL, 1, 1, 0);
+      pipe_post = mkgfx(rp, "fs.vert", "post.frag", 0, 0, 0);
+   }
+   if (!pipe_part && make_load(O.gpu_scale, O.cpu_scale, NULL).particles_on)
+      FAIL("particle pipeline: ICD rejects instance-rate vertex input (VK_ERROR_FEATURE_NOT_PRESENT)");
+}
+
+static int readback_scene(void)
+{
+   return g_headless && O.scene == SC_MEGA && (O.mega_skip & 4);
+}
+
+static VkImage readback_image(uint32_t idx)
+{
+   return readback_scene() ? scene_img[idx].img : tcolor[idx].img;
+}
+
+static void copy_readback(VkCommandBuffer cb, uint32_t idx, VkBuffer buffer)
+{
+   VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {TW, TH, 1}};
+   CmdCopyImageToBuffer(cb, readback_image(idx), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &rg);
+   /* Fence completion alone does not make transfer writes visible to host reads. */
+   VkBufferMemoryBarrier rb = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = buffer, .offset = 0, .size = VK_WHOLE_SIZE};
+   CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &rb, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ targets (swapchain or headless images) */
@@ -469,6 +560,7 @@ static void destroy_targets(void)
       if (tcolor[i].view) DestroyImageView(dev, tcolor[i].view, NULL);
       if (g_headless) { if (tcolor[i].img) DestroyImage(dev, tcolor[i].img, NULL); if (tcolor[i].mem) FreeMemory(dev, tcolor[i].mem, NULL); }
       DestroyImageView(dev, tdepth[i].view, NULL); DestroyImage(dev, tdepth[i].img, NULL); FreeMemory(dev, tdepth[i].mem, NULL);
+      if (fb_scene[i]) { DestroyFramebuffer(dev, fb_scene[i], NULL); DestroyImageView(dev, scene_img[i].view, NULL); DestroyImage(dev, scene_img[i].img, NULL); FreeMemory(dev, scene_img[i].mem, NULL); fb_scene[i] = 0; }
       memset(&tcolor[i], 0, sizeof tcolor[i]); tfb[i] = 0;
    }
    ntargets = 0;
@@ -509,6 +601,20 @@ static void create_targets(void)
       VkImageView at[2] = {tcolor[i].view, tdepth[i].view};
       VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 2, .pAttachments = at, .width = TW, .height = TH, .layers = 1};
       VK(CreateFramebuffer(dev, &fi, NULL, &tfb[i]));
+      if (rp_scene) {
+         scene_img[i] = mkimg(color_fmt, TW, TH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                             (readback_scene() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0), VK_IMAGE_ASPECT_COLOR_BIT, 0);
+         VkImageView at2[2] = {scene_img[i].view, tdepth[i].view};
+         VkFramebufferCreateInfo f2 = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp_scene, .attachmentCount = 2, .pAttachments = at2, .width = TW, .height = TH, .layers = 1};
+         VK(CreateFramebuffer(dev, &f2, NULL, &fb_scene[i]));
+         VkDescriptorBufferInfo bi = {ubo[0].b, 0, 160};
+         VkDescriptorImageInfo i0 = {sampler, scene_img[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, i1 = {sampler, texa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+         VkWriteDescriptorSet w[3] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset_post[i], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &bi},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset_post[i], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i0},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset_post[i], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i1}};
+         UpdateDescriptorSets(dev, 3, w, 0, NULL);
+      }
       if (!sem_done[i]) { VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VK(CreateSemaphore(dev, &si, NULL, &sem_done[i])); }
    }
 }
@@ -615,13 +721,31 @@ static void jpct(FILE *o, const char *name, Pct p, int last)
 }
 
 /* per-frame records */
-static struct { size_t n, cap; double *t0, *ft, *rec, *sub, *pres, *wait, *work, *gpu, *gs, *ge; int16_t *lvl; uint8_t *warm; } R;
+static struct { size_t n, cap; double *t0, *ft, *rec, *sub, *pres, *wait, *work, *gpu, *gs, *ge, *tsh, *tsc, *tpo; int16_t *lvl; uint8_t *warm; } R;
+
+static double timestamp_ms(uint64_t start, uint64_t end)
+{
+   return (double)((end - start) & vmask) * ts_period_ms;
+}
+
+static void record_timestamps(size_t frame_index, const uint64_t ts[TS_PER_FRAME], int mega)
+{
+   if (mega) {
+      R.tsh[frame_index] = timestamp_ms(ts[4], ts[2]);
+      R.tsc[frame_index] = timestamp_ms(ts[2], ts[3]);
+      R.tpo[frame_index] = timestamp_ms(ts[3], ts[1]);
+   }
+   R.gpu[frame_index] = timestamp_ms(ts[0], ts[1]);
+   /* Absolute CSV timestamps use only valid bits; idle gaps across a counter wrap remain undefined. */
+   R.gs[frame_index] = (double)(ts[0] & vmask) * ts_period_ms;
+   R.ge[frame_index] = (double)(ts[1] & vmask) * ts_period_ms;
+}
 static void r_reserve(void)
 {
    if (R.n < R.cap) return;
    R.cap = R.cap ? R.cap * 2 : 1 << 14;
 #define G(a) R.a = realloc(R.a, R.cap * sizeof *R.a)
-   G(t0); G(ft); G(rec); G(sub); G(pres); G(wait); G(work); G(gpu); G(gs); G(ge); G(lvl); G(warm);
+   G(t0); G(ft); G(rec); G(sub); G(pres); G(wait); G(work); G(gpu); G(gs); G(ge); G(tsh); G(tsc); G(tpo); G(lvl); G(warm);
 }
 
 static volatile uint64_t cpu_sink;
@@ -639,7 +763,7 @@ int main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IOLBF, 0);
    parse_args(argc, argv);
-   const char *axis = O.auto_axis[0] ? O.auto_axis : (O.scene == SC_DRAWCALLS ? "cpu" : "gpu");
+   const char *axis = O.auto_axis[0] ? O.auto_axis : (O.scene == SC_DRAWCALLS || O.scene == SC_STATE ? "cpu" : "gpu");
    int axis_cpu = !strcmp(axis, "cpu");
 
    /* --- loader / ICD */
@@ -667,7 +791,9 @@ int main(int argc, char **argv)
    if (!CreateInstance || !EnumIExt) FAIL("missing global entry points");
 
    /* --- wsi choice */
+#ifdef MDB_WAYLAND
    int want_wl = !strcmp(O.wsi, "wayland") || (!strcmp(O.wsi, "auto") && getenv("WAYLAND_DISPLAY"));
+#endif
    uint32_t nie = 0;
    EnumIExt(NULL, &nie, NULL);
    VkExtensionProperties *ie = calloc(nie + 1, sizeof *ie);
@@ -816,6 +942,30 @@ int main(int argc, char **argv)
    VkRenderPassCreateInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = ad, .subpassCount = 1, .pSubpasses = &sp,
                                  .dependencyCount = 2, .pDependencies = dep};
    VK(CreateRenderPass(dev, &rpi, NULL, &rp));
+   if (O.scene == SC_MEGA) {
+      /* scene pass -> offscreen colour (sampled by the post pass); shadow pass -> depth only */
+      VkAttachmentDescription ad2[2] = {ad[0], ad[1]};
+      ad2[0].finalLayout = readback_scene() ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      VkSubpassDependency dep2[2] = {dep[0], {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         readback_scene() ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, readback_scene() ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT, 0}};
+      VkRenderPassCreateInfo r2 = rpi; r2.pAttachments = ad2; r2.pDependencies = dep2;
+      VK(CreateRenderPass(dev, &r2, NULL, &rp_scene));
+      VkAttachmentDescription sd = {.format = depth_fmt, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+      VkAttachmentReference sref = {0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+      VkSubpassDescription ssp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .pDepthStencilAttachment = &sref};
+      VkSubpassDependency sdep = {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0};
+      VkRenderPassCreateInfo r3 = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &sd, .subpassCount = 1, .pSubpasses = &ssp, .dependencyCount = 1, .pDependencies = &sdep};
+      VK(CreateRenderPass(dev, &r3, NULL, &rp_shadow));
+      for (int i = 0; i < F; i++) {
+         shadow_img[i] = mkimg(depth_fmt, (uint32_t)O.shadow_size, (uint32_t)O.shadow_size, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
+         VkFramebufferCreateInfo f3 = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp_shadow, .attachmentCount = 1, .pAttachments = &shadow_img[i].view, .width = (uint32_t)O.shadow_size, .height = (uint32_t)O.shadow_size, .layers = 1};
+         VK(CreateFramebuffer(dev, &f3, NULL, &fb_shadow[i]));
+      }
+   }
    VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
    VK(CreateCommandPool(dev, &cpi, NULL, &cpool));
 
@@ -835,20 +985,15 @@ int main(int argc, char **argv)
    VkPushConstantRange pcc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
    VkPipelineLayoutCreateInfo plc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl_cmp, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcc};
    VK(CreatePipelineLayout(dev, &plc, NULL, &pl_cmp));
-   VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, (uint32_t)F}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * F}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
-   VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = (uint32_t)F + 1, .poolSizeCount = 3, .pPoolSizes = ps};
+   /* Standard and stream graphics sets per frame, plus Mega post sets per swapchain target. */
+   uint32_t ngfx = 2u * (uint32_t)F + (O.scene == SC_MEGA ? MAXT : 0);
+   VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, ngfx}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * ngfx}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+   VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = ngfx + 1, .poolSizeCount = 3, .pPoolSizes = ps};
    VK(CreateDescriptorPool(dev, &dpi, NULL, &dpool));
 
    /* --- pipelines */
    g_phase = "pipelines";
-   pipe_cube = mkgfx("cube.vert", "cube.frag", 1, 1, 0);
-   pipe_overdraw = mkgfx("fs.vert", "overdraw.frag", 0, 0, 1);
-   pipe_alu = mkgfx("fs.vert", "alu.frag", 0, 0, 0);
-   pipe_alu_b = mkgfx("fs.vert", "alu.frag", 0, 0, 1);
-   pipe_tex = mkgfx("fs.vert", "tex.frag", 0, 0, 0);
-   pipe_tex_b = mkgfx("fs.vert", "tex.frag", 0, 0, 1);
-   pipe_part = mkgfx("particle.vert", "particle.frag", 2, 0, 1);
-   if (!pipe_part && (O.scene == SC_COMPUTE || O.scene == SC_MIXED)) FAIL("particle pipeline: ICD rejects instance-rate vertex input (VK_ERROR_FEATURE_NOT_PRESENT)");
+   create_graphics_pipelines();
    {
       VkShaderModule cs = mkshader("particle.comp");
       VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl_cmp,
@@ -897,14 +1042,20 @@ int main(int argc, char **argv)
    if (aniso_ok) { smi.anisotropyEnable = VK_TRUE; smi.maxAnisotropy = pprops.limits.maxSamplerAnisotropy < 8.0f ? pprops.limits.maxSamplerAnisotropy : 8.0f; }
    VK(CreateSampler(dev, &smi, NULL, &sampler));
    {
-      VkDescriptorSetLayout ls[MAXF + 1];
-      VkDescriptorSet ds[MAXF + 1];
-      for (int i = 0; i < F; i++) ls[i] = dsl_gfx;
-      ls[F] = dsl_cmp;
-      VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = (uint32_t)F + 1, .pSetLayouts = ls};
+      VkDescriptorSetLayout ls[2 * MAXF + 1];
+      VkDescriptorSet ds[2 * MAXF + 1];
+      for (int i = 0; i < 2 * F; i++) ls[i] = dsl_gfx;
+      ls[2 * F] = dsl_cmp;
+      VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 2u * (uint32_t)F + 1, .pSetLayouts = ls};
       VK(AllocateDescriptorSets(dev, &ai, ds));
-      for (int i = 0; i < F; i++) dset[i] = ds[i];
-      dset_cmp = ds[F];
+      for (int i = 0; i < F; i++) { dset[i] = ds[i]; dset_str[i] = ds[F + i]; }
+      dset_cmp = ds[2 * F];
+      const int use_str = O.scene == SC_STREAM || O.stream > 0;   /* --stream U also works on the other scenes: the same condition allocates and records */
+      if (use_str) for (int i = 0; i < F; i++) {   /* per-frame staging buffer + sampled image (overwritten by the upload each frame) */
+         str_stg[i] = mkbuf(STREAM_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+         str_img[i] = mkimg(VK_FORMAT_R8G8B8A8_UNORM, STREAM_DIM, STREAM_DIM, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+      }
+      if (use_str) { str_src = malloc(STREAM_BYTES); uint32_t *q = (uint32_t *)str_src; for (size_t i = 0; i < STREAM_BYTES / 4; i++) q[i] = hash32((uint32_t)i) | 0xff000000u; }
       for (int i = 0; i < F; i++) {
          VkDescriptorBufferInfo bi = {ubo[i].b, 0, 160};
          VkDescriptorImageInfo i0 = {sampler, tex0.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, i1 = {sampler, texa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -913,6 +1064,18 @@ int main(int argc, char **argv)
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset[i], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i0},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset[i], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i1}};
          UpdateDescriptorSets(dev, 3, w, 0, NULL);
+         /* scene "stream": same layout, binding 1/2 = this frame's streamed image (written only when that scene runs) */
+         VkImageView sv = use_str ? str_img[i].view : tex0.view;
+         VkDescriptorImageInfo si0 = {sampler, sv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+         VkWriteDescriptorSet w2[3] = {w[0], w[1], w[2]};
+         w2[0].dstSet = w2[1].dstSet = w2[2].dstSet = dset_str[i];
+         w2[1].pImageInfo = &si0; w2[2].pImageInfo = &si0;
+         UpdateDescriptorSets(dev, 3, w2, 0, NULL);
+      }
+      if (O.scene == SC_MEGA) {
+         VkDescriptorSetLayout lp[MAXT]; for (int i = 0; i < MAXT; i++) lp[i] = dsl_gfx;
+         VkDescriptorSetAllocateInfo ap = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = MAXT, .pSetLayouts = lp};
+         VK(AllocateDescriptorSets(dev, &ap, dset_post));
       }
       VkDescriptorBufferInfo pb = {pbuf.b, 0, VK_WHOLE_SIZE};
       VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset_cmp, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &pb};
@@ -928,7 +1091,7 @@ int main(int argc, char **argv)
       slot_frame[i] = -1;
    }
    if (have_ts) {
-      VkQueryPoolCreateInfo qpi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = (uint32_t)F * 2};
+      VkQueryPoolCreateInfo qpi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = (uint32_t)F * TS_PER_FRAME};
       VK(CreateQueryPool(dev, &qpi, NULL, &qpool));
    }
    create_targets();
@@ -968,6 +1131,10 @@ int main(int argc, char **argv)
          fprintf(stderr, "mdbench: fill after empty renderpass %08x\n", ((uint32_t *)sb.p)[1000]);
       }
    }
+   const bool count_completion = mb_completed_supported(O.completed_headless, g_headless, O.auto_scale, O.frames);
+   if (count_completion && (O.warmup < 0 || O.frames > LONG_MAX - O.warmup))
+      FAIL("invalid fixed frame or warmup count for completed-headless");
+   MbCompletedWindow completion = {0};
    long total_frames = O.frames > 0 ? O.frames + O.warmup : 0;
    double t_loop = now_ms();
    int level = O.auto_scale ? O.start_level : -1;
@@ -988,12 +1155,18 @@ int main(int argc, char **argv)
       if (!auto_done) {
          if (total_frames ? (long)frame >= total_frames : (O.auto_scale ? 0 : (t0 - t_loop) >= O.seconds * 1e3)) break;
       } else break;
+      if (count_completion && frame == (uint64_t)O.warmup) {
+         if (!mb_completed_begin(&completion, (uint64_t)O.frames, O.warmup > 0,
+                                 completed_clock, completed_drain, NULL))
+            FAIL("completed-headless window did not start");
+         t0 = completion.start_ms;
+      }
 #ifdef MDB_WAYLAND
       if (!g_headless) { wl_display_dispatch_pending(W.dpy); if (W.closed) break; }
 #endif
       r_reserve();
       size_t k = R.n++;
-      R.t0[k] = t0; R.ft[k] = NAN; R.rec[k] = R.sub[k] = R.pres[k] = R.wait[k] = R.work[k] = NAN; R.gpu[k] = NAN; R.gs[k] = R.ge[k] = NAN; R.lvl[k] = (int16_t)level;
+      R.t0[k] = t0; R.ft[k] = NAN; R.rec[k] = R.sub[k] = R.pres[k] = R.wait[k] = R.work[k] = NAN; R.gpu[k] = NAN; R.gs[k] = R.ge[k] = R.tsh[k] = R.tsc[k] = R.tpo[k] = NAN; R.lvl[k] = (int16_t)level;
       R.warm[k] = frame < (uint64_t)O.warmup;
       if (k) R.ft[k - 1] = t0 - R.t0[k - 1];
 
@@ -1027,11 +1200,9 @@ int main(int argc, char **argv)
       double t_w = now_ms();
       R.wait[k] = t_w - t0;
       if (have_ts && slot_frame[fi] >= 0) {
-         uint64_t ts[2];
-         if (GetQueryPoolResults(dev, qpool, (uint32_t)fi * 2, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            uint64_t mask = pprops.limits.timestampPeriod > 0 ? ~0ull : 0;
-            R.gpu[slot_frame[fi]] = (double)((ts[1] - ts[0]) & mask) * ts_period_ms;
-            R.gs[slot_frame[fi]] = (double)(ts[0] & vmask) * ts_period_ms; R.ge[slot_frame[fi]] = (double)(ts[1] & vmask) * ts_period_ms;   /* low timestampValidBits only; a counter narrower than 64 bits wraps (the CSV idle gap is meaningless across a wrap) */
+         uint64_t ts[TS_PER_FRAME] = {0};
+         if (GetQueryPoolResults(dev, qpool, (uint32_t)fi * TS_PER_FRAME, cur.mega ? TS_PER_FRAME : 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            record_timestamps((size_t)slot_frame[fi], ts, cur.mega);
             if (getenv("MDB_TSDBG") && (slot_frame[fi] % 30) == 0) fprintf(stderr, "mdbench: ts frame %ld t0 %llu t1 %llu d %llu wall %.3f ms\n", (long)slot_frame[fi], (unsigned long long)ts[0], (unsigned long long)ts[1], (unsigned long long)(ts[1] - ts[0]), now_ms());
          }
       }
@@ -1095,7 +1266,7 @@ int main(int argc, char **argv)
       ResetCommandBuffer(cb, 0);
       VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       VK(BeginCommandBuffer(cb, &cbi));
-      if (have_ts) { CmdResetQueryPool(cb, qpool, (uint32_t)fi * 2, 2); CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, (uint32_t)fi * 2); }
+      if (have_ts) { CmdResetQueryPool(cb, qpool, (uint32_t)fi * TS_PER_FRAME, TS_PER_FRAME); CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME); }
       float pcv[8] = {0};
       if (cur.particles_on) {
          VkBufferMemoryBarrier bm = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -1109,11 +1280,50 @@ int main(int argc, char **argv)
          bm.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; bm.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
          CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &bm, 0, NULL);
       }
+      if (cur.stream) {
+         memcpy(str_stg[fi].p, str_src, STREAM_BYTES);       /* CPU side of the upload: fresh 4 MiB written into host-visible memory every frame */
+         ((uint64_t *)str_stg[fi].p)[0] = frame;
+         VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = str_img[fi].img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+         VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {STREAM_DIM, STREAM_DIM, 1}};
+         for (int u = 0; u < cur.stream; u++) {              /* u uploads of 4 MiB into the same image (WAW chain), the last one is sampled */
+            CmdPipelineBarrier(cb, u ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+            CmdCopyBufferToImage(cb, str_stg[fi].b, str_img[fi].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+            ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         }
+         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+      }
       VkClearValue cv[2] = {{.color = {{0.04f, 0.05f, 0.09f, 1.0f}}}, {.depthStencil = {1.0f, 0}}};
-      VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = tfb[idx], .renderArea = {{0, 0}, {TW, TH}}, .clearValueCount = 2, .pClearValues = cv};
+      if (cur.mega) {   /* shadow pass: depth-only, same cubes from the light's point of view (cost only, nothing samples it) */
+         /* End the preceding compute interval before attributing time to the shadow pass. */
+         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 4);
+         uint32_t ss = (uint32_t)O.shadow_size;
+         VkRenderPassBeginInfo sb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp_shadow, .framebuffer = fb_shadow[fi], .renderArea = {{0, 0}, {ss, ss}}, .clearValueCount = 1, .pClearValues = &cv[1]};
+         CmdBeginRenderPass(cb, &sb, VK_SUBPASS_CONTENTS_INLINE);
+         if (nd && !(O.mega_skip & 1)) {
+            VkViewport sv = {0, 0, (float)ss, (float)ss, 0.0f, 1.0f}; VkRect2D sr = {{0, 0}, {ss, ss}};
+            CmdSetViewport(cb, 0, 1, &sv); CmdSetScissor(cb, 0, 1, &sr);
+            CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_shadow);
+            VkDeviceSize zo = 0;
+            CmdBindVertexBuffers(cb, 0, 1, &vbuf.b, &zo);
+            CmdBindIndexBuffer(cb, ibuf.b, 0, VK_INDEX_TYPE_UINT16);
+            for (int i = 0; i < nd; i++) {
+               uint32_t off = (uint32_t)i * g_ubo_stride;
+               CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, &dset[fi], 1, &off);
+               CmdDrawIndexed(cb, (uint32_t)O.draw_idx, 1, 0, 0, 0);
+            }
+         }
+         CmdEndRenderPass(cb);
+         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 2);
+      }
+      VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = cur.mega ? rp_scene : rp, .framebuffer = cur.mega ? fb_scene[idx] : tfb[idx], .renderArea = {{0, 0}, {TW, TH}}, .clearValueCount = 2, .pClearValues = cv};
       CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
       VkViewport vpt = {0, 0, (float)TW, (float)TH, 0.0f, 1.0f};
       VkRect2D scr = {{0, 0}, {TW, TH}};
+      if (cur.mega && O.mega_scissor > 0) { if ((uint32_t)O.mega_scissor < scr.extent.width) scr.extent.width = (uint32_t)O.mega_scissor; if ((uint32_t)O.mega_scissor < scr.extent.height) scr.extent.height = (uint32_t)O.mega_scissor; }
       CmdSetViewport(cb, 0, 1, &vpt);
       CmdSetScissor(cb, 0, 1, &scr);
       if (nd) {
@@ -1121,6 +1331,24 @@ int main(int argc, char **argv)
          VkDeviceSize zo = 0;
          CmdBindVertexBuffers(cb, 0, 1, &vbuf.b, &zo);
          CmdBindIndexBuffer(cb, ibuf.b, 0, VK_INDEX_TYPE_UINT16);
+         if (O.scene == SC_STATE) {
+            /* Unity/DXVK-like: every draw changes pipeline (3 variants), descriptor set (2 sets, dynamic offset), push constants, index+vertex buffer binds;
+               the scissor changes every 4th draw. Tiny draws (draw_idx indices) so the CPU/driver state path dominates, not the GPU. */
+            VkPipeline pv[3] = {pipe_cube, pipe_st_nd, pipe_st_b};
+            VkDeviceSize vo[2] = {0, 0};
+            for (int i = 0; i < nd; i++) {
+               uint32_t off = (uint32_t)i * g_ubo_stride;
+               CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pv[i % 3]);
+               CmdBindVertexBuffers(cb, 0, 1, &vbuf.b, &vo[i & 1]);
+               CmdBindIndexBuffer(cb, ibuf.b, 0, VK_INDEX_TYPE_UINT16);
+               CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, (i & 1) ? &dset_str[fi] : &dset[fi], 1, &off);
+               float spc[8] = {(float)i, 0, 0, 0, 0, 0, 0, 0};
+               CmdPushConstants(cb, pl_gfx, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, spc);
+               if ((i & 3) == 0) { VkRect2D sc2 = {{0, 0}, {TW > (uint32_t)((i >> 2) & 7) ? TW - (uint32_t)((i >> 2) & 7) : 1u, TH}}; CmdSetScissor(cb, 0, 1, &sc2); }
+               CmdDrawIndexed(cb, (uint32_t)O.draw_idx, 1, 0, 0, 0);
+            }
+            CmdSetScissor(cb, 0, 1, &scr);
+         } else
          for (int i = 0; i < nd; i++) {
             uint32_t off = (uint32_t)i * g_ubo_stride;
             CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, &dset[fi], 1, &off);
@@ -1134,6 +1362,12 @@ int main(int argc, char **argv)
          CmdDraw(cb, 6, (uint32_t)cur.groups * 64, 0, 0);
       }
       CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, &dset[fi], 1, &(uint32_t){0});
+      if (cur.stream) {
+         CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_stream);
+         CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, &dset_str[fi], 1, &(uint32_t){0});
+         CmdDraw(cb, 3, 1, 0, 0);
+         CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, &dset[fi], 1, &(uint32_t){0});   /* tex.frag reads binding 2 as an array: back to the standard set */
+      }
       if (cur.tex) {
          CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur.fs_blend ? pipe_tex_b : pipe_tex);
          float pc[8] = {0, 0, 0, (float)cur.tex, (float)tl, 1.0f + 0.5f * sinf(t), cur.fs_blend ? 0.3f : 1.0f, 0};
@@ -1155,10 +1389,22 @@ int main(int argc, char **argv)
          }
       }
       CmdEndRenderPass(cb);
-      if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * 2 + 1);
+      if (cur.mega) {   /* post pass: fullscreen tonemap into the swapchain image */
+         if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 3);
+         VkRenderPassBeginInfo pb2 = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = tfb[idx], .renderArea = {{0, 0}, {TW, TH}}, .clearValueCount = 2, .pClearValues = cv};
+         CmdBeginRenderPass(cb, &pb2, VK_SUBPASS_CONTENTS_INLINE);
+         if (!(O.mega_skip & 4)) {
+            VkRect2D full = {{0, 0}, {TW, TH}};
+            CmdSetViewport(cb, 0, 1, &vpt); CmdSetScissor(cb, 0, 1, &full);
+            CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_post);
+            CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_gfx, 0, 1, &dset_post[idx], 1, &(uint32_t){0});
+            CmdDraw(cb, 3, 1, 0, 0);
+         }
+         CmdEndRenderPass(cb);
+      }
+      if (have_ts) CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, (uint32_t)fi * TS_PER_FRAME + 1);
       if (g_headless && O.readback_every > 0 && (frame % (uint64_t)O.readback_every) == 0) {
-         VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {TW, TH, 1}};
-         CmdCopyImageToBuffer(cb, tcolor[idx].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf[fi].b, 1, &rg);
+         copy_readback(cb, idx, readback_buf[fi].b);
       }
       VK(EndCommandBuffer(cb));
       double tr1 = now_ms();
@@ -1169,6 +1415,8 @@ int main(int argc, char **argv)
                          .commandBufferCount = 1, .pCommandBuffers = &cb, .signalSemaphoreCount = g_headless ? 0 : 1, .pSignalSemaphores = &sem_done[idx]};
       VK(QueueSubmit(queue, 1, &si, fen[fi]));
       double ts1 = now_ms();
+      if (completion.started && !mb_completed_submitted(&completion))
+         FAIL("unexpected frame count in completed-headless window");
       R.sub[k] = ts1 - tr1;
       double tq0 = ts1;
       if (!g_headless) {
@@ -1187,11 +1435,17 @@ int main(int argc, char **argv)
    }
    double t_end = now_ms();
    if (R.n) R.ft[R.n - 1] = t_end - R.t0[R.n - 1];
-   VK(DeviceWaitIdle(dev));
+   if (count_completion) {
+      if (!mb_completed_finish(&completion, completed_clock, completed_drain, NULL))
+         FAIL("completed-headless window did not finish");
+   } else {
+      VK(DeviceWaitIdle(dev));
+   }
    /* drain the last timestamps */
    if (have_ts) for (int i = 0; i < F; i++) if (slot_frame[i] >= 0) {
-      uint64_t ts[2];
-      if (GetQueryPoolResults(dev, qpool, (uint32_t)i * 2, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { R.gpu[slot_frame[i]] = (double)(ts[1] - ts[0]) * ts_period_ms; R.gs[slot_frame[i]] = (double)(ts[0] & vmask) * ts_period_ms; R.ge[slot_frame[i]] = (double)(ts[1] & vmask) * ts_period_ms; }
+      uint64_t ts[TS_PER_FRAME] = {0};
+      if (GetQueryPoolResults(dev, qpool, (uint32_t)i * TS_PER_FRAME, cur.mega ? TS_PER_FRAME : 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+         record_timestamps((size_t)slot_frame[i], ts, cur.mega);
    }
    /* headless: read back the last rendered target once (determinism checksum + proof something was drawn) */
    if (g_headless && frame > 0) {
@@ -1202,7 +1456,6 @@ int main(int argc, char **argv)
       else ResetCommandBuffer(cb, 0);
       VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       VK(BeginCommandBuffer(cb, &cbi));
-      VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {TW, TH, 1}};
       if (rbt && rbt[0] == '2') { VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
          .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .image = tcolor[last].img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -1213,7 +1466,7 @@ int main(int argc, char **argv)
       if (rbt && rbt[0] == '3') CmdFillBuffer(cb, final_rb.b, 0, VK_WHOLE_SIZE, 0x11223344u);
       if (getenv("MDB_CLEARTEST")) { VkClearColorValue cc = {{1.0f, 0.0f, 0.0f, 1.0f}}; VkImageSubresourceRange rr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
          CmdClearColorImage(cb, tcolor[last].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &rr); }
-            if (!(rbt && (rbt[0] == '3' || rbt[0] == '4' || rbt[0] == '5'))) CmdCopyImageToBuffer(cb, tcolor[last].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, final_rb.b, 1, &rg);
+      if (!(rbt && (rbt[0] == '3' || rbt[0] == '4' || rbt[0] == '5'))) copy_readback(cb, last, final_rb.b);
       VK(EndCommandBuffer(cb));
       VK(ResetFences(dev, 1, &fen[0]));
       VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
@@ -1261,8 +1514,9 @@ int main(int argc, char **argv)
    if (O.auto_scale && best_step >= 0) { sa = steps[best_step].f0; sb = steps[best_step].f1; }
    size_t n = sb > sa ? sb - sa : 0;
    Pct pft = pct(R.ft + sa, n), prec = pct(R.rec + sa, n), psub = pct(R.sub + sa, n), ppres = pct(R.pres + sa, n), pwait = pct(R.wait + sa, n), pwork = pct(R.work + sa, n), pgpu = pct(R.gpu + sa, n);
-   size_t o25 = 0, o50 = 0; double sumft = 0;
-   for (size_t i = sa; i < sb; i++) { o25 += R.ft[i] > 25.0; o50 += R.ft[i] > 50.0; sumft += R.ft[i]; }
+   size_t o25 = 0, o50 = 0, obud = 0; double sumft = 0, budget = 1000.0 / (O.target_hz > 0 ? O.target_hz : 120.0);
+   Pct psh = pct(R.tsh + sa, n), psc = pct(R.tsc + sa, n), ppo = pct(R.tpo + sa, n);
+   for (size_t i = sa; i < sb; i++) { o25 += R.ft[i] > 25.0; o50 += R.ft[i] > 50.0; obud += R.ft[i] > budget; sumft += R.ft[i]; }
    double fps = sumft > 0 ? n * 1000.0 / sumft : 0, low1 = pft.p99 > 0 ? 1000.0 / pft.p99 : 0;
    Load fl = make_load(O.auto_scale && best_step >= 0 ? (axis_cpu ? O.gpu_scale : O.gpu_scale * steps[best_step].scale) : gs, O.auto_scale && best_step >= 0 ? (axis_cpu ? O.cpu_scale * steps[best_step].scale : O.cpu_scale) : cs, NULL);
    if (!O.auto_scale) fl = cur;
@@ -1284,10 +1538,12 @@ int main(int argc, char **argv)
       fprintf(o, "\"config\":{\"scene\":\"%s\",\"gpu_scale\":%g,\"cpu_scale\":%g,\"frames_in_flight\":%d,\"warmup\":%d,\"seconds\":%g,\"frames\":%ld,\"filter\":\"%s\",\"tex_size\":%d,\"tex_layers\":%d,\"compute_iters\":%d,"
                  "\"readback_every\":%d,\"max_draws\":%d,\"max_groups\":%d,\"knob_capped\":%d},",
               scene_names[O.scene], O.gpu_scale, O.cpu_scale, F, O.warmup, O.seconds, O.frames, aniso_ok ? "aniso" : O.filter, O.tex_size, tl, O.compute_iters, O.readback_every, O.max_draws, O.max_groups, capped);
-      fprintf(o, "\"load\":{\"draws\":%d,\"overdraw_layers\":%d,\"alu_iters\":%d,\"tex_samples\":%d,\"compute_groups\":%d,\"particles\":%d,\"cpu_work_iters\":%.0f},", fl.draws, fl.layers, fl.iters, fl.tex, fl.groups, fl.groups * 64, fl.cpu_iters);
-      fprintf(o, "\"frames_total\":%zu,\"frames_measured\":%zu,\"duration_s\":%.3f,\"fps\":%.3f,\"fps_1pct_low\":%.3f,\"over_25ms\":%zu,\"over_50ms\":%zu,\"gpu_time_available\":%s,", R.n, n, (t_end - t_loop) / 1e3, fps, low1, o25, o50, have_ts ? "true" : "false");
+      fprintf(o, "\"load\":{\"draws\":%d,\"overdraw_layers\":%d,\"alu_iters\":%d,\"tex_samples\":%d,\"compute_groups\":%d,\"particles\":%d,\"cpu_work_iters\":%.0f,\"stream_uploads\":%d,\"stream_mib_per_frame\":%d},", fl.draws, fl.layers, fl.iters, fl.tex, fl.groups, fl.groups * 64, fl.cpu_iters, fl.stream, fl.stream * (STREAM_BYTES >> 20));
+      fprintf(o, "\"frames_total\":%zu,\"frames_measured\":%zu,\"duration_s\":%.3f,\"measured_duration_s\":%.9f,\"fps\":%.3f,\"fps_1pct_low\":%.3f,\"over_25ms\":%zu,\"over_50ms\":%zu,\"gpu_time_available\":%s,", R.n, n, (t_end - t_loop) / 1e3, sumft / 1e3, fps, low1, o25, o50, have_ts ? "true" : "false");
+      fprintf(o, "\"target_hz\":%g,\"budget_ms\":%.4f,\"over_budget\":%zu,\"over_budget_pct\":%.2f,", O.target_hz, budget, obud, n ? 100.0 * obud / n : 0.0);
       fprintf(o, "\"frame_time_ms\":{"); jpct(o, "all", pft, 1); fprintf(o, "},");
       fprintf(o, "\"cpu_ms\":{"); jpct(o, "work", pwork, 0); jpct(o, "record", prec, 0); jpct(o, "submit", psub, 0); jpct(o, "present_acquire", ppres, 0); jpct(o, "fence_wait", pwait, 1); fprintf(o, "},");
+      if (O.scene == SC_MEGA) { fprintf(o, "\"gpu_pass_ms\":{"); jpct(o, "shadow", psh, 0); jpct(o, "scene", psc, 0); jpct(o, "post", ppo, 1); fprintf(o, "},\"mega\":{\"skip\":%d,\"scissor_px\":%d,\"shadow_size\":%d},", O.mega_skip, O.mega_scissor, O.shadow_size); }
       fprintf(o, "\"gpu_ms\":"); jpct(o, "", pgpu, 1);
       fprintf(o, ",\"cpu_submit_ms_mean\":%.4f,\"cpu_busy_ms_mean\":%.4f,", psub.mean, pwork.mean + prec.mean + psub.mean);
       fprintf(o, "\"readback\":{\"checksum\":\"%016llx\",\"nonclear_fraction\":%.4f,\"grid\":\"%s\"},", (unsigned long long)checksum, nb_frac, g_grid);
@@ -1301,15 +1557,19 @@ int main(int argc, char **argv)
          }
          fprintf(o, "]},\"score\":%d,", best_step >= 0 ? steps[best_step].level : -1);
       }
+      if (completion.ready && n > 0 && nb_frac > 0.001)
+         fprintf(o, "\"completed_headless\":{\"frames\":%llu,\"duration_s\":%.9f,\"fps\":%.3f},",
+                 (unsigned long long)completion.submitted, completion.duration_ms / 1e3,
+                 (double)completion.submitted * 1e3 / completion.duration_ms);
       fprintf(o, "\"drawn\":%s},\"pass\":%s}\n", (g_headless ? nb_frac > 0.001 : 1) ? "true" : "false", (n > 0 && (!g_headless || nb_frac > 0.001)) ? "true" : "false");
       if (o == jo) fflush(jo);
    }
    if (O.csv_path) {
       FILE *c = fopen(O.csv_path, "w");
       if (c) {
-         fprintf(c, "frame,t_ms,frame_ms,cpu_work_ms,cpu_record_ms,cpu_submit_ms,cpu_present_acquire_ms,cpu_fence_wait_ms,gpu_ms,level,warmup,gpu_start_ms,gpu_end_ms\n");
+         fprintf(c, "frame,t_ms,frame_ms,cpu_work_ms,cpu_record_ms,cpu_submit_ms,cpu_present_acquire_ms,cpu_fence_wait_ms,gpu_ms,level,warmup,gpu_start_ms,gpu_end_ms,gpu_shadow_ms,gpu_scene_ms,gpu_post_ms\n");
          for (size_t i = 0; i < R.n; i++)
-            fprintf(c, "%zu,%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%.4f,%.4f\n", i, R.t0[i] - R.t0[0], R.ft[i], R.work[i], R.rec[i], R.sub[i], R.pres[i], R.wait[i], R.gpu[i], (int)R.lvl[i], (int)R.warm[i], R.gs[i], R.ge[i]);
+            fprintf(c, "%zu,%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f\n", i, R.t0[i] - R.t0[0], R.ft[i], R.work[i], R.rec[i], R.sub[i], R.pres[i], R.wait[i], R.gpu[i], (int)R.lvl[i], (int)R.warm[i], R.gs[i], R.ge[i], R.tsh[i], R.tsc[i], R.tpo[i]);
          fclose(c);
       }
    }

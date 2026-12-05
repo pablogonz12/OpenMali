@@ -32,7 +32,8 @@ selects — the same guest ICD the lanes deploy. No environ or device selection 
    Do not clamp a `render_fps` above `panel_hz`; that is the expected uncapped result. (The
    README rule "fps > panel_hz + 2 is an instrument error" applies to `displayed_fps` only.)
 5. Reject a run whose JSON has `valid:false` or a `present_path` other than `none`; fix the
-   cause, never edit the number.
+   cause, never edit the number. A failed JSONL write makes the suite exit nonzero, even if later repetitions
+   save successfully. Stdout can still contain a measurement whose requested file write failed.
 6. Watch temperature: the suite records `temp_before_c`, `temp_after_c`, `cpu_idle_pct` and
    `gpu_busy_pct` (Mali sysfs when readable, otherwise `null`). A throttled second half is
    not the chip's steady state.
@@ -60,10 +61,29 @@ The CPU test also prints `cpu_ms_per_frame` (record + submit, excludes the fence
 `record_ms`, `submit_ms` and `bound` (`cpu` or `gpu`, from frame time vs CPU time). Read
 `cpu_ms_per_frame` when judging draw-call overhead; `render_fps` alone can be GPU-limited on a
 fast host even at 50k draws, and `bound` says which side won.
+Both native probes check recording, submit, fence wait and reset results before emitting FPS.
+Only fences with submitted work are drained; an unsuccessful wait or a 60-second timeout
+aborts without reporting a throughput measurement.
 
 ## JSON line (`schema: mali-bench/1`)
 
-One line per run. Field order is fixed; absent device data is `null`:
+One strict JSON line per run. Field order is fixed; absent or non-finite optional device
+data is `null`. Valid measurements require positive finite FPS and elapsed seconds and
+a positive integer frame count. A missing duration can still be derived from the frame
+count and FPS; a supplied invalid duration is never replaced. Invalid numerical data
+remains visible as a diagnostic row with `valid:false`, and the suite exits nonzero.
+For custom `--app-cmd` producers reporting an explicit `seconds` value, the
+frame count must agree with `render_fps × seconds` within the rounding intervals
+set by those two decimal tokens. Keep accurate decimal digits, including trailing
+zeros when the precision is known. Precision tokens are bounded to 128 characters
+(excluding surrounding whitespace). Omitted windows are still derived and are not
+treated as independent validation.
+
+For built-in mdbench, `window_s` is the sum of the selected frame intervals used to calculate
+FPS (`window_source: mdbench-frame-intervals`), not GPU completion time. `loop_duration_s` is
+the original whole-loop duration, including warmup. Older mdbench binaries report no measured
+duration; their suite receipt labels the approximate measured window
+`estimated-from-frames-and-fps` instead of silently substituting whole-loop time.
 
 ```json
 {"schema":"mali-bench/1","ts":"2026-11-20T15:00:00+01:00","host":"cmf","workload":"gpu",
@@ -75,11 +95,17 @@ One line per run. Field order is fixed; absent device data is `null`:
  "driver":"mali-own","valid":true,"reason":null,"cmd":"...t_bench_gpu --seconds 15 ..."}
 ```
 
-`displayed_fps` is added **only** when `present_path` is not `none`. `gpu_busy_pct` comes from
-Mali sysfs (`/sys/class/misc/mali0/device/utilisation`, or a devfreq `gpu_busy_percent`, or
-`MALI_UTIL`); if none is readable it is `null` and the summary prints `n/a` — it is never
-invented. Temperature is the first `thermal_zone` whose type names the GPU/SoC, or
-`MALI_TEMP_ZONE`.
+Custom `--app-cmd` producers must report `present_path=none` for offscreen measurements or
+name the actual presentation path. Missing or unknown paths produce an invalid receipt and
+a nonzero exit, even with `BENCH_ALLOW_PRESENTED=1`. `displayed_fps` is added only when a
+presentation path is known and used. The optional sensor fields require one complete
+decimal value in the source's known units. Auto-detected `gpu_busy_percent` is percent;
+standard Linux thermal-zone temperatures are millidegrees Celsius. Set
+`MALI_UTIL_UNIT=percent|permille` for `MALI_UTIL` or an otherwise ambiguous vendor counter,
+and `MALI_TEMP_UNIT=celsius|millicelsius` for `MALI_TEMP_ZONE`. Missing, malformed,
+out-of-range or unknown-unit samples are `null`; an incomplete utilization sampling
+series is also `null`. These optional sensors do not determine FPS validity.
+Utilization covers the process lifecycle, not GPU-active time alone.
 
 ## Building and where the numbers hold
 
