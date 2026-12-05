@@ -2976,6 +2976,18 @@ class ReadyTests(unittest.TestCase):
         self.assertIn("CONFLICTING", self.row(ok, mergeable="CONFLICTING")["verdict"])
         self.assertEqual(self.row(ok, isDraft=True)["verdict"], "draft")
 
+    def test_smoke_draw_skip_mask_is_not_full_gate(self):
+        full = self.job(self.HEAD, "pass")
+        diagnostic = dict(full, env="MALI_HF=330 MALI_SKIP_CASES=triangle,rot")
+        self.assertEqual(self.row([diagnostic])["verdict"], "no smoke for head")
+        self.assertEqual(self.row([dict(diagnostic, env={"MALI_SKIP_CASES": "triangle"})])["verdict"], "no smoke for head")
+        # A later diagnostic does not hide a valid earlier full receipt.
+        self.assertEqual(self.row([full, diagnostic])["verdict"], "READY")
+        # A completed capability skip is still a valid receipt; it carries no operator skip mask.
+        self.assertEqual(self.row([dict(full, env="MALI_HF=330")])["verdict"], "READY")
+        self.assertEqual(self.row([dict(full, env="MALI_SKIP_CASES=triangle MALI_SKIP_CASES=")])["verdict"], "READY")
+        self.assertEqual(self.row([dict(full, env="MALI_SKIP_CASES=,,")])["verdict"], "READY")
+
     def test_partial_only_unknown_and_cancelled(self):
         import ready as R
         only = dict(self.job(self.HEAD, "pass"), only=["t_vk_draw"])
