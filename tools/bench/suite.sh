@@ -308,23 +308,33 @@ app_cmd() {
 }
 
 suite_rc=0
+app_run=0
 for wl in ${WORKLOADS//,/ }; do
    case $wl in
       gpu|gpu-heavy) class=gpu;   cmd=$(gpu_cmd) ;;
       cpu|cpu-heavy) class=cpu;   cmd=$(cpu_cmd) ;;
       app|app-heavy|$APP_NAME)
          class=app
-         if [ -n "$APP_CMD" ]; then APP_JSON=; APP_HEADLESS=0; else APP_JSON=$TMP/app.json; APP_HEADLESS=1; fi
-         cmd=$(app_cmd) ;;
+         if [ -n "$APP_CMD" ]; then APP_HEADLESS=0; else APP_HEADLESS=1; fi ;;
       *) echo "unknown workload: $wl (gpu, cpu, app)" >&2; exit 2 ;;
    esac
-   set -- $cmd
-   if [ "$class" != app ] || [ -z "$APP_CMD" ]; then
-      [ -x "$1" ] || { echo "no benchmark binary: $1 (build it first: vk/build.sh, bench/mdbench/build.sh)" >&2; exit 2; }
-   else
-      command -v "$1" >/dev/null || [ -x "$1" ] || { echo "no app binary: $1" >&2; exit 2; }
-   fi
    for rep in $(seq 1 "$REPS"); do
+      APP_JSON=
+      if [ "$class" = app ]; then
+         if [ "$APP_HEADLESS" = 1 ]; then
+            # Only the built-in mdbench writes here. A fresh path per call
+            # prevents missing output from looking like a prior measurement.
+            app_run=$((app_run + 1))
+            APP_JSON=$TMP/app-$app_run.json
+         fi
+         cmd=$(app_cmd)
+      fi
+      set -- $cmd
+      if [ "$class" != app ] || [ -z "$APP_CMD" ]; then
+         [ -x "$1" ] || { echo "no benchmark binary: $1 (build it first: vk/build.sh, bench/mdbench/build.sh)" >&2; exit 2; }
+      else
+         command -v "$1" >/dev/null || [ -x "$1" ] || { echo "no app binary: $1" >&2; exit 2; }
+      fi
       run_one "$wl" "$class" "$rep" "$@" || suite_rc=1
    done
 done
