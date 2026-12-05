@@ -3,9 +3,13 @@
 # Unpack a mali-open zip into a scratch dir and check it the way DroidDeck's importer would (LinuxVulkanDriverManager.adopt):
 # meta.json kind, library name allowlist, ELF class, "libc.so.6" string. A native (x86-64, TESTONLY) zip is additionally run through
 # the system Vulkan loader on the fake backend (v11 and v13) with t_icd and vulkaninfo.
+# For an OpenMali release pair, also check the manifest, Android ABI, packaged helper and hashes covering both halves.
 #   ./verify-zip.sh <zip> [--t-icd path]      default t_icd: ../out/native/t_icd
 set -uo pipefail
+export LC_ALL=C
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P")
+. "$P/pair-id.sh"
+. "$P/android-elf.sh"
 [ $# -ge 1 ] || { echo "usage: verify-zip.sh <zip> [--t-icd path]"; exit 2; }
 zip=$(realpath "$1"); shift
 ticd=$V/out/native/t_icd
@@ -14,27 +18,76 @@ fail=0
 ok()   { echo "ok    $*"; }
 bad()  { echo "FAIL  $*"; fail=1; }
 
+scope=$(python3 -B "$P/package_archive.py" "$zip") ||
+   { bad "ZIP member inventory"; exit 1; }
 scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 unzip -q "$zip" -d "$scratch" || { echo "FAIL  unzip"; exit 1; }
 cd "$scratch" || exit 1   # scratch dir is ours; nothing in it is executed except via explicit paths below
 
-for f in meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION SHA256SUMS; do
+if [ "$scope" = pair ]; then
+   # Only preflight-admitted fixed payload filenames take part in the manifest.
+   pair_payload=(manifest.json android/*.so android/meta.json
+      linux/LICENSE linux/NOTICE-MESA.txt linux/VERSION linux/icd.json linux/libvulkan_panfrost.so linux/meta.json)
+   sha256sum "${pair_payload[@]}" | cmp -s - SHA256SUMS ||
+      { bad "pair SHA256SUMS"; exit 1; }
+   ok "pair SHA256SUMS"
+   jq -e '(.tag | type == "string" and length <= 64 and test("^PanVK-MaliOpen-[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")) and
+      .package == "PanVK-MaliOpen" and (.version | type == "string" and length > 0) and
+      .drivers.android.path == "android" and .drivers.linux.path == "linux"' manifest.json >/dev/null ||
+      { bad "pair manifest"; exit "$fail"; }
+   ok "pair manifest"
+   pair_tag=$(jq -er .tag manifest.json) && openmali_pair_tag_matches . "$pair_tag" ||
+      { bad "pair tag does not match package identity"; exit "$fail"; }
+   ok "pair tag matches package identity"
+   jq -e '.libraryName == "libvulkan_panfrost.so" and
+      (.kind != "linux-vulkan-icd" and .kind != "wayland-game-driver")' android/meta.json >/dev/null &&
+      ok "Android metadata" || bad "Android metadata"
+   android_info=$(read_android_aarch64_elf android/libvulkan_panfrost.so driver) ||
+      { bad "Android driver failed AArch64 ELF/dependency checks"; exit 1; }
+   ok "Android driver AArch64 ELF/dependency metadata"
+   if android_elf_needs_helper "$android_info" && [ ! -f android/libdrm_full.so ]; then
+      bad "missing Android dependency libdrm_full.so"
+      exit 1
+   fi
+   if [ -f android/libdrm_full.so ]; then
+      read_android_aarch64_elf android/libdrm_full.so helper >/dev/null ||
+         { bad "Android libdrm_full.so failed AArch64 ELF/dependency checks"; exit 1; }
+      ok "Android libdrm_full.so AArch64 ELF/dependency metadata"
+   fi
+   cd linux || exit 1
+else
+   flat_payload=(LICENSE NEEDED.txt NOTICE-MESA.txt README.txt VERSION icd.json libvulkan_panfrost.so meta.json)
+   sha256sum "${flat_payload[@]}" | cmp -s - SHA256SUMS ||
+      { bad "flat SHA256SUMS"; exit 1; }
+   ok "flat SHA256SUMS"
+fi
+
+for f in meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION; do
    [ -f "$f" ] && ok "has $f" || bad "missing $f"
 done
-sha256sum -c --quiet SHA256SUMS 2>/dev/null && ok "SHA256SUMS" || bad "SHA256SUMS"
 
-kind=$(jq -r .kind meta.json 2>/dev/null); lib=$(jq -r .libraryName meta.json 2>/dev/null)
-[ "$kind" = linux-vulkan-icd ] && ok "meta kind=$kind" || bad "meta kind=$kind"
-[ "$lib" = libvulkan_panfrost.so ] && [ -f "$lib" ] && ok "meta libraryName=$lib present" || bad "libraryName=$lib"
+lib=libvulkan_panfrost.so
+elf=$(readelf -W -h "$lib" 2>/dev/null) || { bad "cannot read packaged Linux ELF"; exit 1; }
+grep -Eq 'Class:[[:space:]]+ELF64$' <<<"$elf" &&
+   grep -Eq 'Data:.*little endian$' <<<"$elf" &&
+   grep -Eq 'Type:[[:space:]]+DYN([[:space:]]|$)' <<<"$elf" ||
+   { bad "packaged Linux ELF must be 64-bit, little-endian and shared"; exit 1; }
+mach=$(awk -F: '/Machine/{sub(/^ +/,"",$2);print $2}' <<<"$elf")
+case $mach in
+   "Advanced Micro Devices X86-64") machine=x86_64 ;;
+   AArch64) machine=aarch64 ;;
+   *) bad "unsupported packaged Linux ELF machine: $mach"; exit 1 ;;
+esac
+pkg=$(jq -ers -L "$P" --arg scope "$scope" --arg machine "$machine" '
+   include "linux-package-schema";
+   openmali_linux_package($scope; $machine) | [.variant, (.testOnly | tostring)] | @tsv
+' meta.json) || { bad "Linux variant/architecture/testOnly metadata"; exit 1; }
+IFS=$'\t' read -r variant testonly <<<"$pkg"
+ok "Linux $variant, machine $machine, testOnly $testonly"
 jq -e '.name and .driverVersion and .minGlibc' meta.json >/dev/null && ok "meta name/driverVersion/minGlibc" || bad "meta fields"
 jq -r '.ICD.library_path' icd.json | grep -q '^\./libvulkan_panfrost.so$' && ok "icd.json relative library_path" || bad "icd.json library_path"
 
-testonly=$(jq -r .testOnly meta.json)
-arch=$(jq -r .arch meta.json)
-mach=$(readelf -h "$lib" | awk -F: '/Machine/{gsub(/^ +/,"",$2);print $2}')
-echo "# machine: $mach  arch(meta): $arch  testOnly: $testonly"
 if [ "$testonly" = false ]; then
-   case $mach in AArch64*) ok "aarch64 ELF (importer isAarch64Elf)";; *) bad "not AArch64: $mach";; esac
    grep -aq 'libc.so.6' "$lib" && ok "contains libc.so.6 (importer isGlibc)" || bad "no libc.so.6 string"
 fi
 # WSI: ANGLE's VerifyExtensionsPresent needs VK_EXT_headless_surface (with the headless platform's vkCreateHeadlessSurfaceEXT compiled in)
@@ -49,7 +102,6 @@ echo "# NEEDED: $(readelf -d "$lib" | grep -o 'Shared library: \[[^]]*\]' | sed 
 echo "# highest GLIBC: $(readelf -V "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)  (meta minGlibc: $(jq -r .minGlibc meta.json))"
 # WSI variant: the X11 surface names are what Steam's CEF/ANGLE client asks for through the loader (VK_KHR_xlib/xcb_surface). A Wayland-only
 # library in that slot is the failure this check exists for, so a wsi zip must carry both names and the libxcb NEEDED entry.
-variant=$(jq -r .variant meta.json)
 case $variant in
    *-wsi)
       for n in VK_KHR_surface VK_KHR_xcb_surface VK_KHR_xlib_surface VK_KHR_wayland_surface; do
@@ -63,7 +115,8 @@ case $variant in
       ;;
 esac
 
-if [ "$testonly" = true ] && [ "$mach" = "Advanced Micro Devices X86-64" -o "$arch" = x86_64 ]; then
+if [ "$testonly" = true ]; then
+   [ "$fail" -eq 0 ] || { echo "FAILED: not loading an unverified native package"; exit "$fail"; }
    [ -x "$ticd" ] || { bad "t_icd not found at $ticd (run ../build.sh)"; exit 1; }
    env_base="VK_DRIVER_FILES=$scratch/icd.json VK_ICD_FILENAMES=$scratch/icd.json VK_LOADER_LAYERS_DISABLE=~all~ MALI_BACKEND=fake"
    for g in "v11 Mali-G615" "v13 Mali-G925"; do
