@@ -12,7 +12,9 @@
  * Loader client: dlopens libvulkan.so.1 unless --loader is given, so the ICD is whichever
  * VK_ICD_FILENAMES/VK_DRIVER_FILES selects (the guest ICD the lanes deploy).
  */
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
