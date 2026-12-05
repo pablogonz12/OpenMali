@@ -65,13 +65,13 @@ static void test_pipeline_passes(void)
    O.scene = SC_MEGA;
    O.mega_skip = 0;
    create_graphics_pipelines();
-   assert(pipeline_count == 9);
-   for (unsigned i = 0; i < 7; i++) assert(created_for[i] == rp_scene);
-   assert(created_for[7] == rp_shadow && created_for[8] == rp);
+   assert(pipeline_count == 12);
+   for (unsigned i = 0; i < 10; i++) assert(created_for[i] == rp_scene);
+   assert(created_for[10] == rp_shadow && created_for[11] == rp);
    pipeline_count = 0;
    O.scene = SC_CUBE;
    create_graphics_pipelines();
-   assert(pipeline_count == 7);
+   assert(pipeline_count == 10);
    for (unsigned i = 0; i < pipeline_count; i++) assert(created_for[i] == rp);
 }
 
