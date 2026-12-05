@@ -148,6 +148,7 @@ elif op == "shell":
                 "truncated": '{"pass":true',
                 "skipped": '{"test":"triangle","skipped":"feature not advertised","ok":true}\n{"pass":true}\n',
                 "failed": '{"pass":false}\n'}
+        logs["compute"] = '{"test":"saxpy","groups":2,"ok":true}\n{"pass":true}\n'
         mode = os.environ.get("FAKE_ADB_SMOKE_LOG", "")
         if mode != "missing":
             open(P(d) + "/" + n + ".log", "w").write(logs.get(mode, '{"pass":true}\n{"pass":true}\n'))
@@ -162,7 +163,7 @@ elif op == "shell":
 
 
 class ValguestEvidence(unittest.TestCase):
-    def guest(self, mode):
+    def guest_rows(self, mode, only="triangle,rot"):
         # Exercise the actual guest harness with only its two fixed directories
         # redirected to a private fixture. No driver, device, ADB or network.
         from pathlib import Path
@@ -176,10 +177,11 @@ class ValguestEvidence(unittest.TestCase):
             source.mkdir()
             for name, value in (("val_libvulkan_mali.so", ""), ("val_stub.spv", ""),
                                 ("val_loop.txt", "1"), ("val_env.txt", ""),
-                                ("val_only.txt", "triangle,rot")):
+                                ("val_only.txt", only)):
                 (source / name).write_text(value)
             fake = r'''#!/bin/sh
 case "$*" in
+  *"--only saxpy") [ "$EVIDENCE_MODE" = compute ] && printf '%s\n' '{"test":"saxpy","groups":2,"ok":true}' ;;
   *"--only rot") case "$EVIDENCE_MODE" in
       truncated) printf '%s\n' '{"pass":true'; exit 0 ;;
       empty) exit 0 ;;
@@ -195,8 +197,19 @@ printf '%s\n' '{"pass":true}'
                                  input=script, capture_output=True, text=True, timeout=10,
                                  env={"PATH": os.defpath, "EVIDENCE_MODE": mode})
             self.assertEqual(run.returncode, 0, run.stderr)
-            rows = [json.loads(line) for line in run.stdout.splitlines()]
-            return next(row for row in rows if row.get("test") == "summary")
+            return [json.loads(line) for line in run.stdout.splitlines()]
+
+    def guest(self, mode):
+        return next(r for r in self.guest_rows(mode) if r.get("test") == "summary")
+
+    def test_guest_routes_compute_and_meta_separately(self):
+        for only, expected in (("buf", ["t_vk_meta"]), ("saxpy", ["t_vk_compute"]),
+                               ("saxpy,buf", ["t_vk_compute", "t_vk_meta"])):
+            with self.subTest(only=only):
+                rows = self.guest_rows("compute", only)
+                self.assertEqual([r["test"] for r in rows if "rc" in r], expected)
+                self.assertIs(rows[-1]["ok"], True)
+        self.assertIs(self.guest_rows("no-compute-row", "saxpy")[-1]["ok"], False)
 
     def test_guest_requires_a_terminal_result_from_each_selected_case(self):
         for mode in ("truncated", "empty", "earlier"):
@@ -371,6 +384,18 @@ class ShellRoute(unittest.TestCase):
         self.assertIn('"test":"t_vk_draw","rc":0,"fail_lines":0,"pass_lines":2', o)
         rc, o = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_CORRUPT": "1"})
         self.assertEqual(rc, 77)
+
+    def test_smoke_routes_compute_and_meta_separately(self):
+        for only, expected in (("buf", ["t_vk_meta"]), ("saxpy", ["t_vk_compute"]),
+                               ("saxpy,buf", ["t_vk_compute", "t_vk_meta"])):
+            with self.subTest(only=only):
+                rc, out = self.run_sr("smoke", "a64-bionic", ["--only", only], {"FAKE_ADB_SMOKE_LOG": "compute"})
+                rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+                self.assertEqual(rc, 0, out)
+                self.assertEqual([r["test"] for r in rows if "rc" in r], expected)
+                self.assertIs(rows[-1]["ok"], True)
+        rc, out = self.run_sr("smoke", "a64-bionic", ["--only", "saxpy"])
+        self.assertIn('"test":"summary","ok":false', out)
 
     def test_smoke_missing_log_is_transport_failure(self):
         rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": "missing"})
