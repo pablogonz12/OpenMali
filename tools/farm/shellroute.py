@@ -16,6 +16,7 @@ import gate  # noqa: E402
 G = "/data/local/tmp/g"                    # staged once (DEVICE-<phone>.md): sysroot libs, ld.so, shim, deqp-vk, vulkan/ data
 V = "/data/local/tmp/farm"                 # per-run smoke dirs
 ONLY_DRAW = "many_draws share triangle two depth rot idx16 idx32 scissor viewport multivp clearatt ring pushfs ubo descupd texture".split()
+ONLY_COMPUTE = "dyn shared32 saxpy saxpy_ind atomic atomic256 atomic_ind scan".split()  # batch is a compile benchmark, not a smoke dispatch
 ONLY_META = "buf fill img copyimg blit clearc cleard resolve event ts".split()
 ONLY_FEAT = ["storfmt_nf", "ycbcr", "spec", "linerast", "divisor"]               # t_vk_feat cases of the smoke set (Steam-session features); linerast/divisor: pixel tests of the line-rasterization and vertex-divisor patches (skip until advertised); same list as FEAT in vk/tests/valguest.sh
 PASSLIKE = {"Pass", "QualityWarning", "CompatibilityWarning"}
@@ -511,6 +512,7 @@ def smoke(a):
     except OSError:
         feat_bin = b""
     feat = [c for c in ONLY_FEAT if c.encode() + b"\0" in feat_bin]
+    by_binary = {"t_vk_draw": ONLY_DRAW, "t_vk_compute": ONLY_COMPUTE, "t_vk_meta": ONLY_META, "t_vk_feat": feat}
     for n, extra in (("t_vk_draw", f"--loop {a.loop}"), ("t_vk_compute", "--loop 5"), ("t_vk_meta", ""), ("t_vk_feat", "")):
         if not a.only:
             if n == "t_vk_feat":
@@ -521,7 +523,7 @@ def smoke(a):
                 runs.append((n, "--only many_draws", "many_draws"))   # 3k/10k/50k draws in one frame (arena overflow, was DEVICE_LOST)
             continue
         for c in a.only.split(","):                                  # --only: one run per case this binary knows, binaries without a match are skipped
-            if c in (ONLY_DRAW if n == "t_vk_draw" else feat if n == "t_vk_feat" else ONLY_META):
+            if c in by_binary[n]:
                 runs.append((n, f"{extra} --only {c}", c))
     for run_index, (n, extra, oc) in enumerate(runs):
         if gated(a.lock):
@@ -558,6 +560,8 @@ def smoke(a):
         # Every t_vk_* binary emits a final {"pass":true|false}, including completed feature-gated skips.
         # Count complete JSON records, not a substring that also appears in a truncated log.
         passes, terminal = [], None
+        selected_compute = n == "t_vk_compute" and bool(oc)
+        seen_compute = False
         for line in log.splitlines():
             if not line.strip():
                 continue
@@ -566,10 +570,14 @@ def smoke(a):
                 rec = json.loads(line)
             except ValueError:
                 continue
+            if selected_compute and isinstance(rec, dict) and rec.get("test") == oc and rec.get("ok") is True:
+                seen_compute = True
             if isinstance(rec, dict) and "pass" in rec:
                 passes.append(rec["pass"])
                 if set(rec) == {"pass"}:
                     terminal = rec["pass"]
+        if selected_compute and not seen_compute:
+            fl.append("no result for requested compute case " + oc)
         pass_lines = sum(p is True for p in passes)
         for x in log.splitlines()[-200:]:                            # kept by farmd (farm log)
             print(json.dumps({"log": n + (":" + oc if oc else ""), "line": x[:400]}), flush=True)

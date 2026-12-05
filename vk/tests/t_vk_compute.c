@@ -30,7 +30,15 @@ static unsigned g_groups;   /* --groups N overrides the atomic/scan group count 
 static const char *g_only, *g_spv = "shader";
 
 
-#define CASE_ON(n) (!g_only || !strcmp(g_only, n))
+static int only_matched;
+static int
+case_on(const char *name)
+{
+   if (!g_only) return 1;
+   if (strcmp(g_only, name)) return 0;
+   only_matched = 1;
+   return 1;
+}
 #define CHECK(c, ...)                                                                              \
    do {                                                                                            \
       if (!(c)) {                                                                                  \
@@ -492,20 +500,25 @@ main(int argc, char **argv)
    GetDeviceQueue(dev, 0, 0, &queue);
 
    int ok = 1;
-   if (CASE_ON("dyn")) ok &= run_dyn();
-   if (g_only && CASE_ON("shared32")) ok &= run_case("shared32", K_WLS, "shared32.comp.spv", 128, 4, 0);
-   if (ok && g_only && !strcmp(g_only, "batch")) ok &= run_batch();
-   if (ok && CASE_ON("saxpy")) ok &= run_case("saxpy", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 0);
-   if (ok && CASE_ON("saxpy_ind")) ok &= run_case("saxpy_ind", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 1);
-   if (ok && CASE_ON("atomic")) ok &= run_case("atomic", K_ATOMIC, "atomic.comp.spv", 64, 100, 0);
-   if (ok && CASE_ON("atomic256")) ok &= run_case("atomic256", K_ATOMIC, "atomic256.comp.spv", 256, 37, 0);
-   if (ok && CASE_ON("atomic_ind")) ok &= run_case("atomic_ind", K_ATOMIC, "atomic.comp.spv", 64, 100, 1);
-   if (ok && CASE_ON("scan")) ok &= run_case("scan", K_SCAN, "scan.comp.spv", 256, 64, 0);
+   if (case_on("dyn")) ok &= run_dyn();
+   if (g_only && case_on("shared32")) ok &= run_case("shared32", K_WLS, "shared32.comp.spv", 128, 4, 0);
+   if (ok && g_only && case_on("batch")) ok &= run_batch();
+   if (ok && case_on("saxpy")) ok &= run_case("saxpy", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 0);
+   if (ok && case_on("saxpy_ind")) ok &= run_case("saxpy_ind", K_SAXPY, "saxpy.comp.spv", 64, (100000 + 63) / 64, 1);
+   if (ok && case_on("atomic")) ok &= run_case("atomic", K_ATOMIC, "atomic.comp.spv", 64, 100, 0);
+   if (ok && case_on("atomic256")) ok &= run_case("atomic256", K_ATOMIC, "atomic256.comp.spv", 256, 37, 0);
+   if (ok && case_on("atomic_ind")) ok &= run_case("atomic_ind", K_ATOMIC, "atomic.comp.spv", 64, 100, 1);
+   if (ok && case_on("scan")) ok &= run_case("scan", K_SCAN, "scan.comp.spv", 256, 64, 0);
 
    DeviceWaitIdle(dev);
    DestroyDevice(dev, NULL);
    DestroyInstance(inst, NULL);
    dlclose(lib);
+   if (g_only && !only_matched) {
+      fprintf(stderr, "unknown --only compute case: %s\n", g_only);
+      puts("{\"pass\":false}");
+      return 2;
+   }
    printf("{\"pass\":%s}\n", (ok && !g_fail) ? "true" : "false");
    return (ok && !g_fail) ? 0 : 1;
 }
