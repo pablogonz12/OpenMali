@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -81,6 +82,7 @@ struct mali_kdev {
    pthread_mutex_t wait_lock;   /* models kbase's notification-read lock: a blocking fence wait holds it for <= 20 ms slices */
    unsigned long cs_submits, cs_instr;
    uint64_t next_va;
+   uint64_t va_limit;           /* exclusive, when disjoint VA testing is enabled */
    bool lost;
    /* Offline checking (MALI_FAKE_DUMP=path|-): BO registry + decoded-stream dump, see tests/golden.py */
    struct fake_bo *bos;
@@ -116,7 +118,7 @@ struct fake_bo {
    uint64_t *phash;           /* per 4 KiB page FNV-1a of what was last dumped */
 };
 
-static unsigned g_fake_ndev;
+static atomic_uint_fast64_t g_fake_ndev;
 static FILE *g_dump_file;
 
 static FILE *
@@ -234,6 +236,12 @@ dump_kick(struct mali_kdev *k, const uint64_t *cs, unsigned n)
 static int
 fake_device_create(const struct mali_gpu_info *gpu, struct mali_kdev **out)
 {
+   const uint64_t base = 0x5f00000000ull, window = 1ull << 32;
+   const bool disjoint = getenv("MALI_FAKE_DISJOINT_VA") != NULL;
+   uint64_t id = atomic_fetch_add_explicit(&g_fake_ndev, 1, memory_order_relaxed);
+   if (disjoint && id >= (UINT64_MAX - base) / window)
+      return -ENOMEM;
+
    struct mali_kdev *k = calloc(1, sizeof(*k));
    if (!k)
       return -ENOMEM;
@@ -247,8 +255,15 @@ fake_device_create(const struct mali_gpu_info *gpu, struct mali_kdev **out)
    const char *f = getenv("MALI_FAULT_INJECT"), *sl = getenv("MALI_FAKE_SLOW_US");
    k->fault_at = f ? strtoul(f, NULL, 10) : 0;
    k->slow_us = sl ? (unsigned)strtoul(sl, NULL, 10) : 0;
-   k->next_va = 0x5f00000000ull;
-   k->id = g_fake_ndev++;
+   k->id = id;
+   /* Opt-in for ownership tests: leave the default addresses (and goldens)
+    * unchanged. Give each context a 4 GiB window so cross-context references
+    * cannot accidentally resolve to an identically numbered local BO. */
+   k->next_va = base;
+   if (disjoint) {
+      k->next_va += id * window;
+      k->va_limit = k->next_va + window;
+   }
    *out = k;
    return 0;
 }
@@ -287,11 +302,19 @@ fake_map(struct mali_kdev *k, int fd, size_t size, uint32_t flags, struct mali_b
       return -errno;
    pthread_mutex_lock(&k->lock);
    uint64_t va = k->next_va;
+   if (k->va_limit && (size > k->va_limit - va || k->va_limit - va - size < 4096)) {
+      pthread_mutex_unlock(&k->lock);
+      munmap(p, size);
+      return -ENOMEM;
+   }
    k->next_va += size + 4096;
    pthread_mutex_unlock(&k->lock);
    *out = (struct mali_bo){.gpu_va = va, .cpu = p, .size = size, .flags = flags, .dmabuf_fd = fd};
    pthread_mutex_lock(&k->lock);
    reg_bo(k, va, size, flags, 0, p);
+   if (k->va_limit && (flags & (MALI_BO_EXEC | MALI_BO_COH)))
+      fprintf(stderr, "mali-fake: %s BO dev%u va=0x%llx\n",
+              flags & MALI_BO_EXEC ? "EXEC" : "COH", k->id, (unsigned long long)va);
    pthread_mutex_unlock(&k->lock);
    return 0;
 }
@@ -306,6 +329,8 @@ fake_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo *
       fprintf(stderr, "mali-fake RULE VIOLATION: bo_alloc(size %zu, flags 0x%x): %s\n", size, flags, rule);
       return -EINVAL;
    }
+   if (size > SIZE_MAX - 4095)
+      return -ENOMEM;
    size = (size + 4095) & ~(size_t)4095;
    if (size > (1ull << 32))
       return -ENOMEM;
@@ -332,6 +357,8 @@ fake_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo *
 static int
 fake_bo_import(struct mali_kdev *k, int fd, size_t size, uint32_t flags, struct mali_bo *out)
 {
+   if (size > SIZE_MAX - 4095)
+      return -ENOMEM;
    size = (size + 4095) & ~(size_t)4095;
    struct stat st;
    if (fstat(fd, &st) || (size_t)st.st_size < size)
@@ -356,9 +383,16 @@ static void
 fake_bo_free(struct mali_kdev *k, struct mali_bo *bo)
 {
    pthread_mutex_lock(&k->lock);
+   bool found = false;
    for (unsigned i = 0; i < k->nbos; i++)
-      if (k->bos[i].live && k->bos[i].kind == 0 && k->bos[i].va == bo->gpu_va)
+      if (k->bos[i].live && k->bos[i].kind == 0 && k->bos[i].va == bo->gpu_va) {
          k->bos[i].live = false;
+         found = true;
+         break;
+      }
+   if (k->va_limit && (bo->flags & (MALI_BO_EXEC | MALI_BO_COH)))
+      fprintf(stderr, "mali-fake: %s dev%u va=0x%llx\n",
+              found ? "free" : "invalid free", k->id, (unsigned long long)bo->gpu_va);
    pthread_mutex_unlock(&k->lock);
    if (bo->cpu)
       munmap(bo->cpu, bo->size);
@@ -572,6 +606,8 @@ fake_submit_signal(struct mali_kdev *k, int *fence_fd)
       }
    }
    *fence_fd = fd;
+   if (k->va_limit)
+      fprintf(stderr, "mali-fake: fence dev%u\n", k->id);
    return 0;
 }
 
@@ -618,6 +654,8 @@ fake_submit_cs(struct mali_kdev *k, const uint64_t *cs, unsigned n)
    bool lost = k->lost;
    k->cs_submits++;
    k->cs_instr += n;
+   if (k->va_limit)
+      fprintf(stderr, "mali-fake: command stream dev%u\n", k->id);
    dump_kick(k, cs, n);
    pthread_mutex_unlock(&k->lock);
    return lost ? -EIO : 0;

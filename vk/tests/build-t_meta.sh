@@ -29,6 +29,9 @@ eval "$CC $W -c $V/tests/t_meta.c -o $OUT/t_meta.o" &
 eval "$CC -w -I$D/libkbase/include -c $D/libkbase/src/draw.c -o $OUT/kb_draw.o" &
 wait
 # shellcheck disable=SC2086
-c++ -o "$OUT/t_meta" "$OUT/t_meta.o" "$OUT/mali_compile.o" "$OUT/mali_descriptor.o" "$OUT/mali_descriptor_lower.o" "$OUT/mali_pipeline_layout.o" "$OUT/mali_meta.o" "$OUT/mali_bc.o" "$OUT/kb_draw.o" -Wl,--start-group $LIBS -Wl,--end-group $SYS
+c++ -o "$OUT/t_meta" "$OUT/t_meta.o" "$OUT/mali_compile.o" "$OUT/mali_descriptor.o" "$OUT/mali_descriptor_lower.o" "$OUT/mali_pipeline_layout.o" "$OUT/mali_meta.o" "$OUT/mali_bc.o" "$OUT/kb_draw.o" -Wl,--wrap=pthread_join -Wl,--start-group $LIBS -Wl,--end-group $SYS
 cd "$D/.."
 timeout -k 5 120 "$OUT/t_meta" "$@"
+# Isolated test process: force the real prewarm worker even when the caller
+# disabled prewarm, and never affect the environment of the original tests.
+timeout -k 5 120 env MALI_META_PREWARM=1 "$OUT/t_meta" --prewarm-owner-join
