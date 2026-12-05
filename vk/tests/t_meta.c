@@ -5,6 +5,7 @@
 #include "../src/mali_compile.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,156 @@ static void t_context_isolation(void)
 out:
    mali_meta_ctx_destroy(ca);
    mali_meta_ctx_destroy(cb);
+}
+
+/* Observed only on the test destroyer thread. The production context is
+ * opaque; the first upload identifies its actual prewarm thread. */
+struct join_fixture {
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   pthread_t owner;
+   struct mali_meta_ctx *victim;
+   bool entered, release, join_entered, join_done, destroy_done;
+   unsigned uploads;
+};
+static _Thread_local struct join_fixture *watch_join;
+
+int __real_pthread_join(pthread_t thread, void **ret);
+int __wrap_pthread_join(pthread_t thread, void **ret);
+int
+__wrap_pthread_join(pthread_t thread, void **ret)
+{
+   struct join_fixture *f = watch_join;
+   bool target = false;
+   if (f) {
+      pthread_mutex_lock(&f->lock);
+      target = f->entered && pthread_equal(thread, f->owner);
+      if (target) {
+         f->join_entered = true;
+         pthread_cond_broadcast(&f->cv);
+      }
+      pthread_mutex_unlock(&f->lock);
+   }
+   int rc = __real_pthread_join(thread, ret);
+   if (target) {
+      pthread_mutex_lock(&f->lock);
+      f->join_done = rc == 0;
+      pthread_cond_broadcast(&f->cv);
+      pthread_mutex_unlock(&f->lock);
+   }
+   return rc;
+}
+
+static int
+blocked_upload(void *u, const uint8_t *bin, uint32_t size, uint64_t *va)
+{
+   struct join_fixture *f = u;
+   pthread_mutex_lock(&f->lock);
+   unsigned i = f->uploads++;
+   if (!i) {
+      f->owner = pthread_self();
+      f->entered = true;
+      pthread_cond_broadcast(&f->cv);
+      while (!f->release)
+         pthread_cond_wait(&f->cv, &f->lock);
+   }
+   *va = 0x1000 + (uint64_t)i * 4096;
+   pthread_mutex_unlock(&f->lock);
+   return 0;
+}
+
+static void *
+destroy_prewarming_ctx(void *arg)
+{
+   struct join_fixture *f = arg;
+   watch_join = f;
+   mali_meta_ctx_destroy(f->victim);
+   watch_join = NULL;
+   pthread_mutex_lock(&f->lock);
+   f->destroy_done = true;
+   pthread_cond_broadcast(&f->cv);
+   pthread_mutex_unlock(&f->lock);
+   return NULL;
+}
+
+static bool
+wait_join_event(struct join_fixture *f, const bool *event)
+{
+   struct timespec deadline;
+   if (clock_gettime(CLOCK_MONOTONIC, &deadline))
+      return false;
+   deadline.tv_sec += 15;
+   pthread_mutex_lock(&f->lock);
+   while (!*event && !f->destroy_done) {
+      if (pthread_cond_timedwait(&f->cv, &f->lock, &deadline))
+         break;
+   }
+   bool seen = *event;
+   pthread_mutex_unlock(&f->lock);
+   return seen;
+}
+
+static _Noreturn void
+join_fixture_fail(const char *why)
+{
+   /* If teardown was wrong, waking the parked compiler could access a
+    * context already freed. This test runs in a dedicated child process. */
+   fprintf(stderr, "prewarm owner join: FAIL: %s\n", why);
+   _Exit(1);
+}
+
+static int
+t_prewarm_owner_join(void)
+{
+   struct join_fixture f = {0};
+   pthread_condattr_t attr;
+   if (pthread_mutex_init(&f.lock, NULL) || pthread_condattr_init(&attr) ||
+       pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) || pthread_cond_init(&f.cv, &attr))
+      join_fixture_fail("cannot initialize condition gate");
+   pthread_condattr_destroy(&attr);
+   struct mali_meta_dev a = { &f, 11, d_alloc, d_free, blocked_upload };
+   struct mali_meta_dev b = { (void *)(uintptr_t)0x7000, 11, d_alloc, d_free, tagged_up };
+   f.victim = mali_meta_ctx_create(&a);
+   struct mali_meta_ctx *survivor = mali_meta_ctx_create(&b);
+   if (!f.victim || !survivor)
+      join_fixture_fail("cannot create both metadata contexts");
+
+   mali_meta_prewarm(f.victim);
+   if (!wait_join_event(&f, &f.entered))
+      join_fixture_fail("victim compiler never entered its first upload");
+   pthread_t destroyer;
+   if (pthread_create(&destroyer, NULL, destroy_prewarming_ctx, &f))
+      join_fixture_fail("cannot start victim teardown");
+   if (!wait_join_event(&f, &f.join_entered))
+      join_fixture_fail("teardown did not join the victim compiler");
+
+   pthread_mutex_lock(&f.lock);
+   bool early = f.join_done || f.destroy_done || f.release;
+   pthread_mutex_unlock(&f.lock);
+   if (early)
+      join_fixture_fail("teardown finished before its blocked upload was released");
+   const struct mali_compiled *before = NULL, *after = NULL;
+   uint64_t va = 0;
+   if (mali_meta_shader_get(survivor, MALI_META_COPY, &before, &va) || !before || va != 0x7000)
+      join_fixture_fail("survivor could not compile independently during peer teardown");
+
+   pthread_mutex_lock(&f.lock);
+   f.release = true;
+   pthread_cond_broadcast(&f.cv);
+   pthread_mutex_unlock(&f.lock);
+   if (pthread_join(destroyer, NULL))
+      join_fixture_fail("cannot join victim teardown");
+   if (!f.join_done || !f.destroy_done || f.uploads != MALI_META_QCOPY + 1)
+      join_fixture_fail("victim teardown did not join the completed prewarm worker");
+   va = 0;
+   if (mali_meta_shader_get(survivor, MALI_META_COPY, &after, &va) || before != after || va != 0x7000)
+      join_fixture_fail("victim teardown disturbed the survivor shader cache");
+
+   mali_meta_ctx_destroy(survivor);
+   pthread_cond_destroy(&f.cv);
+   pthread_mutex_destroy(&f.lock);
+   puts("prewarm owner join: OK");
+   return 0;
 }
 
 static struct mali_meta_surf S(void *p, uint64_t size, uint64_t off, uint32_t row, uint32_t slice)
@@ -400,6 +551,8 @@ static void t_qcopy(void)
 
 int main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--prewarm-owner-join"))
+      return t_prewarm_owner_join();
    struct timespec t0, t1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
    g_verbose = argc > 1 && !strcmp(argv[1], "-v");
