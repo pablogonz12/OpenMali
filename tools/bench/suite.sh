@@ -184,12 +184,6 @@ PY
       if [ "$class" = app ] && [ "${APP_HEADLESS:-0}" != 1 ]; then present=unknown; else present=none; fi
    fi
    [ -n "${seconds:-}" ] && window_s=$seconds
-   # A missing duration is derived from the measured interval the fps refers to, never left empty: window_s and
-   # frames/fps must describe the same measurement.
-   if [ -z "$window_s" ] && [ -n "${frames:-}" ] && [ -n "${render_fps:-}" ]; then
-      window_s=$(python3 -c 'import sys; f=float(sys.argv[1]); r=float(sys.argv[2]); print("%.3f" % (f/r) if r > 0 and f > 0 else "")' "$frames" "$render_fps")
-   fi
-   [ -n "$window_s" ] || window_s=$(kv seconds)
    [ -n "$resolution" ] || resolution=$(kv resolution)
 
    local gpu_busy=null temp_bs=null temp_as=null
@@ -205,15 +199,8 @@ PY
          'BEGIN { printf "%.1f", (i1-i0)*100.0/(t1-t0) }')
    fi
 
-   local headroom=null
-   case ${PANEL_HZ:-} in
-      ''|*[!0-9.]*) ;;
-      *) [ -n "$render_fps" ] && headroom=$(awk -v f="$render_fps" -v h="$PANEL_HZ" 'BEGIN { if (h+0 > 0) printf "%.3f", f/h }') ;;
-   esac
-
    local valid=true reason=
    if [ $rc -ne 0 ]; then valid=false; reason="exit-$rc"; fi
-   if [ -z "$render_fps" ]; then valid=false; reason=${reason:-no-render-fps}; fi
    if [ "$present" != none ] && [ "$present" != unknown ] && [ "${BENCH_ALLOW_PRESENTED:-0}" != 1 ]; then
       valid=false; reason=${reason:-presentation-path}
    fi
@@ -224,22 +211,53 @@ PY
    KV_SCHEMA=mali-bench/1 KV_HOST="$(host_name)" KV_WORKLOAD="$wl" KV_CLASS="$class" \
    KV_REP="$rep" KV_FPS="$render_fps" KV_FRAMES="$frames" KV_WINDOW="$window_s" \
    KV_IDLE="$idle" KV_GBUSY="$gpu_busy" KV_TB="$temp_bs" KV_TA="$temp_as" \
-   KV_PANEL="${PANEL_HZ:-}" KV_HEADROOM="$headroom" KV_RES="$resolution" KV_SAMPLES="$samples" \
+   KV_PANEL="${PANEL_HZ:-}" KV_RES="$resolution" KV_SAMPLES="$samples" \
    KV_DRAWS="$draws" KV_CPUMS="$cpu_ms" KV_BOUND="$bound" KV_DISPLAYED="$displayed" \
    KV_PRESENT="$present" KV_ICD="$icd_now" KV_DRIVER="${BENCH_DRIVER:-unknown}" \
-   KV_VALID="$valid" KV_REASON="$reason" KV_CMD="$*" \
+   KV_VALID="$valid" KV_REASON="$reason" KV_CMD="$*" KV_JSON_ONLY="$JSON_ONLY" \
    python3 - "$OUT" <<'PY' || return 1
-import json, os, sys
+import json, math, os, sys
 out = sys.argv[1]
 e = os.environ
+
 def num(k, cast=float):
-    v = e.get(k, "")
-    if v in ("", "null", "n/a"):
+    try:
+        value = cast(e.get(k, ""))
+    except (ValueError, OverflowError):
+        return None
+    return value if cast is int or math.isfinite(value) else None
+
+def positive(value):
+    return value if value is not None and value > 0 else None
+
+def ratio(numerator, denominator):
+    if numerator is None or denominator is None:
         return None
     try:
-        return cast(v)
-    except Exception:
+        result = numerator / denominator
+    except OverflowError:
         return None
+    return result if math.isfinite(result) else None
+
+fps = positive(num("KV_FPS"))
+frames = positive(num("KV_FRAMES", int))
+window = positive(num("KV_WINDOW"))
+if not e["KV_WINDOW"]:
+    inferred = positive(ratio(frames, fps))
+    # Preserve the old fallback when a producer omits duration; never replace
+    # a supplied invalid value, or round a real positive interval down to zero.
+    window = (round(inferred, 3) or inferred) if inferred is not None else None
+
+numeric_reason = None
+if fps is None:
+    numeric_reason = "no-render-fps" if not e["KV_FPS"] else "invalid-render-fps"
+elif frames is None:
+    numeric_reason = "invalid-frame-count"
+elif window is None:
+    numeric_reason = "invalid-measurement-window"
+
+panel = positive(num("KV_PANEL"))
+headroom = ratio(fps, panel)
 row = {
     "schema": e["KV_SCHEMA"],
     "ts": __import__("datetime").datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -248,15 +266,15 @@ row = {
     "workload_class": e["KV_CLASS"],
     "rep": int(e["KV_REP"]),
     "metric": "render_fps",
-    "render_fps": num("KV_FPS"),
-    "frames": num("KV_FRAMES", int),
-    "window_s": num("KV_WINDOW"),
+    "render_fps": fps,
+    "frames": frames,
+    "window_s": window,
     "cpu_idle_pct": num("KV_IDLE"),
     "gpu_busy_pct": None if e.get("KV_GBUSY") == "null" else num("KV_GBUSY"),
     "temp_before_c": None if e.get("KV_TB") == "null" else num("KV_TB"),
     "temp_after_c": None if e.get("KV_TA") == "null" else num("KV_TA"),
-    "panel_hz": num("KV_PANEL"),
-    "headroom": num("KV_HEADROOM"),
+    "panel_hz": panel,
+    "headroom": round(headroom, 3) if headroom is not None else None,
     "resolution": e.get("KV_RES") or None,
     "samples": num("KV_SAMPLES", int),
     "draws_per_frame": num("KV_DRAWS", int),
@@ -265,27 +283,29 @@ row = {
     "present_path": e["KV_PRESENT"],
     "icd": e["KV_ICD"],
     "driver": e["KV_DRIVER"],
-    "valid": e["KV_VALID"] == "true",
-    "reason": e.get("KV_REASON") or None,
+    "valid": e["KV_VALID"] == "true" and numeric_reason is None,
+    "reason": e.get("KV_REASON") or numeric_reason,
     "cmd": e["KV_CMD"],
 }
 # displayed_fps is a separate quantity and is emitted ONLY when a presentation path exists.
 if e.get("KV_PRESENT", "none") != "none" and e.get("KV_DISPLAYED"):
     row["displayed_fps"] = num("KV_DISPLAYED")
-line = json.dumps(row, separators=(",", ":"))
+line = json.dumps(row, separators=(",", ":"), allow_nan=False)
 print(line)
 if out:
     with open(out, "a") as f:
         f.write(line + "\n")
+if e["KV_JSON_ONLY"] != "1":
+    def show(key):
+        value = row[key]
+        return "n/a" if value is None else value
+
+    status = "ok" if row["valid"] else f"INVALID({row['reason']})"
+    print(f"render_fps={show('render_fps')} frames={show('frames')} cpu_ms={show('cpu_ms_per_frame')} "
+          f"gpu_busy={show('gpu_busy_pct')} temp={show('temp_before_c')}->{show('temp_after_c')} {status}", file=sys.stderr)
+if numeric_reason:
+    sys.exit(1)
 PY
-   [ "$JSON_ONLY" = 1 ] || {
-      printf 'render_fps=%s frames=%s cpu_ms=%s gpu_busy=%s temp=%s->%s %s\n' \
-         "${render_fps:-n/a}" "${frames:-n/a}" "${cpu_ms:-n/a}" \
-         "$([ "$gpu_busy" = null ] && echo n/a || echo "$gpu_busy")" \
-         "$([ "$temp_bs" = null ] && echo n/a || echo "$temp_bs")" \
-         "$([ "$temp_as" = null ] && echo n/a || echo "$temp_as")" \
-         "$([ "$valid" = true ] && echo ok || echo "INVALID($reason)")" >&2
-   }
 }
 
 gpu_cmd() {
