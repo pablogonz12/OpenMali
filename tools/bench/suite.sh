@@ -237,6 +237,7 @@ run_one() {
    KV_VALID="$valid" KV_REASON="$reason" KV_CMD="$*" KV_JSON_ONLY="$JSON_ONLY" \
    python3 - "$OUT" <<'PY' || return 1
 import json, math, os, sys
+from decimal import Decimal, InvalidOperation, localcontext
 out = sys.argv[1]
 e = os.environ
 
@@ -317,6 +318,35 @@ elif frames is None:
     numeric_reason = "invalid-frame-count"
 elif window is None:
     numeric_reason = "invalid-measurement-window"
+
+def rounding_range(token):
+    token = token.strip()
+    if not token or len(token) > 128:
+        raise ValueError("unusable producer precision")
+    value = Decimal(token)
+    if not value.is_finite() or value <= 0:
+        raise ValueError("unusable producer value")
+    last_digit = value.as_tuple().exponent
+    if not -512 <= last_digit <= 512:
+        raise ValueError("unusable producer precision")
+    half_unit = Decimal((0, (5,), last_digit - 1))
+    return max(Decimal(0), value - half_unit), value + half_unit
+
+# A custom app can supply both a measured duration and FPS, but these must
+# describe the same frame count. Use the original decimal tokens, not float
+# display strings, and don't check a duration we inferred from the same FPS.
+if numeric_reason is None and e["KV_CLASS"] == "app" and not e["KV_APP_JSON"] and e["KV_WINDOW"]:
+    try:
+        # A product of two 128-character decimals (and their half-units)
+        # fits exactly in this context, with no arbitrary FPS tolerance.
+        with localcontext() as ctx:
+            ctx.prec = 272
+            fps_lo, fps_hi = rounding_range(e["KV_FPS"])
+            secs_lo, secs_hi = rounding_range(e["KV_WINDOW"])
+            if not fps_lo * secs_lo <= frames <= fps_hi * secs_hi:
+                numeric_reason = "frame-rate-window-mismatch"
+    except (InvalidOperation, ValueError):
+        numeric_reason = "invalid-measurement-precision"
 
 presentation_reason = "unknown-presentation-path" if e["KV_PRESENT"] == "unknown" else None
 diagnostic = e.get("KV_REASON") or numeric_reason or presentation_reason
