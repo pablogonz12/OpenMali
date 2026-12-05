@@ -106,6 +106,9 @@ jobs:
       - name: Benchmark app receipt freshness (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_fresh.py
 
+      - name: Benchmark window provenance (synthetic mdbench, no device)
+        run: python3 tools/bench/test_suite_window.py
+
       # Mesa tree (sources + build tree, about 0.4 GB) is cached. Only main writes the cache; PRs restore it read-only.
       - name: Restore Mesa cache
         id: mesa-cache

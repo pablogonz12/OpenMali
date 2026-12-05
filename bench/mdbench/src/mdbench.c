@@ -1509,7 +1509,7 @@ int main(int argc, char **argv)
                  "\"readback_every\":%d,\"max_draws\":%d,\"max_groups\":%d,\"knob_capped\":%d},",
               scene_names[O.scene], O.gpu_scale, O.cpu_scale, F, O.warmup, O.seconds, O.frames, aniso_ok ? "aniso" : O.filter, O.tex_size, tl, O.compute_iters, O.readback_every, O.max_draws, O.max_groups, capped);
       fprintf(o, "\"load\":{\"draws\":%d,\"overdraw_layers\":%d,\"alu_iters\":%d,\"tex_samples\":%d,\"compute_groups\":%d,\"particles\":%d,\"cpu_work_iters\":%.0f,\"stream_uploads\":%d,\"stream_mib_per_frame\":%d},", fl.draws, fl.layers, fl.iters, fl.tex, fl.groups, fl.groups * 64, fl.cpu_iters, fl.stream, fl.stream * (STREAM_BYTES >> 20));
-      fprintf(o, "\"frames_total\":%zu,\"frames_measured\":%zu,\"duration_s\":%.3f,\"fps\":%.3f,\"fps_1pct_low\":%.3f,\"over_25ms\":%zu,\"over_50ms\":%zu,\"gpu_time_available\":%s,", R.n, n, (t_end - t_loop) / 1e3, fps, low1, o25, o50, have_ts ? "true" : "false");
+      fprintf(o, "\"frames_total\":%zu,\"frames_measured\":%zu,\"duration_s\":%.3f,\"measured_duration_s\":%.9f,\"fps\":%.3f,\"fps_1pct_low\":%.3f,\"over_25ms\":%zu,\"over_50ms\":%zu,\"gpu_time_available\":%s,", R.n, n, (t_end - t_loop) / 1e3, sumft / 1e3, fps, low1, o25, o50, have_ts ? "true" : "false");
       fprintf(o, "\"target_hz\":%g,\"budget_ms\":%.4f,\"over_budget\":%zu,\"over_budget_pct\":%.2f,", O.target_hz, budget, obud, n ? 100.0 * obud / n : 0.0);
       fprintf(o, "\"frame_time_ms\":{"); jpct(o, "all", pft, 1); fprintf(o, "},");
       fprintf(o, "\"cpu_ms\":{"); jpct(o, "work", pwork, 0); jpct(o, "record", prec, 0); jpct(o, "submit", psub, 0); jpct(o, "present_acquire", ppres, 0); jpct(o, "fence_wait", pwait, 1); fprintf(o, "},");

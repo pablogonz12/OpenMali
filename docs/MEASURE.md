@@ -68,7 +68,13 @@ One strict JSON line per run. Field order is fixed; absent or non-finite optiona
 data is `null`. Valid measurements require positive finite FPS and elapsed seconds and
 a positive integer frame count. A missing duration can still be derived from the frame
 count and FPS; a supplied invalid duration is never replaced. Invalid numerical data
-remains visible as a diagnostic row with `valid:false`, and the suite exits nonzero:
+remains visible as a diagnostic row with `valid:false`, and the suite exits nonzero.
+
+For built-in mdbench, `window_s` is the sum of the selected frame intervals used to calculate
+FPS (`window_source: mdbench-frame-intervals`), not GPU completion time. `loop_duration_s` is
+the original whole-loop duration, including warmup. Older mdbench binaries report no measured
+duration; their suite receipt labels the approximate measured window
+`estimated-from-frames-and-fps` instead of silently substituting whole-loop time.
 
 ```json
 {"schema":"mali-bench/1","ts":"2026-11-20T15:00:00+01:00","host":"cmf","workload":"gpu",
