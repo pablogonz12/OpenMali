@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std140) uniform A {uint v;} a;
+layout(set=0,binding=3,std140) uniform B {uint v;} b;
+layout(set=0,binding=5,std140) uniform C {uint v;} c;
+layout(set=0,binding=7,std430) buffer O {uvec4 v;} o;
+void main(){o.v=uvec4(a.v,b.v,c.v,0xdead45a7u);}

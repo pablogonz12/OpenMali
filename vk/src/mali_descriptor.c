@@ -502,8 +502,9 @@ mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
       return;
    }
    for (uint32_t i = 0; i < w->descriptorCount; i++) {
-      /* spec: writes spill into the following bindings */
-      while (binding < l->nbindings && elem >= l->b[binding].count && l->b[binding].type != MALI_DT_NONE) {
+      /* Vulkan consecutive binding updates skip zero-count bindings,
+       * including unspecified binding numbers (MALI_DT_NONE). */
+      while (binding < l->nbindings && elem >= l->b[binding].count) {
          elem -= l->b[binding].count;
          binding++;
       }
