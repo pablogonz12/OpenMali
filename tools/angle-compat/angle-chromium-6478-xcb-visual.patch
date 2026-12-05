@@ -103,3 +103,163 @@ diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp b/src/libAN
  }
  
  const char *DisplayVkXcb::getWSIExtension() const
+diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.cpp b/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.cpp
+--- a/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.cpp
++++ b/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.h"
+ 
++#include "libANGLE/Display.h"
+ #include "libANGLE/renderer/vulkan/vk_renderer.h"
+ 
+ namespace rx
+@@ -19,6 +20,29 @@
+                                        xcb_connection_t *conn)
+     : WindowSurfaceVk(surfaceState, window), mXcbConnection(conn)
+ {}
++
++egl::Error WindowSurfaceVkXcb::initialize(const egl::Display *display)
++{
++    const auto &attribs = display->getAttributeMap();
++    if (attribs.contains(EGL_X11_VISUAL_ID_ANGLE))
++    {
++        const auto cookie =
++            xcb_get_window_attributes(mXcbConnection, static_cast<xcb_window_t>(mNativeWindowType));
++        xcb_get_window_attributes_reply_t *reply =
++            xcb_get_window_attributes_reply(mXcbConnection, cookie, nullptr);
++        if (!reply)
++        {
++            return egl::EglBadNativeWindow() << "Could not query the native X11 window.";
++        }
++        const xcb_visualid_t visual = reply->visual;
++        free(reply);
++        if (static_cast<EGLAttrib>(visual) != attribs.get(EGL_X11_VISUAL_ID_ANGLE, -1))
++        {
++            return egl::EglBadMatch() << "Window visual differs from the requested X11 visual.";
++        }
++    }
++    return WindowSurfaceVk::initialize(display);
++}
+ 
+ angle::Result WindowSurfaceVkXcb::createSurfaceVk(vk::Context *context, gl::Extents *extentsOut)
+ {
+diff --git a/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.h b/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.h
+--- a/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.h
++++ b/src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.h
+@@ -24,6 +24,8 @@
+                        EGLNativeWindowType window,
+                        xcb_connection_t *conn);
+ 
++    egl::Error initialize(const egl::Display *display) override;
++
+   private:
+     angle::Result createSurfaceVk(vk::Context *context, gl::Extents *extentsOut) override;
+     angle::Result getCurrentWindowSize(vk::Context *context, gl::Extents *extentsOut) override;
+diff --git a/src/tests/egl_tests/EGLX11VisualTest.cpp b/src/tests/egl_tests/EGLX11VisualTest.cpp
+--- a/src/tests/egl_tests/EGLX11VisualTest.cpp
++++ b/src/tests/egl_tests/EGLX11VisualTest.cpp
+@@ -223,3 +223,103 @@
+ }
+ 
+ ANGLE_INSTANTIATE_TEST(EGLX11VisualHintTest, WithNoFixture(ES2_OPENGL()));
++
++// Unlike GLX's child-window compatibility fallback, an explicitly hinted XCB Vulkan
++// display must check the actual native window visual before creating a Vulkan surface.
++class EGLX11VisualVkWindowTest : public EGLX11VisualHintTest
++{
++  protected:
++    void testTearDown() override
++    {
++        if (mEglDisplay != EGL_NO_DISPLAY)
++        {
++            if (mSurface != EGL_NO_SURFACE)
++            {
++                eglDestroySurface(mEglDisplay, mSurface);
++            }
++            eglTerminate(mEglDisplay);
++        }
++        if (mWrongWindow)
++        {
++            OSWindow::Delete(&mWrongWindow);
++        }
++        if (mRightWindow)
++        {
++            OSWindow::Delete(&mRightWindow);
++        }
++        if (mDisplay)
++        {
++            XCloseDisplay(mDisplay);
++        }
++    }
++
++    EGLDisplay mEglDisplay = EGL_NO_DISPLAY;
++    EGLSurface mSurface    = EGL_NO_SURFACE;
++    OSWindow *mRightWindow = nullptr;
++    OSWindow *mWrongWindow = nullptr;
++};
++
++TEST_P(EGLX11VisualVkWindowTest, MatchAndMismatch)
++{
++    ASSERT_NE(nullptr, mDisplay);
++    const int visual = XVisualIDFromVisual(DefaultVisual(mDisplay, DefaultScreen(mDisplay)));
++    // X11Window uses DefaultDepth for XCreateWindow.  Select another visual with
++    // that same depth, so the negative case is a real window, not an X BadMatch.
++    XVisualInfo pattern = {};
++    pattern.screen = DefaultScreen(mDisplay);
++    pattern.depth  = DefaultDepth(mDisplay, pattern.screen);
++    int n = 0;
++    XVisualInfo *visuals = XGetVisualInfo(mDisplay, VisualScreenMask | VisualDepthMask, &pattern, &n);
++    int other = -1;
++    for (int i = 0; i < n; ++i)
++    {
++        if (visuals[i].visualid != static_cast<VisualID>(visual))
++        {
++            other = static_cast<int>(visuals[i].visualid);
++            break;
++        }
++    }
++    if (visuals)
++    {
++        XFree(visuals);
++    }
++    ANGLE_SKIP_TEST_IF(other < 0);
++
++    auto attribs = getDisplayAttributes(visual);
++    attribs.insert(attribs.end() - 1, {EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_X11_EXT});
++    mEglDisplay  = eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY,
++                                            attribs.data());
++    ASSERT_NE(EGL_NO_DISPLAY, mEglDisplay);
++    ASSERT_EGL_TRUE(eglInitialize(mEglDisplay, nullptr, nullptr));
++
++    EGLConfig config = nullptr;
++    EGLint count     = 0;
++    const EGLint chooseAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE};
++    ASSERT_EGL_TRUE(eglChooseConfig(mEglDisplay, chooseAttribs, &config, 1, &count));
++    ASSERT_EQ(1, count);
++    EGLint advertised = EGL_NONE;
++    ASSERT_EGL_TRUE(eglGetConfigAttrib(mEglDisplay, config, EGL_NATIVE_VISUAL_ID, &advertised));
++    ASSERT_EQ(visual, advertised);
++
++    mWrongWindow = CreateX11WindowWithVisualId(other);
++    mRightWindow = CreateX11WindowWithVisualId(visual);
++    ASSERT_NE(nullptr, mWrongWindow);
++    ASSERT_NE(nullptr, mRightWindow);
++    ASSERT_TRUE(mWrongWindow->initialize("mismatched visual", 32, 32));
++    ASSERT_TRUE(mRightWindow->initialize("matched visual", 32, 32));
++    XSync(reinterpret_cast<Display *>(mWrongWindow->getNativeDisplay()), False);
++    XSync(reinterpret_cast<Display *>(mRightWindow->getNativeDisplay()), False);
++
++    XWindowAttributes actual;
++    ASSERT_NE(0, XGetWindowAttributes(mDisplay, mWrongWindow->getNativeWindow(), &actual));
++    ASSERT_EQ(static_cast<VisualID>(other), XVisualIDFromVisual(actual.visual));
++    mSurface = eglCreateWindowSurface(mEglDisplay, config, mWrongWindow->getNativeWindow(), nullptr);
++    ASSERT_EQ(EGL_NO_SURFACE, mSurface);
++    ASSERT_EGL_ERROR(EGL_BAD_MATCH);
++
++    mSurface = eglCreateWindowSurface(mEglDisplay, config, mRightWindow->getNativeWindow(), nullptr);
++    ASSERT_NE(EGL_NO_SURFACE, mSurface);
++    ASSERT_EGL_SUCCESS();
++}
++
++ANGLE_INSTANTIATE_TEST(EGLX11VisualVkWindowTest, WithNoFixture(ES2_VULKAN()));

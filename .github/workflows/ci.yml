@@ -37,6 +37,8 @@ jobs:
         run: tools/private-lint.sh
       - name: skill-lint
         run: tools/skill-lint.sh
+      - name: ANGLE XCB external-patch contract (offline)
+        run: make -C tools/angle-compat test-contract
       # On main the "progress" job refreshes a stale diagram instead of failing the run.
       - name: progress diagram is current
         if: github.event_name == 'pull_request'

@@ -15,6 +15,9 @@ PATCH = ROOT / "angle-chromium-6478-xcb-visual.patch"
 ALLOWED_FILES = {
     "src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.h",
     "src/libANGLE/renderer/vulkan/linux/xcb/DisplayVkXcb.cpp",
+    "src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.cpp",
+    "src/libANGLE/renderer/vulkan/linux/xcb/WindowSurfaceVkXcb.h",
+    "src/tests/egl_tests/EGLX11VisualTest.cpp",
 }
 
 
@@ -27,7 +30,7 @@ def verify_structure(content: str):
             assert old.startswith("a/") and new == f"b/{old[2:]}", line
             paths.add(old[2:])
     assert paths == ALLOWED_FILES, paths
-    assert content.count("diff --git ") == 2
+    assert content.count("diff --git ") == len(ALLOWED_FILES)
     assert "mHasRequestedVisual(false)" in content
     assert "mRequestedVisualID(-1)" in content
     assert "display->getAttributeMap()" in content
@@ -42,6 +45,9 @@ def verify_structure(content: str):
     assert "+    config->nativeVisualID   = visual;" in content
     # Preserve old root visual policy when no hint is specified.
     assert "+                                      : screen->root_visual;" in content
+    assert "xcb_get_window_attributes_reply(mXcbConnection, cookie, nullptr)" in content
+    assert "return egl::EglBadMatch()" in content and "return egl::EglBadNativeWindow()" in content
+    assert "TEST_P(EGLX11VisualVkWindowTest, MatchAndMismatch)" in content
     # Never use global shader state, GPU features or unbounded scan here.
     assert "vkQueue" not in content and "vkCmd" not in content
     return sorted(paths)
