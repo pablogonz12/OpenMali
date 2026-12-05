@@ -488,11 +488,13 @@ class Farm:
 
     def harness(self, tree):
         """older commits predate the transport/env hooks of valrun.sh and qdeqp.py: install the farm checkout's copy of those two
-        harness scripts into the scratch tree when the hook is missing (the code under test is untouched)"""
+        harness scripts into the scratch tree when a required hook is missing (the code under test is untouched)"""
         base = os.path.dirname(os.path.dirname(HERE))
         # valrun.sh also needs the "this run's result only" fix of 4f24ee4 (-newer "$M"): a tree that has the SO hook but not that fix reported another
         # phone's old valguest result as this phone's smoke (v13 "pass" with Mali-G615 lines and "session not READY")
-        for rel, hooks in (("vk/tests/valrun.sh", ("VAL_SO_SHA256", '-newer "$M"')), ("vk/deqp/qdeqp.py", ("QDEQP_SO_SHA256",)), ("tools/dev-serial", ("ADB_SERIAL",))):
+        # Old wrappers can also turn a nonzero qdrv status into success even with a current-run receipt.
+        for rel, hooks in (("vk/tests/valrun.sh", ("VAL_SO_SHA256", '-newer "$M"', 'qdrv_status=${PIPESTATUS[0]}')),
+                           ("vk/deqp/qdeqp.py", ("QDEQP_SO_SHA256",)), ("tools/dev-serial", ("ADB_SERIAL",))):
             dst, src = os.path.join(tree, rel), os.path.join(base, rel)
             if os.path.exists(src) and (not os.path.exists(dst) or any(h not in open(dst).read() for h in hooks)):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -834,6 +836,8 @@ class Farm:
             return {"gated": True}
         if rc == 77:
             return {"verdict": "invalid", "notes": "driver on the phone was not this job's build (valrun sha256 check): " + out.strip()[-160:]}
+        if rc == 78:                                                   # a receipt exists but the guest transport failed
+            return {"verdict": "error", "notes": "aborted guest smoke; receipt discarded: " + out.strip()[-200:]}
         if smokeroute.guest_unusable(rc, out):                         # qdrv produced no result for this run: never judge the driver on it
             if self.smoke_fallback(dev):
                 return {"_session": "app session not READY (" + out.strip()[-80:].replace("\n", " ") + ")"}
