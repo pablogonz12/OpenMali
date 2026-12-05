@@ -61,6 +61,9 @@ The CPU test also prints `cpu_ms_per_frame` (record + submit, excludes the fence
 `record_ms`, `submit_ms` and `bound` (`cpu` or `gpu`, from frame time vs CPU time). Read
 `cpu_ms_per_frame` when judging draw-call overhead; `render_fps` alone can be GPU-limited on a
 fast host even at 50k draws, and `bound` says which side won.
+The CPU probe checks recording, submit, fence wait and reset results before emitting FPS.
+Only fences with submitted work are drained; an unsuccessful wait or a 60-second timeout
+aborts without reporting a throughput measurement.
 
 ## JSON line (`schema: mali-bench/1`)
 
