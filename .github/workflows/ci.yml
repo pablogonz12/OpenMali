@@ -49,6 +49,10 @@ jobs:
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
         run: python3 tools/progress.py --check
+      - name: Steam menu receipt comparability (synthetic, no device)
+        run: |
+          python3 -B tools/farm/test_menu_evidence.py -v
+          python3 -B tools/farm/test_farm.py MenuUnit.test_aggregate_medians_validity_and_since
 
   # Job B: build the ICD for the host against a pinned Mesa and run vk/check.sh on the fake backend.
   # Covered: the whole vk/check.sh (loader and direct dlopen on fake v11/v13, caps, queue, fault injection, resources,
