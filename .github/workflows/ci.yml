@@ -33,10 +33,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Synthetic mapped-trace provenance (no device)
+        run: python3 -B tools/trace-analysis/test_mapped_vec4.py -v
       - name: private-lint
         run: tools/private-lint.sh
       - name: skill-lint
         run: tools/skill-lint.sh
+      - name: Smoke evidence fixtures (no device)
+        run: >-
+          python3 tools/farm/test_farm.py ValguestEvidence ShellRoute SmokeRoute
+          T.test_valrun_never_reads_another_runs_result
       # On main the "progress" job refreshes a stale diagram instead of failing the run.
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
@@ -67,8 +73,33 @@ jobs:
             build-essential pkg-config git bison flex glslang-tools binutils \
             python3-venv python3-dev \
             libdrm-dev libelf-dev libudev-dev libzstd-dev libexpat1-dev zlib1g-dev \
-            libvulkan-dev vulkan-tools \
+            libvulkan-dev vulkan-tools mesa-vulkan-drivers \
             llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers
+
+      - name: mdbench stream load planner (no GPU)
+        run: |
+          cc -std=gnu11 -O2 bench/mdbench/tests/test_stream_load.c -ldl -lm -o "$RUNNER_TEMP/mdbench-test-load"
+          "$RUNNER_TEMP/mdbench-test-load"
+
+      - name: Benchmark JSONL output (synthetic app, no device)
+        run: python3 tools/bench/test_suite_output.py
+
+      - name: Frametime receipts and benchmark regressions (no device)
+        run: |
+          python3 tools/test_frametime.py
+          VULKAN_HEADERS=/usr/include bash bench/mdbench/tests/check.sh
+
+      - name: Megabonk scene readback (software Vulkan, no phone)
+        run: |
+          lvp=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#lvp[@]}" = 1
+          test -f "${lvp[0]}"
+          export VK_DRIVER_FILES="${lvp[0]}"
+          cc -std=gnu11 -O2 bench/mdbench/src/mdbench.c -ldl -lm -o "$RUNNER_TEMP/mdbench"
+          python3 bench/mdbench/tests/test_headless.py "$RUNNER_TEMP/mdbench"
+
+      - name: Benchmark app receipt freshness (synthetic mdbench, no device)
+        run: python3 tools/bench/test_suite_fresh.py
 
       # Mesa tree (sources + build tree, about 0.4 GB) is cached. Only main writes the cache; PRs restore it read-only.
       - name: Restore Mesa cache

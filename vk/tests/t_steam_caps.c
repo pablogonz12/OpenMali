@@ -338,6 +338,56 @@ main(int argc, char **argv)
    for (unsigned i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++)
       CHECK(has(eps, ne, pairs[i].ext) == (int)pairs[i].f, "%s advertised=%d but its feature=%u", pairs[i].ext, has(eps, ne, pairs[i].ext), pairs[i].f);
 
+   /* The optional ext names let clients request the already-tested storage and alignment capabilities. */
+   {
+      const char *const wanted[] = {VK_KHR_16BIT_STORAGE_EXTENSION_NAME, VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
+                                     VK_EXT_TEXEL_BUFFER_ALIGNMENT_EXTENSION_NAME};
+      int has_all = 1;
+      for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+         const int present = has(eps, ne, wanted[i]);
+         CHECK(present, "missing ready storage/alignment extension %s", wanted[i]);
+         has_all &= present;
+      }
+
+      VkPhysicalDevice16BitStorageFeaturesKHR s16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR};
+      VkPhysicalDevice8BitStorageFeaturesKHR s8 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR, .pNext = &s16};
+      VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT ta = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT, .pNext = &s8};
+      VkPhysicalDeviceFeatures2 queried = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ta};
+      GetPhysicalDeviceFeatures2(pd, &queried);
+      CHECK(s16.storageBuffer16BitAccess && s8.storageBuffer8BitAccess, "existing 16/8-bit SSBO access");
+      if (has_all) CHECK(ta.texelBufferAlignment, "advertised texel buffer alignment feature");
+
+      VkPhysicalDeviceTexelBufferAlignmentPropertiesEXT tprop = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES_EXT};
+      VkPhysicalDeviceProperties2 pp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &tprop};
+      GetPhysicalDeviceProperties2(pd, &pp2);
+      const VkDeviceSize align = pp2.properties.limits.minTexelBufferOffsetAlignment;
+      CHECK(tprop.storageTexelBufferOffsetAlignmentBytes == align && tprop.uniformTexelBufferOffsetAlignmentBytes == align &&
+            !tprop.storageTexelBufferOffsetSingleTexelAlignment && !tprop.uniformTexelBufferOffsetSingleTexelAlignment,
+            "texel buffer extension preserves the core alignment requirement");
+
+      if (has_all && s16.storageBuffer16BitAccess && s8.storageBuffer8BitAccess && ta.texelBufferAlignment) {
+         /* Request only these three specific bits, not all of the queried features. */
+         s16 = (VkPhysicalDevice16BitStorageFeaturesKHR){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR, .storageBuffer16BitAccess = VK_TRUE};
+         s8 = (VkPhysicalDevice8BitStorageFeaturesKHR){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR, .pNext = &s16, .storageBuffer8BitAccess = VK_TRUE};
+         ta = (VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT, .pNext = &s8, .texelBufferAlignment = VK_TRUE};
+         VkDeviceQueueCreateInfo fq = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
+                                       .pQueuePriorities = (float[]){1.0f}};
+         VkDeviceCreateInfo fd = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &ta,
+                                  .queueCreateInfoCount = 1, .pQueueCreateInfos = &fq,
+                                  .enabledExtensionCount = sizeof(wanted) / sizeof(wanted[0]), .ppEnabledExtensionNames = wanted};
+         VkDevice d = VK_NULL_HANDLE;
+         VkResult r = CreateDevice(pd, &fd, NULL, &d);
+         CHECK(r == VK_SUCCESS && d, "extension-named creation with the three requested features: %d", r);
+         if (d) ((PFN_vkDestroyDevice)GetDeviceProcAddr(d, "vkDestroyDevice"))(d, NULL);
+      }
+   }
+
+
    /* gamescope's device request */
    static const char *const gs_exts[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_KHR_external_semaphore_fd",
                                          "VK_EXT_robustness2", "VK_EXT_image_drm_format_modifier", "VK_EXT_queue_family_foreign", "VK_KHR_maintenance1"};
