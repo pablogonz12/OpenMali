@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Short real-host rendering checks: test_headless.py /path/to/mdbench-native [--icd /path/to/host.so]."""
 import json
+import math
 import subprocess
 import sys
 
@@ -19,6 +20,9 @@ for skip, uploads in (("", 0), ("shadow", 0), ("particles", 0), ("post", 0), ("s
     records = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"mdbench"')]
     assert result.returncode == 0 and len(records) == 1, (skip, result.returncode, result.stdout, result.stderr)
     record = records[0]
+    measured = record["mdbench"]["measured_duration_s"]
+    assert measured > 0 and math.isclose(record["mdbench"]["frames_measured"] / measured,
+                                       record["mdbench"]["fps"], rel_tol=1e-5, abs_tol=0.001), record
     assert record["pass"] is True and record["mdbench"]["readback"]["nonclear_fraction"] > 0.001, (skip, record)
     assert record["mdbench"]["load"]["stream_uploads"] == uploads, (skip, uploads, record)
     if record["mdbench"]["gpu_time_available"]:

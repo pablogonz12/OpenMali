@@ -161,29 +161,9 @@ run_one() {
    present=$(kv present_path)
    bound=$(kv bound)
 
-   # App workloads may be a JSON-producing binary (mdbench). Accept its "fps" only if the
-   # command was explicitly an app workload and wrote a JSON file via APP_JSON.
-   if [ -z "$render_fps" ] && [ "$class" = app ] && [ -n "${APP_JSON:-}" ] && [ -r "$APP_JSON" ]; then
-      eval "$(python3 - "$APP_JSON" <<'PY'
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-    d = d.get("mdbench", d)
-except Exception:
-    sys.exit(1)
-print("render_fps=%s" % d.get("fps", ""))
-print("frames=%s" % d.get("frames_measured", d.get("frames_total", "")))
-print("seconds=%s" % d.get("duration_s", ""))
-if d.get("width") and d.get("height"):
-    print("resolution=%sx%s" % (d["width"], d["height"]))
-PY
-)"
-   fi
-
    if [ -z "$present" ]; then
       if [ "$class" = app ] && [ "${APP_HEADLESS:-0}" != 1 ]; then present=unknown; else present=none; fi
    fi
-   [ -n "${seconds:-}" ] && window_s=$seconds
    [ -n "$resolution" ] || resolution=$(kv resolution)
 
    local gpu_busy=null temp_bs=null temp_as=null
@@ -210,6 +190,7 @@ PY
 
    KV_SCHEMA=mali-bench/1 KV_HOST="$(host_name)" KV_WORKLOAD="$wl" KV_CLASS="$class" \
    KV_REP="$rep" KV_FPS="$render_fps" KV_FRAMES="$frames" KV_WINDOW="$window_s" \
+   KV_APP_JSON="${APP_JSON:-}" \
    KV_IDLE="$idle" KV_GBUSY="$gpu_busy" KV_TB="$temp_bs" KV_TA="$temp_as" \
    KV_PANEL="${PANEL_HZ:-}" KV_RES="$resolution" KV_SAMPLES="$samples" \
    KV_DRAWS="$draws" KV_CPUMS="$cpu_ms" KV_BOUND="$bound" KV_DISPLAYED="$displayed" \
@@ -239,18 +220,60 @@ def ratio(numerator, denominator):
         return None
     return result if math.isfinite(result) else None
 
-fps = positive(num("KV_FPS"))
-frames = positive(num("KV_FRAMES", int))
-window = positive(num("KV_WINDOW"))
-if not e["KV_WINDOW"]:
-    inferred = positive(ratio(frames, fps))
-    # Preserve the old fallback when a producer omits duration; never replace
-    # a supplied invalid value, or round a real positive interval down to zero.
-    window = (round(inferred, 3) or inferred) if inferred is not None else None
+def app_report():
+    # The runner assigns this path to built-in mdbench only; custom producers
+    # continue using the same key=value protocol.
+    if e["KV_CLASS"] != "app" or e["KV_FPS"] or not e["KV_APP_JSON"]:
+        return None
+    try:
+        with open(e["KV_APP_JSON"], encoding="utf-8") as f:
+            parsed = json.load(f)
+        data = parsed.get("mdbench", parsed) if isinstance(parsed, dict) else None
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+def positive_json_number(value):
+    try:
+        if type(value) in (int, float) and math.isfinite(value):
+            return positive(value)
+    except OverflowError:
+        pass
+    return None
+
+data = app_report()
+resolution = e["KV_RES"] or None
+loop_duration = window_source = None
+if data is not None:
+    fps_supplied = "fps" in data
+    fps = positive_json_number(data.get("fps"))
+    count = data.get("frames_measured")
+    frames = positive(count) if type(count) is int else None
+    loop_duration = positive_json_number(data.get("duration_s"))
+    w, h = data.get("width"), data.get("height")
+    if type(w) is int and type(h) is int and w > 0 and h > 0:
+        resolution = f"{w}x{h}"
+    if "measured_duration_s" in data:
+        window = positive_json_number(data["measured_duration_s"])
+        window_source = "mdbench-frame-intervals"
+    else:
+        # Legacy producer: duration_s includes warmup, so it is not the FPS
+        # measurement interval. Estimate only from measured frames and FPS.
+        window = positive(ratio(frames, fps))
+        window_source = "estimated-from-frames-and-fps"
+else:
+    fps_supplied = bool(e["KV_FPS"])
+    fps = positive(num("KV_FPS"))
+    frames = positive(num("KV_FRAMES", int))
+    window = positive(num("KV_WINDOW"))
+    if not e["KV_WINDOW"]:
+        inferred = positive(ratio(frames, fps))
+        # Preserve the omitted-duration behavior; never replace a supplied bad window.
+        window = (round(inferred, 3) or inferred) if inferred is not None else None
 
 numeric_reason = None
 if fps is None:
-    numeric_reason = "no-render-fps" if not e["KV_FPS"] else "invalid-render-fps"
+    numeric_reason = "invalid-render-fps" if fps_supplied else "no-render-fps"
 elif frames is None:
     numeric_reason = "invalid-frame-count"
 elif window is None:
@@ -275,7 +298,7 @@ row = {
     "temp_after_c": None if e.get("KV_TA") == "null" else num("KV_TA"),
     "panel_hz": panel,
     "headroom": round(headroom, 3) if headroom is not None else None,
-    "resolution": e.get("KV_RES") or None,
+    "resolution": resolution,
     "samples": num("KV_SAMPLES", int),
     "draws_per_frame": num("KV_DRAWS", int),
     "cpu_ms_per_frame": num("KV_CPUMS"),
@@ -287,6 +310,9 @@ row = {
     "reason": e.get("KV_REASON") or numeric_reason,
     "cmd": e["KV_CMD"],
 }
+if window_source is not None:
+    row["window_source"] = window_source
+    row["loop_duration_s"] = loop_duration
 # displayed_fps is a separate quantity and is emitted ONLY when a presentation path exists.
 if e.get("KV_PRESENT", "none") != "none" and e.get("KV_DISPLAYED"):
     row["displayed_fps"] = num("KV_DISPLAYED")
