@@ -103,6 +103,9 @@ jobs:
           cc -std=gnu11 -O2 bench/mdbench/src/mdbench.c -ldl -lm -o "$RUNNER_TEMP/mdbench"
           python3 bench/mdbench/tests/test_headless.py "$RUNNER_TEMP/mdbench"
 
+      - name: Benchmark presentation path evidence (synthetic app, no device)
+        run: python3 tools/bench/test_suite_presentation.py
+
       - name: Benchmark app receipt freshness (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_fresh.py
 

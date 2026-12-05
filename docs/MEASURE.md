@@ -86,7 +86,10 @@ duration; their suite receipt labels the approximate measured window
  "driver":"mali-own","valid":true,"reason":null,"cmd":"...t_bench_gpu --seconds 15 ..."}
 ```
 
-`displayed_fps` is added **only** when `present_path` is not `none`. `gpu_busy_pct` comes from
+Custom `--app-cmd` producers must report `present_path=none` for offscreen measurements or
+name the actual presentation path. Missing or unknown paths produce an invalid receipt and
+a nonzero exit, even with `BENCH_ALLOW_PRESENTED=1`. `displayed_fps` is added only when a
+presentation path is known and used. `gpu_busy_pct` comes from
 Mali sysfs (`/sys/class/misc/mali0/device/utilisation`, or a devfreq `gpu_busy_percent`, or
 `MALI_UTIL`); if none is readable it is `null` and the summary prints `n/a` — it is never
 invented. Temperature is the first `thermal_zone` whose type names the GPU/SoC, or
