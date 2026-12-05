@@ -52,3 +52,43 @@ main's `QueueSubmit` -4 (VK_ERROR_DEVICE_LOST, 32 MiB descriptor arena exhausted
 
 ## poco-x4 (v10, MediaDeck p22 guest) caveat, 2026-11-17
 The `ours` cube rows on poco-x4 (GPU 0.09-0.17 ms, 650-3800 fps vs bridge ~7.3 ms) are NOT valid speed: the sweep winner env `MALI_RING=67108864+MALI_GEOM_SIZE=67108864` makes the cube draw (almost) nothing on v10. The default env of the same sweep gives cube-720p ~104 fps / 7.9 ms GPU (bench/sweeps.jsonl, poco-x4 ours cube-720p), on par with the bridge. Triangle-3k rows are plausible (ours cpu ~4.6 ms vs bridge 0.46 ms). The sweep should reject winners whose GPU ms is far below the default's.
+
+## Megabonk frame-time bench (`tools/frametime`, `mdbench --scene megabonk`)
+Not part of bench2 / RESULTS.md: a diagnostic for the 120 fps goal (8.33 ms budget). Per frame: a 2048² depth-only **shadow pass** (all cubes), an offscreen
+**scene pass** (1500 small cube draws + 8192 blended instanced particles from the compute shader), and a **post pass** (5-tap blur + vignette + tonemap
+sampling the scene image, into the swapchain). `mdbench` reports per-pass GPU time (`gpu_pass_ms`, timestamps), `frame_time_ms` p50/p99 and
+`over_budget` (frames above `1000/--target-hz` ms). Knobs: `--mega-skip shadow,particles,post`, `--mega-scissor-px N` (scene pass scissored to NxN px: keeps the draws,
+drops fragment work), `--shadow-size`, `--target-hz`, `--n` (cubes), `--groups` (particles/64). CSV has `gpu_shadow_ms,gpu_scene_ms,gpu_post_ms` columns.
+
+    farm hold poco-x8 --max 25 -- tools/frametime poco-x8 --so <libvulkan_mali.so> --env "MALI_AFBC=1" --label afbc
+    tools/frametime --summarize /tmp/oc/frametime-*.json
+
+`tools/frametime` runs full / mailbox / offscreen / noshadow / noparticles / nopost / scissor64 and derives timing buckets. The scissored scene interval (`gpu_scene_scissored_ms`) is GPU time, not CPU time. The
+full-minus-scissored scene difference estimates fragment cost, and `present_cost_ms` is the presented-minus-headless
+median frame-time difference, not isolated display time. These differences are emitted only for matching actual
+render sizes. CPU present/acquire remains `cpu_ms.present_acquire`. Timestamps are bottom-of-pipe, and on Mali the
+tiler job of one pass overlaps the previous pass's fragment job, so per-pass numbers are attribution rather than a
+strict partition; `gpu_ms` is the whole frame. An incomplete run saves its diagnostic JSON and exits nonzero.
+The shadow interval begins after particle compute; the whole-frame GPU measurement still includes compute.
+Timestamp durations handle the queue's valid counter width, including wraparound. With headless `--mega-skip post`,
+both periodic and final pixel checks read the offscreen scene, since the final output is intentionally only cleared.
+Each invocation writes a unique receipt, even with the same device, label and start time. `--out` refuses an
+existing file; choose a fresh path for each run. Receipts are published atomically without replacing earlier
+evidence. The JSON retains complete SHA-256 digests of the driver, benchmark and reaper bytes verified by
+`Phone.push`, runner source hashes, the runner checkout commit/dirty state, UTC timestamps, exact variant
+arguments, full successful benchmark results and failure notes. The checkout commit describes the runner;
+it does not assert which commit produced a supplied binary. `--summarize` still accepts old receipts, shows
+actual render dimensions and completion state, and warns about missing provenance or differing benchmark,
+device and workload settings before comparing runs. Driver hashes and environment changes remain visible
+for intentional A/B comparisons.
+Test: `python3 -I tools/test_frametime.py`.
+
+Benchmark regression checks (no phone): `bash bench/mdbench/tests/check.sh` covers render-pass selection,
+particle-pipeline failure propagation, timestamp arithmetic and readback host visibility. It uses the pinned Mesa Vulkan headers by default;
+set `VULKAN_HEADERS` to another Vulkan-Headers `include` directory if needed. After building a native benchmark,
+`python3 bench/mdbench/tests/test_headless.py bench/mdbench/out/mdbench-native` renders five short headless
+variants on the selected host ICD, including all pass skips and periodic readback. An optional `--icd <host.so>`
+selects a host ICD directly; use the loader path with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` when
+checking validation-layer diagnostics. The test rejects validation errors or VUID diagnostics in either output
+stream even if the process exits successfully. Enable synchronization checks with
+`VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`. Layer-free runs remain supported.
