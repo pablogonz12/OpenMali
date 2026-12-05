@@ -75,3 +75,44 @@ echo "OK: exact clean source and digest required; staged bytes match only their 
    reject_snapshot staged-only-tracked-edit "$pinned"
 )
 echo "OK: release Git snapshot requires matched full refs and a clean tracked tree"
+
+# Exercise the release publishing boundary with text files, not a real package.
+stage="$w/staged output"
+out="$w/completed output"
+create_output_fixture() {
+   mkdir -- "$stage"
+   printf '%s\n' 'harmless flat data' >"$stage/flat.txt"
+   printf '%s\n' 'harmless pair data' >"$stage/pair.txt"
+   printf '%s\n' 'harmless receipt' >"$stage/receipt.txt"
+}
+check_output_fixture() {
+   grep -qxF 'harmless flat data' "$1/flat.txt"
+   grep -qxF 'harmless pair data' "$1/pair.txt"
+   grep -qxF 'harmless receipt' "$1/receipt.txt"
+}
+reject_existing_output() {
+   if openmali_release_publish_dir "$stage" "$out" 2>/dev/null; then
+      echo "unexpected release publication over $1" >&2; exit 1
+   fi
+   check_output_fixture "$stage"
+}
+create_output_fixture
+openmali_release_publish_dir "$stage" "$out"
+[[ ! -e $stage && ! -L $stage ]]
+check_output_fixture "$out"
+
+# A destination may appear after preflight. Never replace even an empty directory.
+create_output_fixture
+out="$w/existing output"
+mkdir -- "$out"
+reject_existing_output 'an empty directory'
+[[ -d $out && -z $(find "$out" -mindepth 1 -print -quit) ]]
+rmdir -- "$out"
+printf '%s\n' 'already published' >"$out"
+reject_existing_output 'a regular file'
+grep -qxF 'already published' "$out"
+rm -- "$out"
+ln -s -- "$w/absent output" "$out"
+reject_existing_output 'a dangling symlink'
+[[ -L $out && $(readlink -- "$out") = "$w/absent output" && ! -e "$w/absent output" ]]
+echo "OK: release output publishes the complete directory and cannot replace an existing destination"

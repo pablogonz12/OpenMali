@@ -34,3 +34,10 @@ openmali_release_snapshot_ok() {
    [[ $head = "$approved" && $main = "$approved" ]] &&
       git -C "$repo" diff --no-ext-diff --quiet HEAD --
 }
+
+# Both directories are on the same filesystem; caller creates staged privately
+# under the output parent. GNU mv can succeed when a no-clobber move is skipped.
+openmali_release_publish_dir() {
+   local staged=$1 out=$2
+   mv -nT -- "$staged" "$out" && [[ ! -e $staged && ! -L $staged ]]
+}

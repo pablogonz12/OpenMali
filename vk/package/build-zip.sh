@@ -243,10 +243,8 @@ J
          openmali_release_snapshot_ok "$V/.." "$release_main" &&
             [ "$(openmali_release_receipt_digest "$so.provenance" "$release_main")" = "$release_hash" ] ||
             { echo "release checkout or build receipt changed before output" >&2; exit 1; }
-         # Same-filesystem, whole-directory publication. Do not overwrite another build.
-         mv -nT -- "$results" "$out"
-         [ ! -e "$results" ] ||
-            { echo "release output already exists; did not overwrite it" >&2; exit 1; }
+         openmali_release_publish_dir "$results" "$out" ||
+            { echo "release output was not published; existing output was not overwritten" >&2; exit 1; }
          echo "$out/$name  (flat WSI archive)"
       else
          (cd "$b" && write_zip "$out/$bn" manifest.json SHA256SUMS android/* linux/*)
