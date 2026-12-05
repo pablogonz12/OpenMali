@@ -161,9 +161,14 @@ run_one() {
    present=$(kv present_path)
    bound=$(kv bound)
 
+   # The built-in mdbench call is explicitly started headless; an external
+   # app is not assumed to be uncapped when it does not report its path.
+   present=${present#"${present%%[![:space:]]*}"}
+   present=${present%"${present##*[![:space:]]}"}
    if [ -z "$present" ]; then
       if [ "$class" = app ] && [ "${APP_HEADLESS:-0}" != 1 ]; then present=unknown; else present=none; fi
    fi
+   if [ "${present,,}" = unknown ]; then present=unknown; fi
    [ -n "$resolution" ] || resolution=$(kv resolution)
 
    local gpu_busy=null temp_bs=null temp_as=null
@@ -279,6 +284,8 @@ elif frames is None:
 elif window is None:
     numeric_reason = "invalid-measurement-window"
 
+presentation_reason = "unknown-presentation-path" if e["KV_PRESENT"] == "unknown" else None
+diagnostic = e.get("KV_REASON") or numeric_reason or presentation_reason
 panel = positive(num("KV_PANEL"))
 headroom = ratio(fps, panel)
 row = {
@@ -306,15 +313,15 @@ row = {
     "present_path": e["KV_PRESENT"],
     "icd": e["KV_ICD"],
     "driver": e["KV_DRIVER"],
-    "valid": e["KV_VALID"] == "true" and numeric_reason is None,
-    "reason": e.get("KV_REASON") or numeric_reason,
+    "valid": e["KV_VALID"] == "true" and diagnostic is None,
+    "reason": diagnostic,
     "cmd": e["KV_CMD"],
 }
 if window_source is not None:
     row["window_source"] = window_source
     row["loop_duration_s"] = loop_duration
 # displayed_fps is a separate quantity and is emitted ONLY when a presentation path exists.
-if e.get("KV_PRESENT", "none") != "none" and e.get("KV_DISPLAYED"):
+if e["KV_PRESENT"] not in ("none", "unknown") and e.get("KV_DISPLAYED"):
     row["displayed_fps"] = num("KV_DISPLAYED")
 line = json.dumps(row, separators=(",", ":"), allow_nan=False)
 print(line)
@@ -329,7 +336,7 @@ if e["KV_JSON_ONLY"] != "1":
     status = "ok" if row["valid"] else f"INVALID({row['reason']})"
     print(f"render_fps={show('render_fps')} frames={show('frames')} cpu_ms={show('cpu_ms_per_frame')} "
           f"gpu_busy={show('gpu_busy_pct')} temp={show('temp_before_c')}->{show('temp_after_c')} {status}", file=sys.stderr)
-if numeric_reason:
+if numeric_reason or presentation_reason:
     sys.exit(1)
 PY
 }
