@@ -96,6 +96,9 @@ jobs:
       - name: Benchmark metric validity (synthetic app, no device)
         run: python3 tools/bench/test_suite_metrics.py
 
+      - name: Benchmark explicit window consistency (synthetic app, no device)
+        run: python3 tools/bench/test_suite_consistency.py
+
       - name: Benchmark JSONL output (synthetic app, no device)
         run: python3 tools/bench/test_suite_output.py
 

@@ -72,6 +72,12 @@ data is `null`. Valid measurements require positive finite FPS and elapsed secon
 a positive integer frame count. A missing duration can still be derived from the frame
 count and FPS; a supplied invalid duration is never replaced. Invalid numerical data
 remains visible as a diagnostic row with `valid:false`, and the suite exits nonzero.
+For custom `--app-cmd` producers reporting an explicit `seconds` value, the
+frame count must agree with `render_fps × seconds` within the rounding intervals
+set by those two decimal tokens. Keep accurate decimal digits, including trailing
+zeros when the precision is known. Precision tokens are bounded to 128 characters
+(excluding surrounding whitespace). Omitted windows are still derived and are not
+treated as independent validation.
 
 For built-in mdbench, `window_s` is the sum of the selected frame intervals used to calculate
 FPS (`window_source: mdbench-frame-intervals`), not GPU completion time. `loop_duration_s` is
