@@ -59,7 +59,7 @@ def selected_evidence_problem(only, route, records):
                 if isinstance(final, dict) and set(final) == {"pass"} and final["pass"] is True:
                     done[case] += 1
             pending.clear()
-        elif isinstance(r.get("log"), str) and isinstance(r.get("line"), str):
+        elif isinstance(r.get("log"), str) and isinstance(r.get("line"), str) and r["line"].strip():
             binary, sep, case = r["log"].partition(":")
             if sep and case and binary in SMOKE_BINARIES:
                 pending[binary, case] = r["line"]

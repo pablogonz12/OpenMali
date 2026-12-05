@@ -2597,6 +2597,11 @@ class SmokeRoute(unittest.TestCase):
         self.assertEqual(r["verdict"], "error", r)
         self.assertIn("missing terminal completion for buf", r["notes"])
         self.assertEqual(result(saxpy + buf, "saxpy,buf")["verdict"], "pass")
+        # shellroute considers the last nonblank tagged line the terminal record.
+        padded = [buf[0], dict(buf[0], line="  "), buf[1]]
+        self.assertEqual(result(saxpy + padded, "saxpy,buf")["verdict"], "pass")
+        garbled = [buf[0], dict(buf[0], line="trailing nonblank"), buf[1]]
+        self.assertEqual(result(saxpy + garbled, "saxpy,buf")["verdict"], "error")
         r = result(saxpy + [dict(buf[0], line='{"pass":true'), buf[1]], "saxpy,buf")
         self.assertEqual(r["verdict"], "error", r)
         self.assertIn("missing terminal completion for buf", r["notes"])
