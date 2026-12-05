@@ -3027,6 +3027,41 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(R.select_pr_ci(pr, [dict(run, event="pull_request_target")]), (None, False))
         self.assertEqual(R.select_pr_ci(pr, [dict(run, pull_requests=[{"number": 8}])]), (None, False))
 
+        # Exercise the entire mocked gh/read path; a valid fork must reach both fresh rechecks.
+        from unittest.mock import patch
+        inputs = json.dumps
+        runs = inputs([{"workflow_runs": [run]}])
+        jobs = inputs([{"jobs": good}])
+        base_blob, provider_file = inputs(trusted), inputs({"data": {"node": proof}})
+        current = inputs(dict(pr, state="OPEN"))
+        receipts = [runs, jobs, base_blob, base_blob, provider_file, current, runs]
+        with patch.object(R, "gh", side_effect=receipts) as gh:
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr), ("ok", ""))
+            calls = gh.call_args_list
+            self.assertEqual(len(calls), 7)
+            self.assertIn(f"event=pull_request&head_sha={head}", calls[0].args[-1])
+            self.assertIn("/actions/runs/101/jobs?filter=all", calls[1].args[-1])
+            self.assertEqual(calls[2].args[-1], f"repos/pablogonz12/OpenMali/contents/{R.PR_CI_PATH}?ref={base}")
+            self.assertEqual(calls[3].args[-1], f"repos/contributor/OpenMali/contents/{R.PR_CI_PATH}?ref={head}")
+            self.assertEqual(calls[4].args[:4], ("api", "graphql", "-f", "id=run-node"))
+            self.assertEqual(calls[5].args[:5], ("pr", "view", "7", "-R", "pablogonz12/OpenMali"))
+            self.assertEqual(calls[6].args, calls[0].args)
+            self.assertTrue(all(0 < call.kwargs["timeout"] <= 10 for call in calls))
+
+        # A PR title with the right spelling is not evidence; old runs exit before workflow lookups.
+        no_marker = inputs([{"jobs": [self.ci_job("lint", id=200), good[1]]}])
+        changed_workflow = inputs(blob("modified fork workflow"))
+        vanished_link = inputs(dict(pr, state="OPEN", statusCheckRollup=links[:1]))
+        for name, sequence in (
+            ("title-only marker", [runs, no_marker]),
+            ("changed workflow bytes", [runs, jobs, base_blob, changed_workflow, provider_file]),
+            ("provider workflow unavailable", [runs, jobs, base_blob, base_blob, inputs({"data": {"node": None}})]),
+            ("job link gone on the fresh snapshot", [runs, jobs, base_blob, base_blob, provider_file, vanished_link]),
+        ):
+            with self.subTest(name=name), patch.object(R, "gh", side_effect=sequence) as gh:
+                self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr), ("missing", R.FORK_UNVERIFIED))
+                self.assertEqual(gh.call_count, len(sequence))
+
     def test_legacy_fork_receipt_without_marker_is_manual(self):
         import ready as R
         from unittest.mock import patch
