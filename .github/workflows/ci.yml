@@ -43,6 +43,8 @@ jobs:
         run: >-
           python3 tools/farm/test_farm.py ValguestEvidence ShellRoute SmokeRoute
           T.test_valrun_never_reads_another_runs_result
+      - name: Smoke release coverage with operator case exclusions (synthetic, no device)
+        run: python3 tools/farm/test_farm.py ReadyTests.test_smoke_draw_skip_mask_is_not_full_gate
       # On main the "progress" job refreshes a stale diagram instead of failing the run.
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
