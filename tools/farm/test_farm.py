@@ -2323,7 +2323,8 @@ class MenuUnit(unittest.TestCase):
         self.assertEqual(ML.owner_in_use(self.PW_ON, self.FG % pkg, pkg)[0], False)                            # MediaDeck in front: ours
         use, why = ML.owner_in_use(self.PW_ON, self.FG % "com.android.chrome", pkg)
         self.assertTrue(use)
-        self.assertIn("com.android.chrome", why)
+        self.assertEqual(why, "screen on, another app in the foreground")
+        self.assertNotIn("com.android.chrome", why)
         self.assertTrue(ML.owner_in_use(self.PW_ON, self.FG % "com.nothing.launcher", pkg)[0])                 # home screen = owner
         self.assertTrue(ML.owner_in_use("", self.FG % pkg, pkg)[0])                                             # unreadable: never run blind
         self.assertTrue(ML.owner_in_use(self.PW_ON, "", pkg)[0])
@@ -2335,7 +2336,8 @@ class MenuUnit(unittest.TestCase):
         self.assertTrue(ML.owner_in_use(self.PW_ON, home, pkg)[0])                                             # lent phone: launcher = owner
         use, why = ML.owner_in_use(self.PW_ON, home, pkg, launch=True)
         self.assertFalse(use)
-        self.assertTrue(why.startswith(ML.LAUNCHER_ONLY))
+        self.assertEqual(why, ML.LAUNCHER_ONLY)
+        self.assertNotIn("com.mi.android.globallauncher", why)
         self.assertTrue(ML.owner_in_use(self.PW_ON, self.FG % "com.android.chrome", pkg, launch=True)[0])      # another app is still the owner
         self.assertTrue(ML.owner_in_use("", home, pkg, launch=True)[0])                                        # unreadable: never run blind
         self.assertTrue(ML.owner_in_use(self.PW_ON, self.FG % "com.example.home", pkg, launch=True)[0])        # an app named *.home is not the launcher
