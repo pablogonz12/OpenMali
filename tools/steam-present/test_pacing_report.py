@@ -72,6 +72,34 @@ class PacingReportTests(unittest.TestCase):
         self.assertEqual(result["histogram_weighted_seconds"], 12.5)
         self.assertEqual(result["fpsOnScreen"], 16.6)
 
+    def test_paired_mixed_buckets_reject_short_capture_keep_long_reference(self):
+        # Fictional samples from the same observation setup, not device receipts.
+        short_dir = self.directory / "short"
+        long_dir = self.directory / "long"
+        short_dir.mkdir()
+        long_dir.mkdir()
+        self.pacing.update(seconds=30.0, frames=760, fpsOnScreen=25.3,
+                           presentToPresentMs={"13": 200, "20": 400, "27": 120, "34": 40})
+        self.write_fixture(short_dir)
+        self.pacing.update(frames=215, fpsOnScreen=7.2,
+                           presentToPresentMs={"130": 150, "200": 65})
+        self.write_fixture(long_dir)
+
+        short = REPORT.report(short_dir, bucket_model="aosp-ceil-ms")
+        long = REPORT.report(long_dir, bucket_model="aosp-ceil-ms")
+        self.assertEqual(short["histogram_duration_bounds_seconds"], [15.2, 15.96])
+        self.assertEqual(short["rejection_reasons"], ["insufficient_time_coverage"])
+        self.assertEqual(short["fpsOnScreen"], 25.3)
+        self.assertIsNone(short["candidate_layer_updates_per_second"])
+
+        # A naive weighted total would reject 32.5 seconds, but the transition
+        # from 150 to 200ms has a wide bucket; the true span can cover 30 seconds.
+        self.assertEqual(long["histogram_weighted_seconds"], 32.5)
+        self.assertEqual(long["histogram_duration_bounds_seconds"], [28.865, 32.715])
+        self.assertTrue(long["valid"], long["rejection_reasons"])
+        self.assertAlmostEqual(long["candidate_layer_updates_per_second"], 215 / 30)
+        self.assertTrue(long["requires_visual_review"])
+
     def test_120hz_floor_quantized_bins_are_coverage_compatible(self):
         self.pacing.update(seconds=30, frames=3600, fpsOnScreen=120, presentToPresentMs={"8": 3600})
         self.write_fixture()
