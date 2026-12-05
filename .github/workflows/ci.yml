@@ -194,6 +194,9 @@ jobs:
       - name: v13 4x layered sample storage against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_preload_genxml.sh vk/out/native/preload_stream msaa-layered
 
+      - name: v13 separate MSAA resolve provenance against Mesa genxml (no GPU)
+        run: timeout 80 vk/tests/build-t_msaa_resolve_genxml.sh
+
   # Job C: refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
   progress:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
