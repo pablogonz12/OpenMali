@@ -12,23 +12,21 @@
 #include <string.h>
 #include <dlfcn.h>
 #include "sparse_ubo_spv.h"
-#define VKF(X)                                                                                               \
-   X(CreateInstance)                                                                                         \
-   X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties)      \
-      X(CreateDevice) X(GetDeviceQueue) X(GetPhysicalDeviceMemoryProperties) X(CreateBuffer)                 \
-         X(GetBufferMemoryRequirements) X(AllocateMemory) X(BindBufferMemory) X(MapMemory) X(UnmapMemory)    \
-            X(CreateDescriptorSetLayout) X(CreateDescriptorPool) X(AllocateDescriptorSets)                   \
-               X(UpdateDescriptorSets) X(CreateDescriptorUpdateTemplate) X(UpdateDescriptorSetWithTemplate)  \
-                  X(CreatePipelineLayout) X(CreateShaderModule) X(CreateComputePipelines)                    \
-                     X(CreateCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(CmdBindPipeline) \
-                        X(CmdBindDescriptorSets) X(CmdDispatch) X(CmdPipelineBarrier) X(EndCommandBuffer)    \
-                           X(CreateFence) X(QueueSubmit) X(WaitForFences) X(DestroyFence)                    \
-                              X(DestroyCommandPool) X(DestroyPipeline) X(DestroyPipelineLayout)              \
-                                 X(DestroyShaderModule) X(DestroyDescriptorUpdateTemplate)                   \
-                                    X(DestroyDescriptorPool) X(DestroyDescriptorSetLayout) X(DestroyBuffer)  \
-                                       X(FreeMemory) X(DestroyDevice) X(DestroyInstance)
+#define VK_INSTANCE_FNS(X) \
+   X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) \
+   X(GetPhysicalDeviceMemoryProperties) X(CreateDevice) X(DestroyInstance)
+#define VK_DEVICE_FNS(X) \
+   X(GetDeviceQueue) X(CreateBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(BindBufferMemory) X(MapMemory) \
+   X(UnmapMemory) X(CreateDescriptorSetLayout) X(CreateDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
+   X(CreateDescriptorUpdateTemplate) X(UpdateDescriptorSetWithTemplate) X(CreatePipelineLayout) X(CreateShaderModule) \
+   X(CreateComputePipelines) X(CreateCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(CmdBindPipeline) \
+   X(CmdBindDescriptorSets) X(CmdDispatch) X(CmdPipelineBarrier) X(EndCommandBuffer) X(CreateFence) X(QueueSubmit) \
+   X(WaitForFences) X(DestroyFence) X(DestroyCommandPool) X(DestroyPipeline) X(DestroyPipelineLayout) X(DestroyShaderModule) \
+   X(DestroyDescriptorUpdateTemplate) X(DestroyDescriptorPool) X(DestroyDescriptorSetLayout) X(DestroyBuffer) X(FreeMemory) X(DestroyDevice)
 #define DECL(X) static PFN_vk##X X;
-VKF(DECL)
+VK_INSTANCE_FNS(DECL)
+VK_DEVICE_FNS(DECL)
+#undef DECL
 #define CALL(X)                                                                                              \
    do {                                                                                                      \
       VkResult r_ = (X);                                                                                     \
@@ -65,13 +63,12 @@ main(void)
       fprintf(stderr, "loader: %s\n", dlerror());
       return 2;
    }
-#define LOAD(X)                                                                                              \
-   X = (PFN_vk##X)dlsym(vk, "vk" #X);                                                                        \
-   if (!X) {                                                                                                 \
-      fprintf(stderr, "missing vk%s\n", #X);                                                                 \
-      return 2;                                                                                              \
+   PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance CreateInstance = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
+   if (!CreateInstance) {
+      fputs("missing global vkCreateInstance via vkGetInstanceProcAddr\n", stderr);
+      return 2;
    }
-   VKF(LOAD)
    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                            .pApplicationName = "sparse-ubo-readback",
                            .apiVersion = VK_API_VERSION_1_1};
@@ -79,6 +76,22 @@ main(void)
    CALL(CreateInstance(
       &(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai}, NULL,
       &inst));
+#define LOAD_PROC(X, PROC) \
+   X = (PFN_vk##X)(PROC); \
+   if (!X) { \
+      fprintf(stderr, "missing dispatched vk%s\n", #X); \
+      return 2; \
+   }
+#define LOAD_INSTANCE(X) LOAD_PROC(X, gipa(inst, "vk" #X))
+   VK_INSTANCE_FNS(LOAD_INSTANCE)
+#undef LOAD_INSTANCE
+   /* The CTS shim's exported GDPA is a stub. Resolve the real command through
+    * the created instance, then resolve device commands through that GDPA. */
+   PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
+   if (!gdpa) {
+      fputs("missing instance vkGetDeviceProcAddr\n", stderr);
+      return 2;
+   }
    uint32_t n = 0;
    CALL(EnumeratePhysicalDevices(inst, &n, NULL));
    if (n != 1) {
@@ -115,6 +128,10 @@ main(void)
                                            .queueCreateInfoCount = 1,
                                            .pQueueCreateInfos = &qi},
                      NULL, &dev));
+#define LOAD_DEVICE(X) LOAD_PROC(X, gdpa(dev, "vk" #X))
+   VK_DEVICE_FNS(LOAD_DEVICE)
+#undef LOAD_DEVICE
+#undef LOAD_PROC
    VkQueue queue;
    GetDeviceQueue(dev, qf, 0, &queue);
    VkDeviceSize step = 16;

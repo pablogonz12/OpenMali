@@ -28,6 +28,35 @@ host Vulkan loader into the binary. A device run needs its own ARM64 Vulkan
 loader and a manifest for the OpenMali ICD under test. Pin the exact executable,
 shader, ICD and driver revision when saving results.
 
+## Existing CTS shim compatibility
+
+A CTS guest may ship OpenMali's small `vk/deqp/vkshim.c` as `libvulkan.so.1`,
+not the full Khronos Vulkan loader. It exposes `vkGetInstanceProcAddr` but
+does not directly export `vkCreateInstance`; its exported
+`vkGetDeviceProcAddr` is a stub. This probe obtains global and instance
+commands through `vkGetInstanceProcAddr`, then resolves the device dispatch
+entry point through the created instance before looking up device commands.
+
+To verify the same loader shape on a Linux host with a reference ICD:
+
+```sh
+shim=$(mktemp -d)
+cc -O2 -Wall -Wextra -Werror -fPIC -shared vk/deqp/vkshim.c -ldl \
+  -o "$shim/libvulkan.so.1"
+icd=/absolute/path/to/one/reference-icd.so
+env -u VK_DRIVER_FILES -u VK_ICD_FILENAMES -u LD_PRELOAD \
+  LD_LIBRARY_PATH="$shim" MALI_ICD="$icd" timeout -k 5s 20s "$out/t_vk_sparse_ubo"
+```
+
+Record hashes of the shim, ICD, probe and SPIR-V, and keep the exit status
+and all six rows. This shim selects the ICD with `MALI_ICD`, unlike the
+manifest-based full loader. A missing ICD must fail initialization, not
+silently choose a second driver. The full loader and CTS shim each returned
+the same six readbacks on desktop RADV and lavapipe. This is reference
+evidence, not a phone pass. For an admitted phone run, use only the exact
+reviewed scratch ICD path with the existing shim; do not install or replace
+any runtime library.
+
 ## What counts as a pass
 
 All six readbacks must pass. Initial guard values, the separate-write control,
