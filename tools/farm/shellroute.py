@@ -557,14 +557,19 @@ def smoke(a):
         fl = [x for x in log.splitlines() if '"fail"' in x]
         # Every t_vk_* binary emits a final {"pass":true|false}, including completed feature-gated skips.
         # Count complete JSON records, not a substring that also appears in a truncated log.
-        passes = []
+        passes, terminal = [], None
         for line in log.splitlines():
+            if not line.strip():
+                continue
+            terminal = None   # an earlier pass does not complete a later, truncated log
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
             if isinstance(rec, dict) and "pass" in rec:
                 passes.append(rec["pass"])
+                if set(rec) == {"pass"}:
+                    terminal = rec["pass"]
         pass_lines = sum(p is True for p in passes)
         for x in log.splitlines()[-200:]:                            # kept by farmd (farm log)
             print(json.dumps({"log": n + (":" + oc if oc else ""), "line": x[:400]}), flush=True)
@@ -572,7 +577,7 @@ def smoke(a):
         if r == 134 and OOM_RE.search(log):                      # the memory bound, not a QPA crash: never let BurstGuard retry it
             print("verdict: memory_cap rc=134 in %s: the smoke run hit its memory bound; shard smaller" % n, flush=True)
             sys.exit(83)
-        ok = ok and r == 0 and not fl and bool(passes) and all(p is True for p in passes)
+        ok = ok and r == 0 and not fl and terminal is True and all(p is True for p in passes)
         print('{"test":"%s","rc":%d,"fail_lines":%d,"pass_lines":%d}' % (n, r, len(fl), pass_lines), flush=True)
     print('{"test":"summary","ok":%s}' % ("true" if ok else "false"), flush=True)
     print(f"SO_ON_PHONE {d}/libvulkan_mali.so", flush=True)

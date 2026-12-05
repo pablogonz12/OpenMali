@@ -144,6 +144,7 @@ elif op == "shell":
         d = re.split(r";|&&", c[len("cd "):])[0].strip()
         n = re.search(r"\./(t_vk_\w+)", c).group(1)
         logs = {"empty": "", "incomplete": '{"test":"triangle","ok":true}\n',
+                "earlier": '{"pass":true}\n{"test":"unfinished"',
                 "truncated": '{"pass":true',
                 "skipped": '{"test":"triangle","skipped":"feature not advertised","ok":true}\n{"pass":true}\n',
                 "failed": '{"pass":false}\n'}
@@ -158,6 +159,52 @@ elif op == "shell":
         for m in re.finditer(r"mkdir -p (\S+)", c):
             os.makedirs(P(m.group(1)), exist_ok=True)
 '''
+
+
+class ValguestEvidence(unittest.TestCase):
+    def guest(self, mode):
+        # Exercise the actual guest harness with only its two fixed directories
+        # redirected to a private fixture. No driver, device, ADB or network.
+        from pathlib import Path
+        script = (Path(HERE).parents[1] / "vk/tests/valguest.sh").read_text()
+        roots = "D=/storage/emulated/0/Download; T=/tmp/val;"
+        self.assertEqual(script.count(roots), 1)
+        script = script.replace(roots, 'D="$1"; T="$2";')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "in"
+            source.mkdir()
+            for name, value in (("val_libvulkan_mali.so", ""), ("val_stub.spv", ""),
+                                ("val_loop.txt", "1"), ("val_env.txt", ""),
+                                ("val_only.txt", "triangle,rot")):
+                (source / name).write_text(value)
+            fake = r'''#!/bin/sh
+case "$*" in
+  *"--only rot") case "$EVIDENCE_MODE" in
+      truncated) printf '%s\n' '{"pass":true'; exit 0 ;;
+      empty) exit 0 ;;
+      earlier) printf '%s\n' '{"pass":true}' 'incomplete'; exit 0 ;;
+      skipped) printf '%s\n' '{"test":"rot","skipped":"feature unavailable"}' ;;
+  esac ;;
+esac
+printf '%s\n' '{"pass":true}'
+'''
+            for n in ("t_vk_draw", "t_vk_compute", "t_vk_meta", "t_vk_feat"):
+                (source / ("val_" + n)).write_text(fake)
+            run = subprocess.run(["sh", "-s", "--", str(source), str(root / "scratch")],
+                                 input=script, capture_output=True, text=True, timeout=10,
+                                 env={"PATH": os.defpath, "EVIDENCE_MODE": mode})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            rows = [json.loads(line) for line in run.stdout.splitlines()]
+            return next(row for row in rows if row.get("test") == "summary")
+
+    def test_guest_requires_a_terminal_result_from_each_selected_case(self):
+        for mode in ("truncated", "empty", "earlier"):
+            with self.subTest(mode=mode):
+                self.assertIs(self.guest(mode)["ok"], False)
+
+    def test_guest_accepts_a_completed_feature_skip(self):
+        self.assertIs(self.guest("skipped")["ok"], True)
 
 
 class ShellRoute(unittest.TestCase):
@@ -345,7 +392,7 @@ class ShellRoute(unittest.TestCase):
         self.assertNotIn('"test":"summary","ok":true', out)
 
     def test_smoke_requires_complete_terminal_pass_record(self):
-        for mode in ("empty", "incomplete", "truncated", "failed"):
+        for mode in ("empty", "incomplete", "truncated", "failed", "earlier"):
             with self.subTest(mode=mode):
                 rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": mode})
                 self.assertIn('"test":"summary","ok":false', out)
