@@ -37,12 +37,12 @@ jobs:
         run: tools/private-lint.sh
       - name: skill-lint
         run: tools/skill-lint.sh
-      - name: ANGLE XCB external-patch contract (offline)
-        run: make -C tools/angle-compat test-contract
       # On main the "progress" job refreshes a stale diagram instead of failing the run.
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
         run: python3 tools/progress.py --check
+      - name: ANGLE XCB external-patch contract (offline)
+        run: make -C tools/angle-compat test-contract
 
   # Job B: build the ICD for the host against a pinned Mesa and run vk/check.sh on the fake backend.
   # Covered: the whole vk/check.sh (loader and direct dlopen on fake v11/v13, caps, queue, fault injection, resources,
