@@ -1687,7 +1687,7 @@ class T(unittest.TestCase):
         stale = qdir + "/20990101-000000-cmf-drv-valguest.sh.jsonl"         # another phone's older result, newest file of the directory
         open(stale, "w").write('{"line":"FOREIGN work/other-job/vk/tests/t_vk_draw.c:1059"}\n')
         qdrv = home + "/Projects/mali-gaming/scripts/quick/qdrv"
-        script(qdrv, "echo 'FAIL session not READY; fix: scripts/quick/qrestore poco'\n")
+        script(qdrv, "echo 'FAIL session not READY; fix: scripts/quick/qrestore poco'\nexit 1\n")
         env = dict(os.environ, HOME=home, PATH=self.d + "/bin:" + os.environ["PATH"], QSAFE_LOCK_OVERRIDE="1")
         run = lambda: subprocess.run(["bash", tree + "/vk/tests/valrun.sh", "A=1", "20", ""], capture_output=True, text=True, env=env, timeout=60, cwd=tree)
         r = run()
@@ -1695,12 +1695,18 @@ class T(unittest.TestCase):
         self.assertNotIn("FOREIGN", r.stdout + r.stderr)
         self.assertIn("NO RESULT", r.stderr)
         self.assertIn("session not READY", r.stderr)                        # the qdrv line is kept for the job notes
-        script(qdrv, "echo ok; echo '{\"line\":\"OTHER-PHONE\"}' >" + qdir + "/29990101-000000-poco-x4-drv-valguest.sh.jsonl; "
+        write_receipts = ("echo ok; echo '{\"line\":\"OTHER-PHONE\"}' >" + qdir + "/29990101-000000-poco-x4-drv-valguest.sh.jsonl; "
                      "echo '{\"line\":\"MINE\"}' >" + qdir + "/29990101-000001-poco-drv-valguest.sh.jsonl\n")
+        script(qdrv, write_receipts)
         r = run()                                                            # a fresh result of THIS phone only (poco is not poco-x4)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("MINE", r.stdout)
         self.assertNotIn("OTHER-PHONE", r.stdout)
+        script(qdrv, write_receipts + "exit 124\n")                        # the runner can fail after writing its own file
+        r = run()
+        self.assertEqual(r.returncode, 78, r.stdout + r.stderr)
+        self.assertIn("qdrv failed (rc=124)", r.stderr)
+        self.assertNotIn("MINE", r.stdout)
 
     def test_valrun_serial_env_and_symlinked_runs_dir(self):
         """qdrv resolves scripts/quick (a symlink to MediaDeck) and writes runs/quick THERE; quick.py reads CMF_SERIAL only: valrun must export it and look in that dir"""
@@ -2493,6 +2499,15 @@ class SmokeRoute(unittest.TestCase):
         self.assertIn("route=shell-fallback", self.kept.splitlines()[0])
         self.assertIn("session not READY", self.kept.splitlines()[0])
 
+    def test_aborted_guest_with_receipt_is_not_a_pass_or_a_fallback(self):
+        f = self.farm(dumpsys="mWakefulness=Awake")
+        self.fd.L.run_watched = lambda *a, **k: (78, "qdrv failed (rc=124)\n" + SMOKE_OUT)
+        f.verify_so = lambda *a, **k: self.fail("must not check a discarded receipt")
+        r = f.suite_smoke(dict(self.JOB), self.dev)
+        self.assertEqual(r["verdict"], "error", r)
+        self.assertIn("aborted guest smoke", r["notes"])
+        self.assertNotIn(("shell", True), self.calls)
+
     def test_without_fallback_a_missing_session_is_an_error_not_a_pass(self):
         f = self.farm(fallback=False)
         self.fd.L.run_watched = lambda *a, **k: (74, "NO RESULT: qdrv wrote no poco valguest result")
@@ -2583,6 +2598,11 @@ class SmokeRoute(unittest.TestCase):
         open(tree + "/vk/tests/valrun.sh", "w").write("VAL_SO_SHA256 old: ls -t | head -1\n")
         f.harness(tree)
         self.assertIn('-newer "$M"', open(tree + "/vk/tests/valrun.sh").read())
+        # The previous fix alone is insufficient if tee's exit hides qdrv's.
+        old = 'VAL_SO_SHA256\n-newer "$M"\n'
+        open(tree + "/vk/tests/valrun.sh", "w").write(old)
+        f.harness(tree)
+        self.assertIn('qdrv_status=${PIPESTATUS[0]}', open(tree + "/vk/tests/valrun.sh").read())
 
 
 class HoldTests(unittest.TestCase):
