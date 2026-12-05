@@ -34,6 +34,10 @@ that independent compiler toolchains produce identical ICD binaries.
   pair as a rollback option; it does not change DroidDeck's selection, restart or removal behavior.
   Supply a flat Android PanVK ZIP for the target GPU. If that driver links `libdrm_full.so`, the input must
   contain the matching helper at the root; it is copied byte for byte with the Android driver, not built by OpenMali.
+  The builder and verifier check GNU readelf metadata for ELF64 little-endian AArch64 ET_DYN and reject a
+  direct glibc `libc.so.6` dependency. The driver needs a direct `libc.so` dependency; the helper need not have
+  one. The [Android identification note](https://android.googlesource.com/platform/ndk.git/+/e1eaa981b5d6561db1d99acba7068a4c5fdacd41/parse_elfnote.py)
+  is diagnostic only. This check does not establish Bionic ABI compatibility, Android loader success, or app import.
 * Guest session: `SessionService.kt` ~l.944-960: `LinuxVulkanDriver.resolveIcdPath()` -> env `BL_VK_DRIVER=<.../icd.json>`; the runtime's
   loader wrapper turns that into the ICD file. **If `DeviceSupport.vkBridge()` is true (the default on Mali with `/dev/mali0` and no
   system Vulkan), the ICD env is not set at all**: MaliBridge is used and the imported driver is ignored.

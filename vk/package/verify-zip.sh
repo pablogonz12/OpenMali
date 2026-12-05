@@ -9,6 +9,7 @@ set -uo pipefail
 export LC_ALL=C
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P")
 . "$P/pair-id.sh"
+. "$P/android-elf.sh"
 [ $# -ge 1 ] || { echo "usage: verify-zip.sh <zip> [--t-icd path]"; exit 2; }
 zip=$(realpath "$1"); shift
 ticd=$V/out/native/t_icd
@@ -41,22 +42,17 @@ if [ "$scope" = pair ]; then
    jq -e '.libraryName == "libvulkan_panfrost.so" and
       (.kind != "linux-vulkan-icd" and .kind != "wayland-game-driver")' android/meta.json >/dev/null &&
       ok "Android metadata" || bad "Android metadata"
-   android_so=android/libvulkan_panfrost.so
-   android_dynamic=$(readelf -d "$android_so")
-   if readelf -h "$android_so" | grep -q 'Machine:.*AArch64' &&
-      grep -q 'Shared library: \[libc\.so\]' <<<"$android_dynamic" &&
-      ! grep -aqF 'libc.so.6' "$android_so"; then
-      ok "Android AArch64 Bionic ELF"
-   else
-      bad "Android library is not an AArch64 Bionic ELF"
-   fi
-   if grep -q 'Shared library: \[libdrm_full\.so\]' <<<"$android_dynamic" &&
-      [ ! -f android/libdrm_full.so ]; then
+   android_info=$(read_android_aarch64_elf android/libvulkan_panfrost.so driver) ||
+      { bad "Android driver failed AArch64 ELF/dependency checks"; exit 1; }
+   ok "Android driver AArch64 ELF/dependency metadata"
+   if android_elf_needs_helper "$android_info" && [ ! -f android/libdrm_full.so ]; then
       bad "missing Android dependency libdrm_full.so"
+      exit 1
    fi
    if [ -f android/libdrm_full.so ]; then
-      readelf -h android/libdrm_full.so | grep -q 'Machine:.*AArch64' &&
-         ok "Android libdrm_full.so AArch64 ELF" || bad "Android libdrm_full.so is not AArch64"
+      read_android_aarch64_elf android/libdrm_full.so helper >/dev/null ||
+         { bad "Android libdrm_full.so failed AArch64 ELF/dependency checks"; exit 1; }
+      ok "Android libdrm_full.so AArch64 ELF/dependency metadata"
    fi
    cd linux || exit 1
 else

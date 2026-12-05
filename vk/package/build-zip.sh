@@ -21,6 +21,7 @@ export LC_ALL=C TZ=UTC0
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P"); MESA=$V/../third_party/mesa
 . "$P/pair-id.sh"
 . "$P/package-variant.sh"
+. "$P/android-elf.sh"
 out=$P/dist
 android_zip=
 while [ "${1:-}" = "-o" ] || [ "${1:-}" = "--bundle" ]; do
@@ -145,11 +146,15 @@ J
       if grep -qxF 'libdrm_full.so' <<<"$android_entries"; then
          unzip -q -j "$android_zip" libdrm_full.so -d "$b/android"
       fi
-      android_dynamic=$(readelf -d "$b/android/libvulkan_panfrost.so")
-      if grep -q 'Shared library: \[libdrm_full\.so\]' <<<"$android_dynamic" &&
-         [ ! -f "$b/android/libdrm_full.so" ]; then
+      android_info=$(read_android_aarch64_elf "$b/android/libvulkan_panfrost.so" driver) ||
+         { echo "$var: Android driver failed AArch64 ELF/dependency checks" >&2; exit 1; }
+      if android_elf_needs_helper "$android_info" && [ ! -f "$b/android/libdrm_full.so" ]; then
          echo "$var: missing Android dependency libdrm_full.so in --bundle input" >&2
          exit 1
+      fi
+      if [ -f "$b/android/libdrm_full.so" ]; then
+         read_android_aarch64_elf "$b/android/libdrm_full.so" helper >/dev/null ||
+            { echo "$var: Android libdrm_full.so failed AArch64 ELF/dependency checks" >&2; exit 1; }
       fi
       cp "$w/libvulkan_panfrost.so" "$w/meta.json" "$w/icd.json" "$w/LICENSE" "$w/NOTICE-MESA.txt" "$w/VERSION" "$b/linux/"
       # Stock DroidDeck removes an installed non-Adreno pair on a tag match.

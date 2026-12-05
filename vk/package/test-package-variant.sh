@@ -19,7 +19,7 @@ if openmali_variant_mode invalid requested; then exit 1; fi
 w=$(mktemp -d)
 trap 'rm -rf -- "$w"' EXIT
 mkdir "$w/package"
-cp "$P/build-zip.sh" "$P/pair-id.sh" "$P/package-variant.sh" "$w/package/"
+cp "$P/build-zip.sh" "$P/pair-id.sh" "$P/package-variant.sh" "$P/android-elf.sh" "$w/package/"
 touch "$w/bundle-marker"
 build="$w/package/build-zip.sh"
 
