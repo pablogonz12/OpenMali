@@ -1856,7 +1856,8 @@ test_descriptor_bind_points(void)
    DestroyCommandPool(dev, pool, NULL);
 }
 
-int main(int argc, char **argv)
+static void
+test_cmd_preamble(void)
 {
    struct mali_cmd_profile pp = {0};
    struct mali_frame pf = {.has_colour = true, .pf_cand = true, .ndraws = 2, .samples = 1};
@@ -1903,6 +1904,22 @@ int main(int argc, char **argv)
    cpu_read_frames[0].draws = &nodrain;
    cpu_read_frames[0].ndraws = 1;
    CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "diagnostic CPU indirect still needs foreign gate drain");
+}
+
+int main(int argc, char **argv)
+{
+   bool bind_points_only = false;
+   for (int i = 1; i < argc; i++) {
+      if (!strcmp(argv[i], "--bind-points")) {
+         if (argc != 2) {
+            fprintf(stderr, "--bind-points cannot be combined with another argument\n");
+            return 2;
+         }
+         bind_points_only = true;
+      }
+   }
+   if (!bind_points_only)
+      test_cmd_preamble();
    int scene = 1;
    bool extra = false, m13 = false, loadstore = false, ringwrap = false, gate_read = false;
    for (int i = 1; i < argc; i++) {
@@ -1915,14 +1932,16 @@ int main(int argc, char **argv)
    }
    setenv("MALI_BACKEND", "fake", 1);
    setenv("MALI_FAKE_GPU", ARCH == 13 ? "v13" : ARCH == 10 ? "v10" : "v11", 1);
-   test_numwg_stream();
-   test_large_wls();
-   test_clear_words();
-   test_poly_assemble();
-   test_store_op();
-   test_stencil_store_stride_baseline();
-   test_resolve_region();
-   test_resolve_view_formats();
+   if (!bind_points_only) {
+      test_numwg_stream();
+      test_large_wls();
+      test_clear_words();
+      test_poly_assemble();
+      test_store_op();
+      test_stencil_store_stride_baseline();
+      test_resolve_region();
+      test_resolve_view_formats();
+   }
    fill_compiled();
    if (setup_kb())
       return 1;
@@ -1961,6 +1980,14 @@ int main(int argc, char **argv)
    struct mali_hw hw = make_hw();
    mali_cmd_set_hw(&hw);
    mali_cmd_set_res(&k_res);
+
+   if (bind_points_only) {
+      test_descriptor_bind_points();
+      kb_queue_destroy(&F.q);
+      printf("{\"test\":\"descriptor-bind-points\",\"arch\":%d,\"pass\":%s}\n",
+             ARCH, g_fail ? "false" : "true");
+      return g_fail ? 1 : 0;
+   }
 
    DFN(CreateCommandPool);
    DFN(EndCommandBuffer);
