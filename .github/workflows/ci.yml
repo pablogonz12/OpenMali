@@ -66,7 +66,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config git bison flex glslang-tools binutils \
+            build-essential pkg-config git bison flex glslang-tools binutils jq zip unzip \
             python3-venv python3-dev \
             libdrm-dev libelf-dev libudev-dev libzstd-dev libexpat1-dev zlib1g-dev \
             libvulkan-dev vulkan-tools \
@@ -119,6 +119,8 @@ jobs:
 
       - name: vk/check.sh (builds the ICD, fake backend)
         run: timeout 600 vk/check.sh
+      - name: Reproduce and verify the hosted native TESTONLY ZIP (no device)
+        run: bash vk/package/test-native-reproducible-zip.sh
 
   # Job C: refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
   progress:

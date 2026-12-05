@@ -10,6 +10,11 @@ The default is `a64-glibc a64-glibc-wsi`. Steam's CEF/ANGLE web helper and GLX (
 X11-less build dies there with "VK_KHR_xlib_surface missing"; `a64-glibc-wl` is kept for A/B only.
 Build inputs come from `../out/<variant>/` (`../cross/build-cross.sh all`, `../build.sh`).
 
+Names, `VERSION` and ZIP timestamps use the source commit timestamp in UTC by default. To pin a different
+release time (or package outside Git), set `SOURCE_DATE_EPOCH` to Unix seconds. Given the same tool versions,
+source and payload bytes, packaging normalizes file mode, timestamp and entry order. This does not claim
+that independent compiler toolchains produce identical ICD binaries.
+
 ## How the app imports a driver (upstream/DroidDeck sources)
 
 * Plain zip: `LinuxVulkanDriverManager.installDriver()` takes the **first** `libvulkan_{freedreno,panfrost,radeon}*.so` and `meta.json`
@@ -72,6 +77,9 @@ For an `a64-glibc-wsi` pair, the verifier also checks the fixed manifest paths, 
 `libdrm_full.so` dependency, and recomputes the checksum list covering the manifest and both halves. This is
 an integrity check, not a signature, an Android linker run, or a stock-app acceptance test.
 `bash test-pair-archive.sh <flat-panvk-android.zip>` exercises a real ARM64 input that needs the helper.
+`bash test-reproducible-zip.sh <flat-panvk-android.zip>` checks byte-for-byte repeats of both ZIP types.
+Hosted CI separately runs `bash test-native-reproducible-zip.sh` after `vk/check.sh`; this verifies only the
+native TESTONLY package built on that runner, not the ARM pair, a stock app import, or a hardware rollback.
 
 Run the host-only rollback identity regression with
 `bash test-pair-identity.sh <verified-glibc-wsi.so> <flat-android-driver.zip>`.

@@ -13,11 +13,8 @@ trap 'rm -rf "$w"' EXIT
 export TMPDIR="$w/tmp"
 mkdir -p "$TMPDIR" "$w/package" "$w/out/a64-glibc-wsi" "$w/android"
 cp "$P/build-zip.sh" "$P/pair-id.sh" "$w/package/"
-# Pin the wall date for the collision regression (and avoid a midnight flake).
-mkdir "$w/bin"
-printf '#!/bin/sh\nprintf "%%s\\n" 20261202\n' > "$w/bin/date"
-chmod +x "$w/bin/date"
-export PATH="$w/bin:$PATH"
+# Pin the release date for the collision regression (also works outside Git).
+export SOURCE_DATE_EPOCH=1796169600
 
 build_tag() {
     local dest=$1 input=$2 files
