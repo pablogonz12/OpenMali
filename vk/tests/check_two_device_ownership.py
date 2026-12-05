@@ -30,10 +30,18 @@ def check(meta, icd, gpu, first, preload):
     phase = None
     allocs, frees = Counter(), Counter()
     failures = []
+    peer_phase = f"destroy peer {first}"
+    peer = "0" if first == "A" else "1"
+    survivor = "1" if first == "A" else "0"
+    live_before_peer_destroy = Counter()
     for line in run.stderr.splitlines():
         if line.startswith("interleave: "):
             phase = line.removeprefix("interleave: ")
-            phases[phase] = []
+            if phase in phases:
+                failures.append(f"duplicate phase: {phase}")
+            phases.setdefault(phase, [])
+            if phase == peer_phase:
+                live_before_peer_destroy = allocs - frees
         elif line.startswith("mali-fake: "):
             event = line.removeprefix("mali-fake: ")
             if phase:
@@ -47,7 +55,36 @@ def check(meta, icd, gpu, first, preload):
     if allocs != frees:
         failures.append(f"BO lifetime mismatch: missing {dict(allocs - frees)}, extra {dict(frees - allocs)}")
 
-    survivor = "1" if first == "A" else "0"
+    ordered = (
+        "record survivor preload", "record survivor fill", peer_phase,
+        "peer destroyed", "submit survivor", "done",
+    )
+    timeline = list(phases)
+    if not all(p in phases for p in ordered) or sorted(ordered, key=timeline.index) != list(ordered):
+        failures.append(f"survivor record/destroy/submit out of order: {timeline}")
+
+    # The backend reports EXEC and COH BOs only. At the peer boundary,
+    # these logged allocations must all close on the peer, and none on
+    # the survivor. Final alloc/free equality alone cannot prove this.
+    peer_live = Counter({
+        bo: count for bo, count in live_before_peer_destroy.items()
+        if bo.startswith(f"dev{peer} ")
+    })
+    during_destroy = phases.get(peer_phase, [])
+    peer_frees = Counter(event.removeprefix("free ") for event in during_destroy
+                         if event.startswith("free "))
+    if not peer_live or peer_frees != peer_live:
+        failures.append(f"{peer_phase}: expected peer-only frees {dict(peer_live)}, got {dict(peer_frees)}")
+
+    recorded_bos = [
+        event.removeprefix("COH BO ")
+        for phase in ("record survivor preload", "record survivor fill")
+        for event in phases.get(phase, [])
+        if event.startswith(f"COH BO dev{survivor} ")
+    ]
+    if not recorded_bos or any(live_before_peer_destroy[bo] != 1 for bo in recorded_bos):
+        failures.append("survivor's recorded COH BOs are not live at peer teardown")
+
     for device, owner in (("A", "0"), ("B", "1"), ("survivor", survivor)):
         for op in ("preload", "fill"):
             phase = f"record {device} {op}"

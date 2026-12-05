@@ -308,32 +308,48 @@ case_interleave(const struct dev_ctx *a, const struct dev_ctx *b)
    fprintf(stderr, "interleave: submit A\n");
    TRY(submit_recorded(ca));
    rm_pass(&pa);
-   fprintf(stderr, "interleave: done\n");
-   report("interleave", "pixels: fake backend");
+   fprintf(stderr, "interleave: warmup done\n");
    return 1;
 }
 
-static void
+static VkResult
 destroy_ctx(const struct dev_ctx *ctx)
 {
    use_ctx(ctx);
-   DeviceWaitIdle(dev);
+   VkResult idle = DeviceWaitIdle(dev);
    DestroyFence(dev, fence, NULL);
    DestroyCommandPool(dev, pool, NULL);
    DestroyDevice(dev, NULL);
+   return idle;
 }
 
+/* Keep a recorded command and its image/buffer live throughout peer
+ * teardown. The peer must not release any of these allocations. */
 static int
-case_survivor(void)
+case_survivor(const struct dev_ctx *survivor, const struct dev_ctx *peer, char peer_label)
 {
    struct pass_objs pass = {0};
-   TRY(mk_pass(&pass));
-   VkCommandBuffer cb = rec_pass(&pass, "survivor", 0xc0c0c0c0u);
-   CHECK(cb, "record survivor");
+   use_ctx(survivor);
+   fprintf(stderr, "interleave: setup survivor objects\n");
+   VkCommandBuffer cb = mk_pass(&pass) ? rec_pass(&pass, "survivor", 0xc0c0c0c0u) : VK_NULL_HANDLE;
+
+   fprintf(stderr, "interleave: destroy peer %c\n", peer_label);
+   VkResult idle = destroy_ctx(peer);
+   fprintf(stderr, "interleave: peer destroyed\n");
+   use_ctx(survivor);
+   if (!cb || idle != VK_SUCCESS) {
+      if (cb)
+         FreeCommandBuffers(dev, pool, 1, &cb);
+      rm_pass(&pass);
+      CHECK(idle == VK_SUCCESS, "peer wait idle: %d", idle);
+      CHECK(cb, "record survivor");
+   }
+
    fprintf(stderr, "interleave: submit survivor\n");
    TRY(submit_recorded(cb));
    rm_pass(&pass);
    fprintf(stderr, "interleave: done\n");
+   report("interleave", "pixels: fake backend");
    return 1;
 }
 
@@ -1316,11 +1332,15 @@ main(int argc, char **argv)
          printf("{\"fail\":\"pool/fence B\"}\n");
          return 1;
       }
+      const struct dev_ctx *peer = destroy_a_first ? &a : &b;
+      const struct dev_ctx *survivor = destroy_a_first ? &b : &a;
       ok = case_interleave(&a, &b);
-      destroy_ctx(destroy_a_first ? &a : &b);
-      use_ctx(destroy_a_first ? &b : &a);
-      if (ok)
-         ok = case_survivor();
+      if (ok) {
+         ok = case_survivor(survivor, peer, destroy_a_first ? 'A' : 'B');
+      } else {
+         destroy_ctx(peer);
+         use_ctx(survivor);
+      }
    }
    if (CASE_ON("buf")) ok &= case_buf();
    if (ok && CASE_ON("fill")) ok &= case_fill();
