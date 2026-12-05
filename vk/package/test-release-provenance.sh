@@ -41,7 +41,7 @@ echo "OK: exact clean source and digest required; staged bytes match only their 
    fixture="$w/git-fixture"
    git init --quiet --template="" --object-format=sha1 --initial-branch=fixture "$fixture"
    git -C "$fixture" config user.name "OpenMali release fixture"
-   git -C "$fixture" config user.email "fixture@example.invalid"
+   git -C "$fixture" config user.email "fixture.invalid"
    mkdir "$fixture/vk"
    printf '%s\n' 'first fixture revision' >"$fixture/README.md"
    git -C "$fixture" add README.md
