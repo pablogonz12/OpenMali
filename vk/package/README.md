@@ -75,7 +75,8 @@ The laptop has no aarch64 loader/qemu, so `ldd` of the aarch64 libs is not runna
 `VK_DRIVER_FILES/VK_ICD_FILENAMES` set to the unpacked `icd.json`, `MALI_BACKEND=fake`, `MALI_FAKE_GPU=v11` and `v13`.
 Last result: all three zips pass.
 
-For an `a64-glibc-wsi` pair, the verifier also checks the fixed manifest paths, Android AArch64/Bionic ELF and
+The verifier requires Python 3 for exact ZIP membership and checks checksums against the complete payload list.
+Only verify packages from a trusted source; the native verifier loads the ICD after the checks. For an `a64-glibc-wsi` pair, it also checks the fixed manifest paths, Android AArch64/Bionic ELF and
 `libdrm_full.so` dependency, and recomputes the checksum list covering the manifest and both halves. This is
 an integrity check, not a signature, an Android linker run, or a stock-app acceptance test.
 `bash test-pair-archive.sh <flat-panvk-android.zip>` exercises a real ARM64 input that needs the helper.

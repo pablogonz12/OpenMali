@@ -17,13 +17,19 @@ fail=0
 ok()   { echo "ok    $*"; }
 bad()  { echo "FAIL  $*"; fail=1; }
 
+scope=$(python3 -B "$P/package_archive.py" "$zip") ||
+   { bad "ZIP member inventory"; exit 1; }
 scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 unzip -q "$zip" -d "$scratch" || { echo "FAIL  unzip"; exit 1; }
 cd "$scratch" || exit 1   # scratch dir is ours; nothing in it is executed except via explicit paths below
 
-scope=flat
-if [ -f manifest.json ]; then
-   scope=pair
+if [ "$scope" = pair ]; then
+   # Only preflight-admitted fixed payload filenames take part in the manifest.
+   pair_payload=(manifest.json android/*.so android/meta.json
+      linux/LICENSE linux/NOTICE-MESA.txt linux/VERSION linux/icd.json linux/libvulkan_panfrost.so linux/meta.json)
+   sha256sum "${pair_payload[@]}" | cmp -s - SHA256SUMS ||
+      { bad "pair SHA256SUMS"; exit 1; }
+   ok "pair SHA256SUMS"
    jq -e '(.tag | type == "string" and length <= 64 and test("^PanVK-MaliOpen-[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")) and
       .package == "PanVK-MaliOpen" and (.version | type == "string" and length > 0) and
       .drivers.android.path == "android" and .drivers.linux.path == "linux"' manifest.json >/dev/null ||
@@ -52,12 +58,12 @@ if [ -f manifest.json ]; then
       readelf -h android/libdrm_full.so | grep -q 'Machine:.*AArch64' &&
          ok "Android libdrm_full.so AArch64 ELF" || bad "Android libdrm_full.so is not AArch64"
    fi
-   # Recompute the complete list instead of trusting paths or coverage supplied by the ZIP.
-   sha256sum manifest.json android/* linux/* | cmp -s - SHA256SUMS &&
-      ok "pair SHA256SUMS" || bad "pair SHA256SUMS"
    cd linux || exit 1
 else
-   sha256sum -c --quiet SHA256SUMS 2>/dev/null && ok "SHA256SUMS" || bad "SHA256SUMS"
+   flat_payload=(LICENSE NEEDED.txt NOTICE-MESA.txt README.txt VERSION icd.json libvulkan_panfrost.so meta.json)
+   sha256sum "${flat_payload[@]}" | cmp -s - SHA256SUMS ||
+      { bad "flat SHA256SUMS"; exit 1; }
+   ok "flat SHA256SUMS"
 fi
 
 for f in meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION; do
