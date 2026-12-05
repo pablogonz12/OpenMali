@@ -19,16 +19,41 @@
 #include "mali_cs_emit.h"
 #include "mali_event.h"
 #include "mali_private.h"
+#include "mali_pixel_hist.h"
 
 #define MALI_CMD_WROTE_MAX 64
 
 struct mali_cmd_buffer;
+struct mali_cmd_profile {
+   double setup, marks, prepare, indirect, graphics, compute, ops, concat, submit;
+   unsigned passes, draws, dispatches, meta_ops, sync_ops, gpu_write_bos, write_overflow;
+   uint64_t pixel_passes, pixel_area, pixel_fb, pixel_load, pixel_clear, pixel_dontcare, pixel_msaa;
+   unsigned pixel_big_w, pixel_big_h, pixel_fb_w, pixel_fb_h;
+   struct mali_pixel_hist pixel_hist;
+   uint64_t preload_modes[MALI_PF_NMODES], preload_px_intersect, preload_px_always;
+};
+static inline void
+mali_profile_preload(struct mali_cmd_profile *p, const struct mali_frame *f, uint64_t area)
+{
+   if (!f->has_colour || f->colour.clear || f->colour.dont_care || f->profile_colour_dontcare)
+      return;
+   enum mali_pf_mode mode = mali_preload_mode(f);
+   p->preload_modes[mode]++;
+   if (mode == MALI_PF_INTERSECT)
+      p->preload_px_intersect += area;
+   else
+      p->preload_px_always += area;
+}
+extern _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 /* The reason is copied when retained for rate limiting. */
 void mali_cmd_unsupported(struct mali_cmd_buffer *cmd, const char *what);
 
 /* A render target or depth image as the command buffer needs it. */
 struct mali_cmd_target {
    uint64_t va;
+   uint64_t crc_va;
+   uint32_t crc_row_stride;
+   struct mali_crc_state *crc_state;
    uint32_t row_stride;
    unsigned width, height;
    const struct mali_rtfmt *rt;   /* colour: NULL = R8G8B8A8_UNORM */
@@ -62,11 +87,18 @@ struct mali_cmd_res_ops {
 void mali_cmd_set_res(const struct mali_cmd_res_ops *ops);
 void mali_cmd_set_hw(const struct mali_hw *hw);   /* copied; NULL clears. Without it submit returns VK_ERROR_FEATURE_NOT_PRESENT */
 
+enum mali_cmd_bind_index {
+   MALI_BIND_GRAPHICS,
+   MALI_BIND_COMPUTE,
+   MALI_BIND_COUNT,
+};
+
 struct mali_cmd_descriptors {
    unsigned nsets;
    uint64_t set_va[MALI_CMD_SETS];
    uint32_t set_bytes[MALI_CMD_SETS];
    unsigned ndyn;
+   /* Dynamic buffer descriptors, packed with the bind-time offsets. */
    uint32_t dyn_desc[MALI_MAX_DYN][8];
 };
 
@@ -93,8 +125,9 @@ struct mali_cmd_buffer {
    uint32_t vb_size[MALI_MAX_VB];
    uint32_t vb_stride[MALI_MAX_VB];   /* stride from vkCmdBindVertexBuffers2/3KHR setStride (used when the pipeline's VERTEX_INPUT_BINDING_STRIDE is dynamic) */
    uint8_t push[2][MALI_PUSH_MAX];
-   struct mali_cmd_descriptors descriptors[2]; /* graphics, compute; dynamic offsets are packed at bind time */
+   struct mali_cmd_descriptors descriptors[MALI_BIND_COUNT];
    uint64_t ib_va;       /* bound index buffer, offset applied (0 = none) */
+   bool ib_null;         /* explicitly bound VK_NULL_HANDLE, not an unmapped buffer */
    uint32_t ib_bytes;
    const uint8_t *ib_cpu;   /* CPU view of ib_va (NULL = unmapped) */
    unsigned ib_size;     /* bytes per index */
@@ -120,6 +153,24 @@ static inline struct mali_cmd_buffer *
 mali_cmd_buffer_from_vk(struct vk_command_buffer *cmd)
 {
    return container_of(cmd, struct mali_cmd_buffer, vk);
+}
+
+/* These records read application data while building the command stream,
+ * rather than in the GPU stream behind its semaphore waits. */
+static inline bool
+mali_cmd_has_cpu_reads(const struct mali_cmd_buffer *cmd)
+{
+   for (unsigned i = 0; i < cmd->nframes; i++) {
+      if (cmd->frames[i].any_ind_cpu || cmd->frames[i].poly_cpu)
+         return true;
+      /* MALI_IND_CPU=1 intentionally suppresses the intra-command drain, but
+       * does not make its CPU argument read safe across foreign gates. */
+      if (cmd->frames[i].any_ind)
+         for (unsigned j = 0; j < cmd->frames[i].ndraws; j++)
+            if (cmd->frames[i].draws[j].ind && !cmd->frames[i].draws[j].ind_va)
+               return true;
+   }
+   return false;
 }
 
 /* M12/M13 hooks (mali_cmd.c): append a finished frame / an ops frame; ops recorded inside a render pass are deferred until it ends. */
@@ -178,6 +229,8 @@ VKAPI_ATTR void VKAPI_CALL mali_CmdDrawIndirectCount(VkCommandBuffer, VkBuffer, 
 VKAPI_ATTR void VKAPI_CALL mali_CmdDrawIndexedIndirectCount(VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL mali_CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL mali_CmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL mali_CmdDrawMultiEXT(VkCommandBuffer, uint32_t, const VkMultiDrawInfoEXT *, uint32_t, uint32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL mali_CmdDrawMultiIndexedEXT(VkCommandBuffer, uint32_t, const VkMultiDrawIndexedInfoEXT *, uint32_t, uint32_t, uint32_t, const int32_t *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdBeginRendering(VkCommandBuffer, const VkRenderingInfo *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdEndRendering(VkCommandBuffer);
 VKAPI_ATTR void VKAPI_CALL mali_CmdClearColorImage(VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t,

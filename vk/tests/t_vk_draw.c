@@ -32,6 +32,7 @@ static float g_pcfs[4] = {0.75f, 0.25f, 0.5f, 1.0f};   /* MODE_PUSHFS fragment c
 static VkFormat g_texfmt, g_texvfmt;   /* MODE_TEX source image / view format (0 = R8G8B8A8_UNORM; differs = MUTABLE_FORMAT) */
 static const float *g_clear_f;   /* clear the colour attachment to these four floats (SNORM / UNORM16 / float RAW targets) */
 static int g_nofs;      /* pipeline without a fragment stage (depth/stencil-only draw, no rasterizer discard) */
+static int g_no_color_blend; /* 1: no FS colour output; 2: colour attachment 0 unused */
 static int g_hostread;  /* record the colour-write -> HOST_READ dependency: the test reads the image through its mapping */
 static int g_sparse;    /* vertex attributes at locations 0 and 2 (layout_skip): the skipped slot 1 is filled by the driver */
 static int g_clearzs;   /* clearquad: the CmdClearAttachments after the draw also clears depth+stencil of the sub-rect */
@@ -251,6 +252,7 @@ scene_create(struct scene *s, int depth)
    s->mode = mode;
    s->depth = depth;
    const char *vsn = g_inst ? "inst_attr.vert.spv" : g_sparse ? "rot_sparse.vert.spv" : g_fx.on ? "fxz.vert.spv" : "rot.vert.spv", *fsn = "var.frag.spv";
+   if (g_no_color_blend == 1) fsn = "no_color.frag.spv";
    if (g_fx.dual) fsn = "dual.frag.spv";
    if (mode == MODE_TEX) { vsn = "tex.vert.spv"; fsn = "tex.frag.spv"; }
    if (mode == MODE_UBO || mode == MODE_DESCUPD || mode == MODE_SETS8) fsn = "ubo.frag.spv";
@@ -384,6 +386,7 @@ scene_create(struct scene *s, int depth)
    if (g_nocol)
       ad[0] = ad[1];   /* the depth attachment becomes attachment 0; the colour image is created but not attached */
    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   if (g_no_color_blend == 2) cref.attachment = VK_ATTACHMENT_UNUSED;
    VkAttachmentReference rref = {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
    VkAttachmentReference dref = {datt_i, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
    VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = g_nocol ? 0 : 1,
@@ -581,6 +584,13 @@ scene_create(struct scene *s, int depth)
       rs.frontFace = g_st.cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
    }
    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
+   if (g_no_color_blend) {
+      cba.blendEnable = VK_TRUE;
+      cba.srcColorBlendFactor = cba.dstColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+      cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+      cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+      cba.colorBlendOp = cba.alphaBlendOp = VK_BLEND_OP_ADD;
+   }
    if (g_fx.on) {
       rs.cullMode = g_fx.dyn ? VK_CULL_MODE_NONE : g_fx.cull;
       rs.frontFace = (g_fx.cw != 0) != (g_fx.dyn != 0) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -596,6 +606,10 @@ scene_create(struct scene *s, int depth)
    }
    VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = g_nocol ? 0 : 1, .pAttachments = &cba};
+   if (g_no_color_blend) {
+      cbs.blendConstants[0] = 0.1f; cbs.blendConstants[1] = 0.2f;
+      cbs.blendConstants[2] = 0.3f; cbs.blendConstants[3] = 0.4f;
+   }
    if (g_fx.on && g_fx.logic) { cbs.logicOpEnable = VK_TRUE; cbs.logicOp = (VkLogicOp)(g_fx.logic - 1); }
    VkDynamicState dyn[11] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
                             VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -2178,6 +2192,15 @@ alpha_hist(const char *tag, struct scene *s)
           tag, b[0], b[1], b[2], b[3], b[4], b[5]);
 }
 
+/* the colour readback memory is only HOST_VISIBLE: make the GPU's writes visible to the host mapping before it is read */
+static void
+inval_col(struct scene *s)
+{
+   VkMappedMemoryRange mmr = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s->colmem, .offset = 0,
+                              .size = VK_WHOLE_SIZE};
+   InvalidateMappedMemoryRanges(dev, 1, &mmr);
+}
+
 /* Does loadOp LOAD restore every sample? pass 1 clears and draws A (store, resolve), pass 2 LOADs with no
  * draw at all and stores/resolves again: coverage must be identical to pass 1. This isolates the preload
  * from the second draw, so a shortfall is the per-sample restore and not geometry or depth. */
@@ -2195,17 +2218,27 @@ load_roundtrip(const char *name)
    VkFence f;
    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    CHECK(CreateFence(dev, &fi, NULL, &f) == VK_SUCCESS, "fence");
+   g_hostread = 1;   /* colour-write -> HOST_READ dependency in scene_draw: the coverage is read through the mapping */
    int ok = scene_create(&s, 0);
    g_load = 0;
+   if (ok) {   /* known destination: the resolve target must not hold stale nonzero alpha that could fake coverage */
+      memset(s.px, 0, (size_t)s.pitch * H);
+      VkMappedMemoryRange z = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s.colmem, .offset = 0,
+                               .size = VK_WHOLE_SIZE};
+      FlushMappedMemoryRanges(dev, 1, &z);
+   }
    float AB[1][4] = {{1, 0, -.5f, 0}};
    uint32_t c1 = 0, c2 = 0;
    if (ok) ok = scene_draw(&s, 1, AB, f);          /* pass 1: clear + A, stored and resolved */
-   if (ok) c1 = count_cov(&s);
+   if (ok) { inval_col(&s); c1 = count_cov(&s); }
+   /* The deferred resolve (storeOp STORE + resolve attachment) used to read a 0x0 region and copy nothing, so c1 was
+    * 0 and the c1==c2==c3 compares below were 0 == 0. A pass that rendered nothing is a failure, not a match. */
+   CHECK(g_fake || c1 > 1000, "%s: coverage %u - the MSAA store/resolve path produced no pixels (vacuous compare)", name, c1);
    if (!g_fake) alpha_hist("after_pass1", &s);
    s.second = 1;
    if (ok) ok = scene_draw(&s, 0, AB, f);          /* pass 2: LOAD, no draws, store + resolve */
    s.second = 0;
-   if (ok) c2 = count_cov(&s);
+   if (ok) { inval_col(&s); c2 = count_cov(&s); }
    if (!g_fake) alpha_hist("after_load_no_draw", &s);
    /* stage 3: LOAD then DRAW a triangle that covers nothing new (the same A again): if the draw drops the samples
     * the preload restored, coverage falls here; if it keeps them, coverage is unchanged and the loss in the real
@@ -2214,7 +2247,7 @@ load_roundtrip(const char *name)
    if (ok) ok = scene_draw(&s, 1, AB, f);
    s.second = 0;
    uint32_t c3 = 0;
-   if (ok) c3 = count_cov(&s);
+   if (ok) { inval_col(&s); c3 = count_cov(&s); }
    if (!g_fake) alpha_hist("after_load_and_same_draw", &s);
    if (ok) {
       if (g_fake) {
@@ -2226,6 +2259,7 @@ load_roundtrip(const char *name)
                 name, c1, c2, c3, c1 == c2 && c1 == c3 ? "true" : "false");
       }
    }
+   g_hostread = 0;
    scene_destroy(&s);
    DestroyFence(dev, f, NULL);
    g_msaa = 0;
@@ -3449,6 +3483,19 @@ main(int argc, char **argv)
    GetDeviceQueue(dev, 0, 0, &queue);
 
    int ok = 1;
+   if (g_only && (CASE_ON("no_color_blend") || CASE_ON("unused_color_blend"))) {
+      struct scene s = {.mode = MODE_TRI};
+      VkFence fence = VK_NULL_HANDLE;
+      VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      float rot[1][4] = {{1, 0, 0, 0}};
+      g_no_color_blend = CASE_ON("unused_color_blend") ? 2 : 1;
+      ok &= scene_create(&s, 0);
+      if (ok) ok &= CreateFence(dev, &fi, NULL, &fence) == VK_SUCCESS;
+      if (ok) ok &= scene_draw(&s, 1, rot, fence);
+      scene_destroy(&s);
+      if (fence) DestroyFence(dev, fence, NULL);
+      g_no_color_blend = 0;
+   }
    if (CASE_ON("triangle") || CASE_ON("rot")) ok &= test_triangle();
    if (ok && g_only && CASE_ON("indirect_gpu")) ok &= test_indirect_gpu();
    if (ok && g_only && CASE_ON("blitreplay")) ok &= test_blitreplay();   /* --only only: it allocates two 800x600 images */

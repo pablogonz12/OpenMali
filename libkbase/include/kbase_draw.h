@@ -62,6 +62,7 @@ void kb_draw_attr_1d(uint32_t *d, uint32_t pixfmt, unsigned table, unsigned buff
 /* Turn a kb_draw_attr_1d attribute into an instance-rate one with `divisor` >= 1 (1 = plain instance counter, POT = type 2, NPOT = type 3).
  * Divisor 0 has no hardware form: the caller uses divisor 1 with stride 0 (panvk). */
 void kb_draw_attr_instance(uint32_t *d, uint32_t divisor);
+void kb_draw_attr_instance_base(uint32_t *d, uint32_t divisor, uint32_t stride, uint32_t first_instance);
 /* Attribute used as "unused" filler (invalid table 17 -> out-of-bounds behaviour). */
 void kb_draw_attr_unused(uint32_t *d);
 /* Attribute of type "vertex packet": the FS's view of the hardware varying buffer (table 61). */

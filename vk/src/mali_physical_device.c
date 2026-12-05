@@ -120,7 +120,7 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .maxFragmentOutputAttachments = 4,
       .maxFragmentDualSrcAttachments = 1,   /* dualSrcBlend: blend shader, attachment 0 */
       .maxFragmentCombinedOutputResources = 4,
-      .maxComputeSharedMemorySize = 16384,
+      .maxComputeSharedMemorySize = 32768,
       .maxComputeWorkGroupCount = {65535, 65535, 65535},
       .maxComputeWorkGroupInvocations = 128,
       .maxComputeWorkGroupSize = {128, 128, 64},
@@ -129,6 +129,7 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .mipmapPrecisionBits = 4,
       .maxDrawIndexedIndexValue = 0xffffffffu,
       .maxDrawIndirectCount = 0xffff,   /* multiDrawIndirect: record_indirect/expand_indirect expand any drawCount x stride (t_vk_feat mdilimit); spec minimum with the feature is 2^16-1 */
+      .maxMultiDrawCount = 2048,
       .maxSamplerLodBias = 2.0f,
       .maxSamplerAnisotropy = 16.0f,
       /* robustness2 requires both alignment limits: 1 or 4 for storage, a 1..256 power of two for uniform. The bound is
@@ -233,6 +234,8 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
    p->maxComputeWorkgroupSubgroups = p->maxComputeWorkGroupInvocations / subgroup_size;
    p->storageTexelBufferOffsetAlignmentBytes = p->minTexelBufferOffsetAlignment;
    p->uniformTexelBufferOffsetAlignmentBytes = p->minTexelBufferOffsetAlignment;
+   p->storageTexelBufferOffsetSingleTexelAlignment = false;
+   p->uniformTexelBufferOffsetSingleTexelAlignment = false;
    p->maxBufferSize = 1u << 30;
    p->provokingVertexModePerPipeline = false;   /* the bit lives in the per-render-pass FBD and tiler context */
    p->transformFeedbackPreservesTriangleFanProvokingVertex = false;
@@ -428,6 +431,7 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .EXT_custom_border_color = true,       /* t_vk_feat cbc: runtime border_color_value -> sampler descriptor words 4..7 (same path as the fixed colours) */
       .KHR_maintenance5 = true,              /* t_vk_feat maint5: BindIndexBuffer2, module-less stages (zink requires it, STEAM-GAPS.md) */
       .EXT_vertex_attribute_divisor = true, .KHR_vertex_attribute_divisor = true,   /* t_vk_feat divisor */
+      .EXT_multi_draw = true,
       .KHR_shader_integer_dot_product = true, /* t_vk_feat intdot */
       .KHR_maintenance6 = true,              /* t_cmd: BindDescriptorSets2/PushConstants2 == 1.0 forms */
       .EXT_extended_dynamic_state = true,   /* core 1.3 setters (runtime-tracked, read in mali_cmd.c snapshot); t_vk_draw dyn cull/depth/stencil/topology, t_angle_seq procaddr */
@@ -455,6 +459,8 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .KHR_get_memory_requirements2 = true, .KHR_bind_memory2 = true, .KHR_dedicated_allocation = true, .KHR_image_format_list = true,
       .KHR_driver_properties = true, .KHR_shader_draw_parameters = true,
       .KHR_storage_buffer_storage_class = true, .KHR_relaxed_block_layout = true, .KHR_sampler_mirror_clamp_to_edge = true,
+      .KHR_16bit_storage = true, .KHR_8bit_storage = true,   /* existing tested SSBO access: t_vk_feat int16/int8 */
+      .EXT_texel_buffer_alignment = true,   /* same 256-byte alignment as core; no single-texel relaxation */
       .KHR_shader_non_semantic_info = true,
       .EXT_shader_demote_to_helper_invocation = true,   /* feature shaderDemoteToHelperInvocation: t_vk_feat demote */
       .EXT_subgroup_size_control = true,                /* t_vk_feat sgctl */
@@ -509,6 +515,7 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .shaderSampledImageArrayNonUniformIndexing = true, .descriptorBindingPartiallyBound = true,
       .descriptorBindingSampledImageUpdateAfterBind = true, .descriptorBindingUpdateUnusedWhilePending = true,
       .multiDrawIndirect = true,
+      .multiDraw = true,
       .sampleRateShading = true,   /* 1-sample: sample shading is a no-op (t_vk_feat samplerate); 4-sample per-sample shading needs MALI_EXPERIMENTAL_MSAA=1 (t_vk_draw msaa_sample_shading) */
       .depthClamp = true,          /* t_vk_draw fx_depth_clamp */
       .drawIndirectFirstInstance = true, .fullDrawIndexUint32 = true, .samplerAnisotropy = true, .wideLines = true, .shaderStorageImageExtendedFormats = true, .shaderStorageImageWriteWithoutFormat = true /* t_vk_feat storfmt_nf (hardware pixels; smoke) */, .samplerMirrorClampToEdge = true,
@@ -524,6 +531,7 @@ mali_physical_device_init(struct mali_physical_device *pdev, struct mali_instanc
       .shaderInt64 = true,                                              /* t_vk_feat int64 */
       .shaderInt16 = true, .storageBuffer16BitAccess = true,            /* t_vk_feat int16 */
       .shaderInt8 = true, .storageBuffer8BitAccess = true,              /* t_vk_feat int8 */
+      .texelBufferAlignment = true,   /* t_steam_caps: feature enablement and limits */
       .subgroupSizeControl = true, .computeFullSubgroups = true,        /* t_vk_feat sgctl */
       .inlineUniformBlock = true,  /* t_vk_feat inlineub */
       .shaderDemoteToHelperInvocation = true,                           /* t_vk_feat demote */

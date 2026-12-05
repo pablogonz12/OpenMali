@@ -14,12 +14,14 @@
 #include <dlfcn.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/eventfd.h>
 
 static int g_fail;
 static const char *g_only;
@@ -518,6 +520,188 @@ test_timeline(int n)
    return 1;
 }
 
+struct extwait_test {
+   VkSemaphore semaphore;
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   bool done;
+   bool submitted;
+   VkResult result, idle_result;
+};
+
+static void *
+extwait_submit(void *arg)
+{
+   struct extwait_test *t = arg;
+   VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                       .pWaitSemaphores = &t->semaphore, .pWaitDstStageMask = &stage };
+   VkResult r = QueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+   pthread_mutex_lock(&t->lock);
+   t->result = r;
+   t->submitted = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   VkResult idle = r == VK_SUCCESS ? QueueWaitIdle(queue) : r;
+   pthread_mutex_lock(&t->lock);
+   t->idle_result = idle;
+   t->done = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+
+/* Fake backend accepts eventfd as a sync-file stand-in. Keep the signal under
+ * test control so a wait that erroneously finishes early is unambiguous. */
+static int
+test_extwait(void)
+{
+   int fd = eventfd(0, EFD_CLOEXEC);
+   CHECK(fd >= 0, "eventfd");
+   int imported_fd = dup(fd);
+   CHECK(imported_fd >= 0, "dup eventfd");
+   VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+   struct extwait_test t = { .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+   CHECK(CreateSemaphore(dev, &ci, NULL, &t.semaphore) == VK_SUCCESS, "semaphore");
+   VkImportSemaphoreFdInfoKHR ii = { .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+      .semaphore = t.semaphore, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = imported_fd };
+   CHECK(ImportSemaphoreFdKHR(dev, &ii) == VK_SUCCESS, "import eventfd");
+   pthread_t thread;
+   CHECK(pthread_create(&thread, NULL, extwait_submit, &t) == 0, "submit thread");
+   struct timespec deadline;
+   clock_gettime(CLOCK_REALTIME, &deadline);
+   deadline.tv_nsec += 500000000;
+   if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+   pthread_mutex_lock(&t.lock);
+   while (!t.submitted && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
+   bool early = t.submitted;
+   pthread_mutex_unlock(&t.lock);
+   uint64_t one = 1;
+   ssize_t wrote = write(fd, &one, sizeof(one));
+   pthread_join(thread, NULL);
+   close(fd);
+   DestroySemaphore(dev, t.semaphore, NULL);
+   pthread_cond_destroy(&t.cv);
+   pthread_mutex_destroy(&t.lock);
+   CHECK(wrote == sizeof(one), "signal eventfd");
+   CHECK(t.result == VK_SUCCESS && t.done && t.idle_result == VK_SUCCESS,
+         "submit %d idle %d", t.result, t.idle_result);
+   CHECK(!early, "external wait returned early");
+   printf("{\"test\":\"extwait\",\"ok\":true}\n");
+   return 1;
+}
+
+struct extgate_test {
+   VkSemaphore sem[2];
+   VkFence fence;
+   unsigned count;
+   pthread_mutex_t lock;
+   pthread_cond_t cv;
+   bool done;
+   VkResult result;
+};
+
+static void *
+extgate_submit(void *arg)
+{
+   struct extgate_test *t = arg;
+   VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = t->count,
+                      .pWaitSemaphores = t->sem, .pWaitDstStageMask = stages};
+   VkResult r = QueueSubmit(queue, 1, &si, t->fence);
+   pthread_mutex_lock(&t->lock);
+   t->result = r;
+   t->done = true;
+   pthread_cond_signal(&t->cv);
+   pthread_mutex_unlock(&t->lock);
+   return NULL;
+}
+
+static int
+test_extgate(char which)
+{
+   bool async = which == 'a' || which == 'b';
+   struct extgate_test t = {.count = which == 'b' ? 2 : 1,
+                            .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+   int fd[2];
+   int ack = -1;
+   if (t.count == 2) {
+      ack = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+      CHECK(ack >= 0, "ack eventfd");
+      char value[32];
+      snprintf(value, sizeof(value), "%d", ack);
+      CHECK(!setenv("MALI_FAKE_GATE_ACK_FD", value, 1), "ack env");
+   }
+   VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+   VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   CHECK(CreateFence(dev, &fi, NULL, &t.fence) == VK_SUCCESS, "fence");
+   for (unsigned i = 0; i < t.count; i++) {
+      fd[i] = eventfd(0, EFD_CLOEXEC);
+      CHECK(fd[i] >= 0, "eventfd");
+      CHECK(CreateSemaphore(dev, &ci, NULL, &t.sem[i]) == VK_SUCCESS, "semaphore");
+      int imported = dup(fd[i]);
+      CHECK(imported >= 0, "dup");
+      VkImportSemaphoreFdInfoKHR ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+         .semaphore = t.sem[i], .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = imported};
+      CHECK(ImportSemaphoreFdKHR(dev, &ii) == VK_SUCCESS, "import");
+   }
+   pthread_t thread;
+   CHECK(!pthread_create(&thread, NULL, extgate_submit, &t), "thread");
+   struct timespec deadline;
+   clock_gettime(CLOCK_REALTIME, &deadline);
+   deadline.tv_nsec += 200000000;
+   if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+   pthread_mutex_lock(&t.lock);
+   while (!t.done && pthread_cond_timedwait(&t.cv, &t.lock, &deadline) == 0) {}
+   bool early = t.done;
+   pthread_mutex_unlock(&t.lock);
+   VkFence later = VK_NULL_HANDLE;
+   if (async && early) {
+      CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "fence initially pending");
+      CHECK(CreateFence(dev, &fi, NULL, &later) == VK_SUCCESS, "later fence");
+      VkSubmitInfo empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      CHECK(QueueSubmit(queue, 1, &empty, later) == VK_SUCCESS, "later submit");
+      usleep(50000);
+      CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "fence still pending");
+      CHECK(GetFenceStatus(dev, later) == VK_NOT_READY, "later fence must remain ordered");
+   }
+   uint64_t one = 1;
+   if (t.count == 2) {
+      CHECK(write(fd[1], &one, sizeof(one)) == sizeof(one), "signal second");
+      struct pollfd pf = {ack, POLLIN, 0};
+      CHECK(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLIN), "second gate processed");
+      uint64_t processed;
+      CHECK(read(ack, &processed, sizeof(processed)) == sizeof(processed) && processed == 1,
+            "acknowledge one gate");
+      CHECK(GetFenceStatus(dev, t.fence) == VK_NOT_READY, "first gate still pending");
+      if (later) CHECK(GetFenceStatus(dev, later) == VK_NOT_READY, "later fence still pending");
+   }
+   CHECK(write(fd[0], &one, sizeof(one)) == sizeof(one), "signal first");
+   pthread_join(thread, NULL);
+   CHECK(early == async, "submit early=%d expected=%d", early, async);
+   CHECK(t.result == VK_SUCCESS, "submit result %d", t.result);
+   CHECK(WaitForFences(dev, 1, &t.fence, VK_TRUE, 2000000000ull) == VK_SUCCESS, "fence completion");
+   if (later) {
+      CHECK(WaitForFences(dev, 1, &later, VK_TRUE, 2000000000ull) == VK_SUCCESS, "later fence completion");
+      DestroyFence(dev, later, NULL);
+   }
+   if (ack >= 0) {
+      unsetenv("MALI_FAKE_GATE_ACK_FD");
+      close(ack);
+   }
+   for (unsigned i = 0; i < t.count; i++) {
+      close(fd[i]);
+      DestroySemaphore(dev, t.sem[i], NULL);
+   }
+   DestroyFence(dev, t.fence, NULL);
+   pthread_cond_destroy(&t.cv);
+   pthread_mutex_destroy(&t.lock);
+   printf("{\"test\":\"extgate-%c\",\"ok\":true}\n", which);
+   return 1;
+}
+
 static int
 test_syncfile(void)
 {
@@ -814,8 +998,8 @@ test_wsiimg(void)
    return 1;
 }
 
-/* a failed submission must still signal what it was to signal (here: a timeline value), so that waiters see
- * DEVICE_LOST rather than sitting out their timeout */
+/* A failed submission must not report a dependent timeline signal as
+ * successful; the waiter must observe device loss rather than time out. */
 static int
 test_failsignal(void)
 {
@@ -847,7 +1031,7 @@ test_failsignal(void)
                              .pValues = &last};
    double t0 = now_us();
    VkResult r = WaitSemaphoresKHR(dev, &wi, 8000000000ull);
-   CHECK(r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST, "wait on the last (failed) signal = %d after %.0f ms (TIMEOUT = never signalled)",
+   CHECK(r == VK_ERROR_DEVICE_LOST, "wait on the last (failed) signal = %d after %.0f ms (expected DEVICE_LOST, never success)",
          r, (now_us() - t0) / 1e3);
    DestroySemaphore(dev, t, NULL);
    printf("{\"test\":\"failsignal\",\"inject\":%d,\"wait\":%d,\"ok\":true}\n", n, r);
@@ -991,6 +1175,9 @@ main(int argc, char **argv)
    if (ok && CASE_ON("binary")) ok &= test_binary();
    if (ok && CASE_ON("timeline")) ok &= test_timeline(500);
    if (ok && CASE_ON("syncfile")) ok &= test_syncfile();
+   if (ok && g_only && !strcmp(g_only, "extwait")) ok &= test_extwait();
+   if (ok && g_only && !strncmp(g_only, "extgate-", 8) && g_only[8] >= 'a' && g_only[8] <= 'e' && !g_only[9])
+      ok &= test_extgate(g_only[8]);
    if (ok && g_only && !strcmp(g_only, "poll0")) ok &= test_poll0();
    if (ok && g_only && !strcmp(g_only, "gpufence")) ok &= test_gpufence();
    if (ok && g_only && !strcmp(g_only, "order")) ok &= test_order(getenv("MALI_PRESENT_FENCE") && atoi(getenv("MALI_PRESENT_FENCE")));

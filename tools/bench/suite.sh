@@ -228,7 +228,7 @@ PY
    KV_DRAWS="$draws" KV_CPUMS="$cpu_ms" KV_BOUND="$bound" KV_DISPLAYED="$displayed" \
    KV_PRESENT="$present" KV_ICD="$icd_now" KV_DRIVER="${BENCH_DRIVER:-unknown}" \
    KV_VALID="$valid" KV_REASON="$reason" KV_CMD="$*" \
-   python3 - "$OUT" <<'PY'
+   python3 - "$OUT" <<'PY' || return 1
 import json, os, sys
 out = sys.argv[1]
 e = os.environ
@@ -307,6 +307,7 @@ app_cmd() {
    printf '%s\n' "$bin --scene cube --layers ${APP_LAYERS:-8} --iters ${APP_ITERS:-64} --wsi headless --size ${APP_SIZE:-1920x1080} --seconds $SECS --json $APP_JSON --label $APP_NAME"
 }
 
+suite_rc=0
 for wl in ${WORKLOADS//,/ }; do
    case $wl in
       gpu|gpu-heavy) class=gpu;   cmd=$(gpu_cmd) ;;
@@ -324,6 +325,7 @@ for wl in ${WORKLOADS//,/ }; do
       command -v "$1" >/dev/null || [ -x "$1" ] || { echo "no app binary: $1" >&2; exit 2; }
    fi
    for rep in $(seq 1 "$REPS"); do
-      run_one "$wl" "$class" "$rep" "$@"
+      run_one "$wl" "$class" "$rep" "$@" || suite_rc=1
    done
 done
+exit "$suite_rc"

@@ -1,16 +1,48 @@
-# DXVK / VKD3D-Proton gap (ours vs what they need), re-verified 2026-11-18 against upstream source
+# DXVK / VKD3D-Proton compatibility notes
+
+## Pinned checks refreshed on 4 December 2026
+
+The following checks were read from DXVK commit
+[`25ca63f17f34bdc05a39873ee63907d3cbbfa030`][dxvk-pin].
+They describe that source revision, not every DXVK 3.x release:
+
+- `DxvkVulkanApiVersion` is `VK_API_VERSION_1_3` in
+  [dxvk_instance.h][dxvk-instance]. `checkDeviceCompatibility()` compares the
+  device version with that constant. This revision's version check does not
+  require Vulkan 1.4.
+- `checkDeviceCompatibility()` in [dxvk_device_info.cpp][dxvk-info] requires
+  at least `MaxTotalPushDataSize` bytes of push constants **when descriptor
+  heaps are disabled**. The constant is 256 in [dxvk_limits.h][dxvk-limits].
+  An enabled `extDescriptorHeap.descriptorHeap` skips this particular size
+  check; it does not skip the other device checks.
+- `getFeatureList()` in [dxvk_device_info.cpp][dxvk-info] marks Vulkan 1.2
+  `descriptorIndexing` as required.
+
+The function names and immutable source links above replace line references
+that pointed to different revisions. OpenMali's audited source advertises
+256-byte push constants; see the separately dated [status snapshot](../docs/STATUS.md).
+Passing a version or size check alone is not evidence that DXVK creates a
+device or renders a game.
+
+## Historical research snapshot: 18 November 2026
+
+The remaining requirements, implementation states, timing estimates and device
+observations were recorded on that date. They have not been revalidated by
+this documentation refresh and must not be used as current support claims.
+Use the [status snapshot](../docs/STATUS.md), exact source revision and current
+test receipts when deciding what remains to be implemented.
 
 (a) = the project refuses to create a device without it, (b) = common game paths, (c) = optional. Effort S/M/L. "HW" = does Mali + kbase already do it
 (PanVK on the same GPU is the oracle). Source of truth for what is advertised: `t_dxvk_caps` + `mali_physical_device.c`.
 
-**Verified from source** (doitsujin/dxvk `src/dxvk/dxvk_device_info.cpp` master, v2.7.1, v2.0 `dxvk_adapter.cpp`; vkd3d-proton `libs/vkd3d/device.c`):
+**Sources named in the historical notes** (doitsujin/dxvk `src/dxvk/dxvk_device_info.cpp` master, v2.7.1, v2.0 `dxvk_adapter.cpp`; vkd3d-proton `libs/vkd3d/device.c`):
+
 - DXVK 2.x AND 3.x list these core features as REQUIRED (`ENABLE_FEATURE(..., true)`): depthBiasClamp, depthClamp, dualSrcBlend, fillModeNonSolid, fragmentStoresAndAtomics,
   fullDrawIndexUint32, **geometryShader**, imageCubeArray, independentBlend, multiDrawIndirect, multiViewport, occlusionQueryPrecise, **robustBufferAccess**,
   **sampleRateShading**, samplerAnisotropy, shaderClipDistance, **shaderCullDistance**, shaderImageGatherExtended, shaderInt16, shaderInt64,
   shaderSampledImageArrayDynamicIndexing, textureCompressionBC. tessellationShader, logicOp, depthBounds, shaderFloat64, wideLines are optional.
   Required extensions/features: KHR_swapchain, EXT_depth_clip_enable, KHR_load_store_op_none, KHR_maintenance5/6, EXT_robustness2 (**robustBufferAccess2** + nullDescriptor; robustImageAccess2 is not required by DXVK).
 - EXT_transform_feedback is OPTIONAL in the code (`ENABLE_EXT_FEATURE(extTransformFeedback, transformFeedback, false)`, master and 2.7.1), although the DXVK 3.x wiki lists it as required. Without it D3D11 stream-out is unavailable.
-- Wiki: DXVK 3.x needs Vulkan 1.4, >=256 B push constants, descriptor indexing, scalarBlockLayout, 8/16/64-bit ints. Not checked in code here.
 - VKD3D-Proton does NOT require geometryShader or tessellationShader (device.c only traces them); it requires robustBufferAccess2 + robustImageAccess2, nullDescriptor,
   samplerMirrorClampToEdge, shaderDrawParameters, **VK_KHR_push_descriptor**, maintenance5 + maintenance6, descriptor indexing (1,000,000 update-after-bind, all types but UBO). image_view_min_lod is recommended.
 - Consequence: the hard blockers for DXVK are geometryShader, robustBufferAccess(2), sampleRateShading, shaderCullDistance; for VKD3D-Proton robustBufferAccess2/robustImageAccess2, push_descriptor and full descriptor indexing.
@@ -38,3 +70,8 @@
 | VK_EXT_transform_feedback | c (code) / required (3.x wiki) | L | no XFB hardware on Valhall; needs NIR lowering of VS outputs to buffer writes |
 | VK_KHR_push_descriptor | a (VKD3D-Proton) | M | see worktree feat/push-descriptor |
 | VK_EXT_image_view_min_lod | c (VKD3D-Proton recommended) | S/M | per-view LOD clamp in the image descriptor |
+
+[dxvk-pin]: https://github.com/doitsujin/dxvk/commit/25ca63f17f34bdc05a39873ee63907d3cbbfa030
+[dxvk-instance]: https://github.com/doitsujin/dxvk/blob/25ca63f17f34bdc05a39873ee63907d3cbbfa030/src/dxvk/dxvk_instance.h
+[dxvk-info]: https://github.com/doitsujin/dxvk/blob/25ca63f17f34bdc05a39873ee63907d3cbbfa030/src/dxvk/dxvk_device_info.cpp
+[dxvk-limits]: https://github.com/doitsujin/dxvk/blob/25ca63f17f34bdc05a39873ee63907d3cbbfa030/src/dxvk/dxvk_limits.h

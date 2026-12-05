@@ -79,6 +79,14 @@ if op == "push":
     else:
         shutil.copy(a[1], P(a[2]))
 elif op == "pull":
+    if a[1].endswith(".log") and "/t_vk_" in a[1]:
+        counter = R + "/smoke-pulls"
+        n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+        open(counter, "w").write(str(n))
+        if os.environ.get("FAKE_ADB_PULL_FAIL_AT") == str(n):
+            print("error: simulated log transfer failure"); sys.exit(1)
+        if os.environ.get("FAKE_ADB_PULL_MISSING_AT") == str(n):
+            sys.exit(0)                 # a successful transport status alone is not a local log
     if os.path.exists(P(a[1])):
         shutil.copy(P(a[1]), a[2])
     else:
@@ -135,7 +143,15 @@ elif op == "shell":
     elif "./t_vk_" in c:
         d = re.split(r";|&&", c[len("cd "):])[0].strip()
         n = re.search(r"\./(t_vk_\w+)", c).group(1)
-        open(P(d) + "/" + n + ".log", "w").write('{"pass":true}\n{"pass":true}\n')
+        logs = {"empty": "", "incomplete": '{"test":"triangle","ok":true}\n',
+                "earlier": '{"pass":true}\n{"test":"unfinished"',
+                "truncated": '{"pass":true',
+                "skipped": '{"test":"triangle","skipped":"feature not advertised","ok":true}\n{"pass":true}\n',
+                "failed": '{"pass":false}\n'}
+        logs["compute"] = '{"test":"saxpy","groups":2,"ok":true}\n{"pass":true}\n'
+        mode = os.environ.get("FAKE_ADB_SMOKE_LOG", "")
+        if mode != "missing":
+            open(P(d) + "/" + n + ".log", "w").write(logs.get(mode, '{"pass":true}\n{"pass":true}\n'))
         print("rc=0")
     else:
         for m in re.finditer(r"rm -(?:rf|f) ([^;&]+)", c):
@@ -144,6 +160,64 @@ elif op == "shell":
         for m in re.finditer(r"mkdir -p (\S+)", c):
             os.makedirs(P(m.group(1)), exist_ok=True)
 '''
+
+
+class ValguestEvidence(unittest.TestCase):
+    def guest_rows(self, mode, only="triangle,rot"):
+        # Exercise the actual guest harness with only its two fixed directories
+        # redirected to a private fixture. No driver, device, ADB or network.
+        from pathlib import Path
+        script = (Path(HERE).parents[1] / "vk/tests/valguest.sh").read_text()
+        roots = "D=/storage/emulated/0/Download; T=/tmp/val;"
+        self.assertEqual(script.count(roots), 1)
+        script = script.replace(roots, 'D="$1"; T="$2";')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "in"
+            source.mkdir()
+            for name, value in (("val_libvulkan_mali.so", ""), ("val_stub.spv", ""),
+                                ("val_loop.txt", "1"), ("val_env.txt", ""),
+                                ("val_only.txt", only)):
+                (source / name).write_text(value)
+            fake = r'''#!/bin/sh
+case "$*" in
+  *"--only saxpy") [ "$EVIDENCE_MODE" = compute ] && printf '%s\n' '{"test":"saxpy","groups":2,"ok":true}' ;;
+  *"--only rot") case "$EVIDENCE_MODE" in
+      truncated) printf '%s\n' '{"pass":true'; exit 0 ;;
+      empty) exit 0 ;;
+      earlier) printf '%s\n' '{"pass":true}' 'incomplete'; exit 0 ;;
+      skipped) printf '%s\n' '{"test":"rot","skipped":"feature unavailable"}' ;;
+  esac ;;
+esac
+printf '%s\n' '{"pass":true}'
+'''
+            for n in ("t_vk_draw", "t_vk_compute", "t_vk_meta", "t_vk_feat"):
+                (source / ("val_" + n)).write_text(fake)
+            run = subprocess.run(["sh", "-s", "--", str(source), str(root / "scratch")],
+                                 input=script, capture_output=True, text=True, timeout=10,
+                                 env={"PATH": os.defpath, "EVIDENCE_MODE": mode})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return [json.loads(line) for line in run.stdout.splitlines()]
+
+    def guest(self, mode):
+        return next(r for r in self.guest_rows(mode) if r.get("test") == "summary")
+
+    def test_guest_routes_compute_and_meta_separately(self):
+        for only, expected in (("buf", ["t_vk_meta"]), ("saxpy", ["t_vk_compute"]),
+                               ("saxpy,buf", ["t_vk_compute", "t_vk_meta"])):
+            with self.subTest(only=only):
+                rows = self.guest_rows("compute", only)
+                self.assertEqual([r["test"] for r in rows if "rc" in r], expected)
+                self.assertIs(rows[-1]["ok"], True)
+        self.assertIs(self.guest_rows("no-compute-row", "saxpy")[-1]["ok"], False)
+
+    def test_guest_requires_a_terminal_result_from_each_selected_case(self):
+        for mode in ("truncated", "empty", "earlier"):
+            with self.subTest(mode=mode):
+                self.assertIs(self.guest(mode)["ok"], False)
+
+    def test_guest_accepts_a_completed_feature_skip(self):
+        self.assertIs(self.guest("skipped")["ok"], True)
 
 
 class ShellRoute(unittest.TestCase):
@@ -310,6 +384,50 @@ class ShellRoute(unittest.TestCase):
         self.assertIn('"test":"t_vk_draw","rc":0,"fail_lines":0,"pass_lines":2', o)
         rc, o = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_CORRUPT": "1"})
         self.assertEqual(rc, 77)
+
+    def test_smoke_routes_compute_and_meta_separately(self):
+        for only, expected in (("buf", ["t_vk_meta"]), ("saxpy", ["t_vk_compute"]),
+                               ("saxpy,buf", ["t_vk_compute", "t_vk_meta"])):
+            with self.subTest(only=only):
+                rc, out = self.run_sr("smoke", "a64-bionic", ["--only", only], {"FAKE_ADB_SMOKE_LOG": "compute"})
+                rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+                self.assertEqual(rc, 0, out)
+                self.assertEqual([r["test"] for r in rows if "rc" in r], expected)
+                self.assertIs(rows[-1]["ok"], True)
+        rc, out = self.run_sr("smoke", "a64-bionic", ["--only", "saxpy"])
+        self.assertIn('"test":"summary","ok":false', out)
+
+    def test_smoke_missing_log_is_transport_failure(self):
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": "missing"})
+        self.assertEqual(rc, 79, out)
+        self.assertIn("smoke log unavailable", out)
+        self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_failed_pull_cannot_reuse_previous_draw_log(self):
+        # Full-suite draw is followed by many_draws using the same binary name.
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_PULL_FAIL_AT": "2"})
+        self.assertEqual(rc, 79, out)
+        self.assertIn("smoke log unavailable", out)
+        self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_missing_local_file_cannot_reuse_previous_draw_log(self):
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_PULL_MISSING_AT": "2"})
+        self.assertEqual(rc, 79, out)
+        self.assertIn("smoke log unavailable", out)
+        self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_requires_complete_terminal_pass_record(self):
+        for mode in ("empty", "incomplete", "truncated", "failed", "earlier"):
+            with self.subTest(mode=mode):
+                rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": mode})
+                self.assertIn('"test":"summary","ok":false', out)
+                self.assertNotIn('"test":"summary","ok":true', out)
+
+    def test_smoke_preserves_explicit_feature_skips(self):
+        rc, out = self.run_sr("smoke", "a64-bionic", env={"FAKE_ADB_SMOKE_LOG": "skipped"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('"test":"summary","ok":true', out)
+        self.assertIn('"pass_lines":1', out)
 
 
     # ---- resource guards: the 2026-11-19 kernel panic (oom_score_adj=-1000 inherited from adbd, unbounded deqp, blind retry after the reboot)
@@ -606,12 +724,18 @@ class T(unittest.TestCase):
         self.assertEqual(self.farm("wait", j1)[1], "pass")                     # a single job keeps the one-word output
 
     def test_clean_pass_and_smoke_fail(self):
+        self.fixture_repo()
         self.attach("dev-a", "dev-b")
-        _, j1, _ = self.farm("submit", "HEAD", "--suite", "daily", "--need", "v11")
-        _, j2, _ = self.farm("submit", "HEAD", "--suite", "smoke", "--need", "v13", "--env", "FAKE_FAIL=1")
+        rc, j1, err = self.farm("submit", "HEAD", "--suite", "daily", "--need", "v11")
+        self.assertEqual(rc, 0, err)
+        rc, j2, err = self.farm("submit", "HEAD", "--suite", "smoke", "--need", "v13", "--env", "FAKE_FAIL=1")
+        self.assertEqual(rc, 0, err)
         self.farmd()
         self.assertEqual(self.farm("wait", j1)[1], "pass")
         self.assertEqual(self.farm("wait", j2)[1], "fail")
+        run = L.read_json(L.run_path(j1, "v11"))
+        self.assertIsInstance(run["started"], str)                           # the ISO start time, not the worker's took-the-part marker
+        self.assertTrue(run["started"].startswith(time.strftime("%Y-")), run["started"])
 
     def test_lock_busy_keeps_pending(self):
         self.attach("dev-a")
@@ -1490,7 +1614,7 @@ class T(unittest.TestCase):
         new = dict(mk("new", "z", seq=5), parts={"v11": {"state": "pending"}})
         got = self._sup(new, [old, bench, cases, env, only, other_repo, newer], lambda o, n: True)
         self.assertEqual(got, [("o", "a", ["v11"])])                                                    # only the class the new job covers
-        self.assertEqual(old["parts"]["v13"]["state"], "pending")
+        self.assertEqual({c: p["state"] for c, p in L.find_job("o")["parts"].items()}, {"v11": "cancelled", "v13": "pending"})
         self.assertEqual(self._sup(dict(new, suite="cases"), [mk("o2", "a", suite="cases")], lambda o, n: True), [])
         self.assertEqual(self._sup(new, [mk("o3", "a")], lambda o, n: False), [])           # not an ancestor: another branch
 
@@ -2391,6 +2515,44 @@ class SmokeRoute(unittest.TestCase):
         f.run_shellroute = lambda job, dev, mode, rid, extra, tmo, nodim=False: (0, bad)
         self.assertEqual(f.suite_smoke(dict(self.JOB), self.dev)["verdict"], "fail")
 
+    def smoke_result(self, out, rc=0, only=""):
+        f = self.farm(fallback=False)
+        f.smoke_guest = lambda *a, **k: (rc, out)
+        return f.suite_smoke(dict(self.JOB, only=only), self.dev)
+
+    def test_smoke_summary_alone_is_not_evidence(self):
+        result = self.smoke_result('{"test":"summary","ok":true}')
+        self.assertEqual(result["verdict"], "error", result)
+        self.assertEqual(result["counts"]["tests"], 0)
+
+    def test_smoke_each_binary_needs_terminal_pass_evidence(self):
+        for value in (0, -1, None, "1", True):
+            with self.subTest(pass_lines=value):
+                rows = [json.loads(line) for line in SMOKE_OUT.splitlines()]
+                rows[1]["pass_lines"] = value
+                result = self.smoke_result("\n".join(json.dumps(r) for r in rows))
+                self.assertEqual(result["verdict"], "fail", result)
+                self.assertEqual(result["counts"]["failed"], 1)
+
+    def test_smoke_incomplete_suite_is_not_a_pass(self):
+        for binary in ("t_vk_draw", "t_vk_compute", "t_vk_meta"):
+            with self.subTest(binary=binary):
+                out = "\n".join(line for line in SMOKE_OUT.splitlines() if binary not in line)
+                result = self.smoke_result(out)
+                self.assertEqual(result["verdict"], "error", result)
+                self.assertIn(binary, result["notes"])
+
+    def test_smoke_nonzero_runner_status_cannot_pass(self):
+        result = self.smoke_result(SMOKE_OUT, rc=1)
+        self.assertEqual(result["verdict"], "fail", result)
+
+    def test_smoke_selected_subset_with_completed_skip_still_passes(self):
+        # A feature-gated skip still reaches the binary's final {"pass":true}.
+        out = '\n'.join(['{"test":"t_vk_feat","rc":0,"fail_lines":0,"pass_lines":1}',
+                         '{"test":"summary","ok":true}'])
+        result = self.smoke_result(out, only="ycbcr")
+        self.assertEqual(result["verdict"], "pass", result)
+
     def test_job_built_before_the_fallback_gets_its_bionic_build_on_demand(self):
         f = self.farm()
         f.tree = lambda jid: tempfile.gettempdir()
@@ -2614,6 +2776,141 @@ class Bench2Rank(unittest.TestCase):
 
 SMOKE_OUT = "\n".join(['{"test":"t_vk_draw","rc":0,"fail_lines":0,"pass_lines":3}', '{"test":"t_vk_compute","rc":0,"fail_lines":0,"pass_lines":1}',
                       '{"test":"t_vk_meta","rc":0,"fail_lines":0,"pass_lines":1}', '{"test":"summary","ok":true}'])
+
+class Review(T):
+    """Job update and restart regressions using the existing fake farm fixtures."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_repo()
+
+    def load_script(self, name):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader(name + "_review", self.root + "/" + name)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+
+    def load_farm(self):
+        return self.load_script("farmd").Farm(True, True, 1)
+
+    def submit_v11(self):
+        rc, jid, err = self.farm("submit", "HEAD", "--suite", "smoke", "--need", "v11", "--rerun", "--allow-stale")
+        self.assertEqual(rc, 0, err)
+        return jid
+
+    def test_h1_tick_never_resets_a_part_that_finished_after_the_snapshot(self):
+        jid = self.submit_v11()
+        self.attach("dev-a")
+        f = self.load_farm()
+        L.update_job(jid, lambda x: x["parts"]["v11"].update(state="running", device="dev-a"))   # farmd restarted mid-run: no thread
+
+        def finish_after_snapshot(jobs):
+            self.assertEqual(jobs[0]["parts"]["v11"]["state"], "running")
+            L.update_job(jid, lambda x: x["parts"]["v11"].update(state="done", verdict="pass"))
+
+        f.auto_bisect = finish_after_snapshot
+        f.tick()
+        p = L.find_job(jid)["parts"]["v11"]
+        self.assertEqual((p["state"], p.get("verdict")), ("done", "pass"))
+
+    def test_h1_a_really_orphaned_running_part_is_still_requeued(self):
+        jid = self.submit_v11()
+        f = self.load_farm()
+        L.update_job(jid, lambda x: x["parts"]["v11"].update(state="running", device="dev-a"))
+        f.tick()                                                # dev-a is not attached: it is reset and stays pending
+        self.assertEqual(L.find_job(jid)["parts"]["v11"]["state"], "pending")
+
+    def test_h2_hold_stuck_in_ending_is_closed_on_restart(self):
+        self.attach("dev-a")
+        h = H.new_hold("dev-a", 60)
+        rec = L.read_json(H.path(h["id"]))
+        rec["state"] = "ending"
+        L.write_json(H.path(h["id"]), rec)
+        f = self.load_farm()
+        f.tick()
+        rec = L.read_json(H.path(h["id"]))
+        self.assertEqual((rec["state"], rec["reason"]), ("done", "farmd restarted"))
+        self.assertIn("dev-a", f.restore_pending)
+
+    def test_h3_cli_and_farmd_updates_of_one_job_never_lose_each_other(self):
+        jid = self.submit_v11()
+        f = self.load_farm()
+        n = 60
+
+        def bump():
+            for _ in range(n):
+                f.upd(jid, lambda x: x["parts"]["v11"].update(attempts=x["parts"]["v11"]["attempts"] + 1))
+        t = threading.Thread(target=bump)
+        t.start()
+        procs = [subprocess.Popen([sys.executable, self.root + "/farm", "prio", jid, str(i)], env=self.env, stdout=subprocess.DEVNULL) for i in range(1, 9)]
+        for p in procs:
+            self.assertEqual(p.wait(), 0)
+        t.join()
+        j = L.find_job(jid)
+        self.assertEqual(j["parts"]["v11"]["attempts"], n)      # no farmd increment was overwritten by a stale CLI write
+        self.assertIn(j["prio"], range(1, 9))
+
+    def test_h3_cancel_does_not_revert_a_part_farmd_just_finished(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        jid = self.submit_v11()
+        cli = self.load_script("farm")
+        original_find = L.find_job
+
+        def finish_after_read(job_id):
+            snapshot = original_find(job_id)
+            L.update_job(jid, lambda x: x["parts"]["v11"].update(state="done", verdict="pass"))
+            return snapshot
+
+        with patch.object(L, "find_job", side_effect=finish_after_read), redirect_stdout(StringIO()) as output:
+            cli.cmd_cancel(SimpleNamespace(job=[jid], running=False))
+        self.assertIn("untouched", output.getvalue())
+        self.assertEqual(L.find_job(jid)["parts"]["v11"]["state"], "done")
+
+    def test_h3_same_second_submits_get_distinct_job_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        ready = threading.Barrier(5)
+
+        def submit(_):
+            ready.wait(timeout=5)
+            return L.new_job("r", "a" * 40, False, "smoke", ["v11"], "", "repo")["id"]
+
+        with patch.object(L.time, "strftime", return_value="20261118-213120"), ThreadPoolExecutor(max_workers=5) as pool:
+            ids = set(pool.map(submit, range(5)))
+        self.assertEqual(len(ids), 5)
+        self.assertEqual({j["id"] for j in L.list_jobs()}, ids)
+
+    def test_h4_cancelled_between_snapshot_and_worker_start_stays_cancelled(self):
+        jid = self.submit_v11()
+        self.attach("dev-a")
+        f = self.load_farm()
+        self.assertIn("cancelled", self.farm("cancel", jid)[1])              # the tick had seen `pending`; the CLI cancels before the worker starts
+        f._run_part(jid, "v11", "dev-a")
+        p = L.find_job(jid)["parts"]["v11"]
+        self.assertEqual(p["state"], "cancelled")
+        self.assertIsNone(p.get("verdict"))
+
+    def test_h5_second_worker_does_not_start_a_part_another_worker_already_runs(self):
+        jid = self.submit_v11()
+        self.attach("dev-a")
+        f = self.load_farm()
+        j = L.find_job(jid)
+        j["parts"]["v11"].update(state="running", device="dev-b")             # worker B won the pending->running transition
+        L.write_json(L.job_path(jid), j)
+        f._run_part(jid, "v11", "dev-a")
+        p = L.find_job(jid)["parts"]["v11"]
+        self.assertEqual((p["state"], p["device"]), ("running", "dev-b"))
+        self.assertIsNone(p.get("verdict"))
+
+
+for _n in [n for n in dir(T) if n.startswith("test_") and n not in Review.__dict__]:
+    setattr(Review, _n, None)        # discovery must not re-run T's tests under Review (None is not collected)
 
 
 class ReadyTests(unittest.TestCase):

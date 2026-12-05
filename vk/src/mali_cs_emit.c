@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
@@ -26,8 +27,65 @@
 #include "kbase_fb.h"
 #include "kbase_samples.h"
 #include "mali_cs_emit.h"
+#include "mali_earlyzs.h"
 #include "mali_event.h"
 #include "mali_blend.h"
+#include "mali_crc.h"
+
+#ifdef MALI_CRC_TEST_HOOK
+extern void mali_test_crc_after_decision(void);
+#endif
+static pthread_mutex_t crc_prof_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool crc_prof_enabled;
+static uint64_t crc_prof_counts[6];
+static uint64_t crc_prof_reads, crc_prof_noncrc;
+
+__attribute__((constructor))
+static void
+crc_prof_init(void)
+{
+   crc_prof_enabled = getenv("MALI_PROF") != NULL;
+}
+
+static void
+crc_prof_note(const struct mali_frame *f, bool intersect, bool crc_active)
+{
+   if (!f->has_colour)
+      return;
+   unsigned reason;
+   if (crc_active)
+      reason = 1;
+   else if (!f->colour.crc_va)
+      reason = 2;
+   else if (intersect)
+      reason = 3;
+   else if (f->area[0] != 0 || f->area[1] != 0 || f->area[2] < 0 || f->area[3] < 0 ||
+            (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height)
+      reason = 4;
+   else
+      reason = 5;
+   pthread_mutex_lock(&crc_prof_lock);
+   crc_prof_counts[0]++;
+   crc_prof_counts[reason]++;
+   if (reason == 1 && mali_crc_read_enabled())
+      crc_prof_reads++;
+   if (reason != 1 && f->colour.crc_va)
+      crc_prof_noncrc++;
+   pthread_mutex_unlock(&crc_prof_lock);
+}
+
+void
+mali_crc_prof_print(void)
+{
+   pthread_mutex_lock(&crc_prof_lock);
+   fprintf(stderr, "PROF/crc passes=%llu crc_write=%llu no_bo=%llu intersect=%llu partial_area=%llu other=%llu crc_read=%llu noncrc_pass_on_crc_image=%llu\n",
+           (unsigned long long)crc_prof_counts[0], (unsigned long long)crc_prof_counts[1],
+           (unsigned long long)crc_prof_counts[2], (unsigned long long)crc_prof_counts[3],
+           (unsigned long long)crc_prof_counts[4], (unsigned long long)crc_prof_counts[5],
+           (unsigned long long)crc_prof_reads, (unsigned long long)crc_prof_noncrc);
+   pthread_mutex_unlock(&crc_prof_lock);
+   mali_crc_dead_print();
+}
 
 /* FAU block size in bytes: the qword count given to the hardware, rounded up to 64 B (V13-NEXT2.md). */
 #define FAU_BYTES(words32) (((((size_t)(words32) + 1) / 2) * 8 + 63) & ~(size_t)63)
@@ -165,6 +223,15 @@ struct ddesc {   /* per-draw GPU blocks */
    bool dyn_same;            /* ... and so do its dynamic offsets (s2) */
 };
 
+static bool
+has_nonunit_divisor(const struct mali_gfx_state *g)
+{
+   for (unsigned i = 0; i < g->nattr; i++)
+      if (g->attr[i].instance && (g->attr[i].zero_div || g->attr[i].divisor > 1))
+         return true;
+   return false;
+}
+
 static void *
 A(const struct mali_hw *hw, size_t n, size_t al, uint64_t *va)
 {
@@ -236,8 +303,10 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
    uint32_t *spd_p, *spd_v = NULL, *spd_f, *vst, *bl, *zsd, *vfau, *ffau;
    uint8_t *vsset;
 
-   if (!vs || !fs || !vs->bin_size || !fs->bin_size)
+   if (!vs || !fs || !vs->bin_size || !fs->bin_size) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: draw invalid shader vs=%p fs=%p\n", (void *)vs, (void *)fs);
       return -EINVAL;
+   }
    if (d->indexed && d->index_size != 1 && d->index_size != 2 && d->index_size != 4)
       return -EINVAL;
 
@@ -353,6 +422,8 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
                              vs->vs_secondary_preload);
       kb_draw_spd(spd_f, 2, g->fs_va, fs->work_reg_count, fs->preload);
    }
+   if (!s1 && fs->fs_requires_helper_threads)
+      spd_f[0] |= 1u << 28; /* Shader Program: Requires helper threads, v10/v11/v13 */
 
    if (!s1) {
       /* driver set: attributes 0..15 (unused ones filled), dummy sampler at entry 16 (all zero), buffer descriptors from entry 17 (vertex binding b = 17 + b) */
@@ -361,12 +432,12 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
          uint32_t *e = (uint32_t *)(vsset + i * KB_DESC_SET_STRIDE);
          if (i < g->nattr)
          {
-            kb_draw_attr_1d(e, g->attr[i].pixfmt, 0, KB_VS_ATTRS + 1 + g->attr[i].binding, g->attr[i].offset,
-                            g->dyn_stride && !g->attr[i].zero_div ? d->vb_stride[g->attr[i].binding] : g->attr[i].stride);
+            uint32_t stride = g->dyn_stride ? d->vb_stride[g->attr[i].binding] : g->attr[i].stride;
+            kb_draw_attr_1d(e, g->attr[i].pixfmt, 0, KB_VS_ATTRS + 1 + g->attr[i].binding, g->attr[i].offset, stride);
             if (g->attr[i].instance) {
-               /* Attribute Frequency = Instance, offset enable off, POT/NPOT divisor (libkbase kb_draw_attr_instance, divisor 1 = plain instance rate) */
-               kb_draw_attr_instance((uint32_t *)e, g->attr[i].divisor);
-               /* no first_instance shift: the hardware adds the draw's INSTANCE_OFFSET itself (hardware: with the shift, firstInstance k drew instance 2k on v10 and v13) */
+               bool rebase = !d->ind_va && has_nonunit_divisor(g);
+               kb_draw_attr_instance_base(e, g->attr[i].zero_div ? 0 : g->attr[i].divisor, stride,
+                                          rebase ? d->first_instance : 0);
             }
          }
          else
@@ -397,6 +468,9 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
          bl[0] &= ~(1u << 11);   /* no rounding for integer targets */
    } else
       kb_draw_blend_opaque_rgba8(bl);
+   /* No attachment, or no output for attachment zero: blend state cannot
+    * affect pixels and must not reject an otherwise valid draw. */
+   bool blend_live = f->has_colour && (f->colour_slot != 0 || fs->fs_blend0_type);
    if (g->blend_va && d->fx.blend_en) {
       /* blend shader (mode 0): word0 = load dest | enable | round-to-FB-precision (no sRGB RT formats are exposed), word3 = shader PC
        * (16-aligned, same 4G region as the FS) */
@@ -404,8 +478,13 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
       bl[1] = 0;
       bl[2] = 0;
       bl[3] = (uint32_t)g->blend_va;
-   } else if (apply_blend(bl, &d->fx))
+   } else if (apply_blend(bl, &d->fx) && blend_live) {
+      if (getenv("MALI_PIPE_DBG"))
+         fprintf(stderr, "mali_vk: draw blend refused blend_va=%llx enabled=%u factors=%u,%u,%u,%u ops=%u,%u\n",
+                 (unsigned long long)g->blend_va, d->fx.blend_en, d->fx.src_c, d->fx.dst_c, d->fx.src_a, d->fx.dst_a,
+                 d->fx.op_c, d->fx.op_a);
       return -EINVAL;
+   }
    memcpy(bl_arena, blt, sizeof blt);
    o->bl23[0] = blt[2];
    o->bl23[1] = blt[3];
@@ -464,6 +543,7 @@ fau:;
       vfau[6] = d->first_vertex;
       vfau[7] = d->first_instance;
       vfau[8] = d->draw_id;
+      vfau[9] = has_nonunit_divisor(g) && (d->ind_va || d->first_instance);
    }
    kb_draw_fau_imm(ffau, (const uint32_t(*)[2])fs->imm, fs->nimm);
    for (int st = 0; st < 2; st++) {
@@ -523,14 +603,15 @@ mali_poly_assemble(unsigned mode, unsigned prim, const uint32_t *restart, const 
  * provoking vertex, NOT the source triangle's (the spec wants the triangle's value for all of them). Index generation cannot express that:
  * a point has one vertex, and an edge a-b cannot take the value of a third vertex c; a fix needs a VS variant that re-fetches the triangle's
  * provoking vertex outputs. Visible only when Flat/integer varyings differ across a triangle in LINE/POINT mode. Returns 0, -ENOMEM, or -EINVAL (indexed without CPU view). */
-static int
-poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw *o)
+int
+mali_poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw *o)
 {
    const unsigned prim = d->gfx.poly_prim;
    const unsigned mode = d->gfx.poly_mode;
    const uint32_t n = d->count;
    uint32_t restart = d->index_size == 4 ? 0xffffffffu : d->index_size == 2 ? 0xffffu : 0xffu;
-   if (d->indexed && (!d->index_cpu || (uint64_t)(d->first_index + n) * d->index_size > d->index_bytes))
+   if (d->indexed && !d->index_null &&
+       (!d->index_cpu || ((uint64_t)d->first_index + n) * d->index_size > d->index_bytes))
       return -EINVAL;
    /* vertex numbers of the draw */
    uint32_t *v = malloc((size_t)(n ? n : 1) * sizeof *v);
@@ -538,7 +619,7 @@ poly_lines(const struct mali_hw *hw, const struct mali_draw *d, struct mali_draw
       return -ENOMEM;
    for (uint32_t i = 0; i < n; i++) {
       uint32_t k = d->first_index + i;
-      v[i] = !d->indexed ? i : d->index_size == 4 ? ((const uint32_t *)(const void *)d->index_cpu)[k] :
+      v[i] = !d->indexed ? i : d->index_null ? 0 : d->index_size == 4 ? ((const uint32_t *)(const void *)d->index_cpu)[k] :
              d->index_size == 2 ? ((const uint16_t *)(const void *)d->index_cpu)[k] : d->index_cpu[k];
    }
    /* worst case 6 indices per triangle */
@@ -658,7 +739,7 @@ same_draw_words(const struct dwp *a, const struct mali_draw *b)
  * slot: the WAIT is what makes the values visible to RUN_IDVS, and the shadow forgets the five registers rather than
  * comparing a later M32 against a value the load replaced. */
 static void
-emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t vfau_va)
+emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t vfau_va, uint64_t vsset_va)
 {
    const unsigned first = v13 ? KB13_IDVS_INDEX_COUNT : KB_IDVS_INDEX_COUNT;
    M48(c, KB_CS_SCRATCH, d->ind_va);
@@ -676,6 +757,26 @@ emit_indirect_args(struct cs *c, bool v13, const struct mali_draw *d, uint64_t v
       M48(c, KB_CS_SCRATCH2, vfau_va);
       E(c, kb_cs_store_multiple(v13 ? KB13_IDVS_VERTEX_OFFSET : KB_IDVS_VERTEX_OFFSET, KB_CS_SCRATCH2, 0x3, 24));
       E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+   }
+   if (has_nonunit_divisor(&d->gfx)) {
+      const unsigned base_reg = v13 ? KB13_IDVS_INSTANCE_OFFSET : KB_IDVS_INSTANCE_OFFSET;
+      M48(c, KB_CS_SCRATCH2, vsset_va);
+      for (unsigned i = 0; i < d->gfx.nattr; i++) {
+         const struct mali_attr *attr = &d->gfx.attr[i];
+         if (!attr->instance)
+            continue;
+         uint32_t stride = d->gfx.dyn_stride ? d->vb_stride[attr->binding] : attr->stride;
+         if (!stride)
+            continue;
+         uint64_t ins[160];
+         unsigned n = kb_cs_mul_imm32(ins, 78, 79, base_reg, stride, attr->offset);
+         for (unsigned k = 0; k < n; k++)
+            E(c, ins[k]);
+         E(c, kb_cs_store_multiple(78, KB_CS_SCRATCH2, 1, i * KB_DESC_SET_STRIDE + 8));
+      }
+      E(c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      c->sv[78 >> 3] &= (uint8_t)~((1u << (78 & 7)) | (1u << (79 & 7)));
+      M32(c, base_reg, 0);
    }
 }
 
@@ -698,24 +799,45 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
       return;
    }
    unsigned pk = ((g->depth_test && f->has_zs) || (f->has_st && d->fx.set && d->fx.st_test)) ? 0 : 2;
-   struct kb_dcd_opts dop = { pk, 0, 1, 1, 1 };
+   const struct mali_compiled *fs = g->fs;
+   const struct mali_st_face *sf = &d->fx.st_f, *sb = &d->fx.st_b;
+   bool st_write = f->has_st && d->fx.set && d->fx.st_test &&
+      ((sf->wmask && (sf->fail || sf->dfail || sf->pass)) ||
+       (sb->wmask && (sb->fail || sb->dfail || sb->pass)));
+   struct mali_earlyzs_result zs = mali_earlyzs_decide((struct mali_earlyzs_input){
+      .writes_zs = fs && (fs->fs_writes_depth || fs->fs_writes_stencil),
+      .discard = fs && fs->fs_can_discard,
+      .writes_coverage = fs && fs->fs_writes_coverage,
+      .alpha_to_coverage = g->alpha_to_coverage,
+      .early_tests = fs && fs->fs_early_fragment_tests,
+      .side_effects = fs && fs->writes_global,
+      .zs_write_or_query = (f->has_zs && g->depth_test && g->depth_write) || st_write || d->occ_va,
+      .tests_always_pass = pk == 2,
+   });
+   struct kb_dcd_opts dop = { zs.kill, zs.update, 1, 1, 1 };
    /* a Z/S-only fragment shader (gl_FragDepth / stencil export, no colour output): no render target is written (panvk rt_written = 0: DCD render-target and write masks, blend count) */
    const bool nort = !f->has_colour || (g->fs && (g->fs->fs_writes_depth || g->fs->fs_writes_stencil) && !g->fs->fs_writes_colour);   /* no colour attachment: the colour output has no render target (panvk rt_written = 0) */
    if (g->fs && (g->fs->fs_writes_depth || g->fs->fs_writes_stencil)) {
-      dop.pixel_kill = 3;   /* the fragment shader produces Z/S: the test and the update both run late (panvk: force late for shader-written depth) */
-      dop.zs_update = 3;
       dop.allow_fpk = 0;
    }
+   if ((fs && !fs->fs_can_fpk) || g->alpha_to_coverage)
+      dop.allow_fpk = 0;
+   if (fs && fs->writes_global)
+      dop.allow_fpk_killed = 0;
    /* stencil-only pass (no colour attachment): the stencil update is the draw's only visible effect; forward pixel kill would drop the fragment on a depth fail before the stencil dfail op runs */
    if (!f->has_colour && f->has_st && d->fx.set && d->fx.st_test)
       dop.allow_fpk = 0;
    uint32_t dcd_extra = 0, pf_clear = 0;
+   if (fs && (fs->fs_can_discard || fs->fs_writes_coverage || g->alpha_to_coverage))
+      dcd_extra |= 1u << 20;   /* shader modifies coverage */
+   if (g->alpha_to_coverage)
+      dcd_extra |= 1u << 22;
    if (d->fx.set) {
       dop.front_ccw = d->fx.front_ccw;
       if (d->fx.blend_en || d->fx.wmask != 0xf)
          dop.allow_fpk = 0;   /* the draw reads the destination: no forward pixel kill (panvk any_dest_read) */
       if (g->prim == 0 || g->prim == 8 || g->prim == 10 || g->prim == 12)
-         dcd_extra = (uint32_t)(d->fx.cull & 3u) << 17;
+         dcd_extra |= (uint32_t)(d->fx.cull & 3u) << 17;
       if (!d->fx.depth_clip)
          pf_clear = (1u << 16) | (1u << 17);
    }
@@ -724,8 +846,12 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
       if (g->per_sample || g->blend_va)
          dcd_extra |= 1u << 11;                               /* Evaluate per-sample (sampleRateShading; a blend shader reads per sample) */
    }
-   unsigned vx = d->vp[0] < 0 ? 0 : (unsigned)d->vp[0], vy = d->vp[1] < 0 ? 0 : (unsigned)d->vp[1];
-   unsigned vmx = vx + (d->vp[2] > 1 ? (unsigned)d->vp[2] : 1) - 1, vmy = vy + (d->vp[3] > 1 ? (unsigned)d->vp[3] : 1) - 1;
+   float x0 = d->vp[0], x1 = x0 + d->vp[2], y0 = d->vp[1], y1 = y0 + d->vp[3];
+   float xmin = fmaxf(fminf(x0, x1), 0.0f), xmax = fmaxf(fmaxf(x0, x1), 0.0f);
+   float ymin = fmaxf(fminf(y0, y1), 0.0f), ymax = fmaxf(fmaxf(y0, y1), 0.0f);
+   unsigned vx = (unsigned)xmin, vy = (unsigned)ymin;
+   unsigned vmx = xmax - xmin > 1 ? (unsigned)xmax - 1 : vx;
+   unsigned vmy = ymax - ymin > 1 ? (unsigned)ymax - 1 : vy;
    int32_t sx = d->sc[0] < 0 ? 0 : d->sc[0], sy = d->sc[1] < 0 ? 0 : d->sc[1];
    uint64_t scis = kb_draw_scissor((unsigned)sx, (unsigned)sy, (unsigned)(sx + (d->sc[2] > 1 ? d->sc[2] : 1) - 1),
                                    (unsigned)(sy + (d->sc[3] > 1 ? d->sc[3] : 1) - 1));
@@ -744,13 +870,13 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M48(c, KB_IDVS_FRAGMENT_SRT, kb_draw_srt_ptr(o->fst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
       }
       if (d->ind_va) {
-         emit_indirect_args(c, false, d, o->vfau_va);
+         emit_indirect_args(c, false, d, o->vfau_va, o->vsset_va);
       } else {
          M32(c, KB_IDVS_INDEX_COUNT, d->count);
          M32(c, KB_IDVS_INSTANCE_COUNT, d->instance_count);
          M32(c, KB_IDVS_INDEX_OFFSET, d->first_index);
          M32(c, KB_IDVS_VERTEX_OFFSET, d->first_vertex);   /* UNVERIFIED for firstVertex != 0 (no hardware evidence) */
-         M32(c, KB_IDVS_INSTANCE_OFFSET, d->first_instance);
+         M32(c, KB_IDVS_INSTANCE_OFFSET, has_nonunit_divisor(g) ? 0 : d->first_instance);
       }
       M32(c, KB_IDVS_INDEX_BUFFER_SIZE, d->indexed ? d->index_bytes : 0);
       M48(c, KB_IDVS_INDEX_BUFFER, d->indexed ? d->index_va : 0);
@@ -772,7 +898,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M32(c, KB_IDVS_VARY_SIZE, g->vs->generic_size_B);
          M48(c, KB_IDVS_BLEND_DESC, nort ? 0 : (o->bl | 1));
          M48(c, KB_IDVS_ZSD, o->zsd);
-         M32(c, KB_IDVS_DCD1, kb_draw_dcd1(0xffff, nort ? 0 : 1));
+         M32(c, KB_IDVS_DCD1, kb_draw_dcd1(g->sample_mask_set ? g->sample_mask : 0xffff, nort ? 0 : 1));
          M32(c, KB_IDVS_PRIMITIVE_SIZE, g->vs->vs_writes_point_size && g->prim == 1 ? 0 : prim_size_bits(g, &d->fx));
          M32(c, KB_IDVS_TILER_FLAGS2, 0);
       }
@@ -783,13 +909,13 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M48(c, KB13_IDVS_FRAGMENT_SRT, kb_draw_srt_ptr(o->fst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
       }
       if (d->ind_va) {
-         emit_indirect_args(c, true, d, o->vfau_va);
+         emit_indirect_args(c, true, d, o->vfau_va, o->vsset_va);
       } else {
          M32(c, KB13_IDVS_INDEX_COUNT, d->count);
          M32(c, KB13_IDVS_INSTANCE_COUNT, d->instance_count);
          M32(c, KB13_IDVS_INDEX_OFFSET, d->first_index);
          M32(c, KB13_IDVS_VERTEX_OFFSET, d->first_vertex);   /* UNVERIFIED for firstVertex != 0 */
-         M32(c, KB13_IDVS_INSTANCE_OFFSET, d->first_instance);
+         M32(c, KB13_IDVS_INSTANCE_OFFSET, has_nonunit_divisor(g) ? 0 : d->first_instance);
       }
       M32(c, KB13_IDVS_SCISSOR, (uint32_t)scis);
       M32(c, KB13_IDVS_SCISSOR + 1, (uint32_t)(scis >> 32));
@@ -812,7 +938,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
          M32(c, KB13_IDVS_VARY_SIZE, g->vs->generic_size_B);
          M48(c, KB13_IDVS_ZSD, o->zsd);
          M48(c, KB13_IDVS_BLEND_DESC, nort ? 0 : (o->bl | 1));
-         M32(c, KB13_IDVS_DCD1, kb_draw_dcd1(0xffff, nort ? 0 : 1));
+         M32(c, KB13_IDVS_DCD1, kb_draw_dcd1(g->sample_mask_set ? g->sample_mask : 0xffff, nort ? 0 : 1));
          M32(c, KB13_IDVS_DCD2, kb_v13_dcd2(0, nort ? 0 : 1, 1, 1, 0, 0));
          M32(c, KB13_IDVS_LINE_WIDTH, prim_size_bits(g, &d->fx));
          M32(c, KB13_IDVS_TILER_FLAGS2, 0);
@@ -822,7 +948,7 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
 
 static void
 emit_fragment(struct cs *c, const struct mali_env *env, const struct mali_frame *f, const struct regs *R, uint64_t va_fbd,
-              uint64_t va_tctx, bool geometry)
+              uint64_t va_tctx, bool geometry, bool crc_active)
 {
    unsigned slot = env->slot;
    int x0 = f->area[0] < 0 ? 0 : f->area[0], y0 = f->area[1] < 0 ? 0 : f->area[1];
@@ -830,7 +956,7 @@ emit_fragment(struct cs *c, const struct mali_env *env, const struct mali_frame 
 
    E(c, kb_cs_req_res(KB_CS_RES_FRAGMENT));
    E(c, kb_cs_set_state_imm32(KB_CS_SB_SEL_ENDPOINT, slot));
-   M48(c, 40, kb_fb_pointer_ex(va_fbd, 1, f->has_zs || f->has_st));
+   M48(c, 40, kb_fb_pointer_ex(va_fbd, 1, f->has_zs || f->has_st || crc_active));
    M32(c, 42, kb_fb_bbox_min(x0, y0));
    M32(c, 43, kb_fb_bbox_max(x1, y1));
    if (geometry)
@@ -941,8 +1067,6 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
          log2i--;
       }
       size_t total = (size_t)adj * inst * WLS_CORE_ID_RANGE;
-      if (total > WLS_MAX_TOTAL)
-         return -ENOMEM;
       void *w = A(hw, total, 4096, &va_wls);
       if (!w)
          return -ENOMEM;
@@ -971,12 +1095,16 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       kb_draw_resource(srt + MALI_DYN_TABLE * (KB_RES_SIZE / 4), va_dyn, d->ndyn * KB_DESC_SET_STRIDE, 1);
    }
    kb_draw_fau_imm(fau, (const uint32_t(*)[2])cs->imm, cs->nimm);
+   if (cs->cs_num_workgroups && !d->indirect_va)
+      memcpy(fau, d->groups, sizeof d->groups);
    {
       size_t room = FAU_BYTES(cs->fau_count);
       unsigned n = cs->push_const_bytes > MALI_PUSH_MAX ? MALI_PUSH_MAX : cs->push_const_bytes;
+      unsigned base = cs->cs_num_workgroups ? 16 : 0;
+      room = room > base ? room - base : 0;
       if (n > room)
          n = (unsigned)room;
-      memcpy((uint8_t *)fau, d->push, n);
+      memcpy((uint8_t *)fau + base, d->push, n);
    }
 
    memset(&c, 0, sizeof c);
@@ -1004,6 +1132,11 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
       M48(&c, CR_TMP, d->indirect_va);
       E(&c, kb_cs_load_multiple(CR_JOB_SIZE, CR_TMP, 0x7, 0));
       E(&c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      if (cs->cs_num_workgroups) {
+         M48(&c, CR_TMP, va_fau);
+         E(&c, kb_cs_store_multiple(CR_JOB_SIZE, CR_TMP, 0x7, 0));
+         E(&c, kb_cs_wait(1u << KB_CS_SLOT_LS));
+      }
    } else {
       M32(&c, CR_JOB_SIZE, d->groups[0]);
       M32(&c, CR_JOB_SIZE + 1, d->groups[1]);
@@ -1072,6 +1205,60 @@ build_compute(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **o
    return 0;
 }
 
+/* MALI_PRELOAD_INTERSECT=1: the colour preload draw (draws[0]) as pre-frame shader 0. Its fragment-side blocks come from
+ * build_draw_descs like any draw (SPD, resource table, FAU, blend, ZSD); they are pointed at by a Draw descriptor (genxml
+ * v10/v11 "Draw" with the Shader Environment at word 16, v13 "Draw" with the fragment fields at words 24..31) in slot 0 of
+ * the FBD's 3-entry Frame Shader DCD array. Flags as PanVK's colour preload DCD (panvk_vX_cmd_frame_shaders.c cmd_emit_dcd):
+ * Z/S forced early (the shader writes neither), forward pixel kill allowed both ways, Clean Fragment Write (the preload's
+ * own writes do not dirty a tile), render target 0 written, nothing read. *dcds_va = the array (64-aligned). */
+static int
+build_frame_shader(const struct mali_hw *hw, const struct mali_env *env, const struct mali_frame *f, uint32_t *tsd,
+                   unsigned *tls_have, uint64_t va_tsd, uint64_t *dcds_va)
+{
+   struct mali_draw d;
+   struct ddesc dd;
+   memset(&d, 0, sizeof d);
+   memset(&dd, 0, sizeof dd);
+   mali_draw_expand(&d, &f->draws[0]);
+   if (!d.gfx.fs || !d.gfx.vs)
+      return -EINVAL;
+   if (d.gfx.fs->tls_size > *tls_have) {
+      int rc = tls_fill(hw, env, tsd, d.gfx.fs->tls_size);
+      if (rc)
+         return rc;
+      *tls_have = d.gfx.fs->tls_size;
+   }
+   int rc = build_draw_descs(hw, f, &d, &dd, NULL, NULL);
+   if (rc)
+      return rc;
+   uint32_t *arr = A(hw, 3 * 128, 64, dcds_va);   /* slots 1 (Z/S pre-frame) and 2 (post-frame) stay zero: never used */
+   if (!arr)
+      return -ENOMEM;
+   const bool v13 = env->arch == 13;
+   uint32_t w[32];
+   memset(w, 0, sizeof w);
+   const struct kb_dcd_opts dop = { 0 /* force early */, 0, 1, 1, 1 };
+   const uint64_t srt = kb_draw_srt_ptr(dd.fst, d.ndyn ? MALI_DYN_TABLE + 1 : 1 + d.nsets);
+   const uint64_t fau = v13 ? dd.ffau : dd.ffau & ((1ull << 56) - 1);
+   const uint64_t bl = dd.bl | 1;   /* Blend count 1 in bits 3:0, pointer shr 4 above */
+   w[0] = kb_draw_dcd0(&dop) | (1u << 9);   /* DCD Flags 0, bit 9 Clean Fragment Write */
+   w[1] = kb_draw_dcd1(0xffff, 1);
+   w[5] = v13 ? kb_v13_dcd2(0, 1, 1, 1, 0, 0) : kb_draw_dcd2(0, 1, 1, 1);
+   if (!v13) {
+      const float one = 1.0f;
+      memcpy(&w[7], &one, 4);                 /* Maximum Z */
+      w[17] = (uint32_t)(dd.ffau >> 56);      /* Shader Environment: FAU count (64-bit entries) */
+   }
+   w[10] = (uint32_t)dd.zsd; w[11] = (uint32_t)(dd.zsd >> 32);
+   w[12] = (uint32_t)bl;     w[13] = (uint32_t)(bl >> 32);
+   w[24] = (uint32_t)srt;    w[25] = (uint32_t)(srt >> 32);       /* (Fragment) Resources */
+   w[26] = (uint32_t)dd.spd_f; w[27] = (uint32_t)(dd.spd_f >> 32); /* (Fragment) Shader */
+   w[28] = (uint32_t)va_tsd; w[29] = (uint32_t)(va_tsd >> 32);    /* Thread storage */
+   w[30] = (uint32_t)fau;    w[31] = (uint32_t)(fau >> 32);       /* (Fragment) FAU */
+   memcpy(arr, w, sizeof w);
+   return 0;
+}
+
 int
 mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **out, unsigned *nout)
 {
@@ -1115,7 +1302,14 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
    if ((env->arch != 10 && env->arch != 11 && env->arch != 13) || !(f->has_colour || f->has_zs || f->has_st || f->width))
       return -EINVAL;
    memset(&c, 0, sizeof c);
-   bool geometry = f->ndraws > 0;
+   /* MALI_PRELOAD_INTERSECT=1: the colour preload (draws[0]) runs as pre-frame shader 0 in mode INTERSECT instead of as a
+    * draw (mali_preload_mode: only where that is safe; every other frame is built exactly as before). d0 = first tiled draw. */
+   const enum mali_pf_mode pfm = mali_preload_mode(f);
+   mali_preload_mode_note(pfm);
+   const unsigned d0 = pfm == MALI_PF_INTERSECT && mali_preload_intersect_on() ? 1u : 0u;
+   bool crc_active = false;
+   uint64_t va_pfd = 0;
+   bool geometry = f->ndraws > d0;
 
    /* smp: a full memcpy below; tctx: kb_*_tiler_ctx memsets all 128 B when there is geometry (unused otherwise);
     * fbd: kb_fb_pack memsets the whole descriptor; tsd: local_storage_none/WLS memset all 32 B. */
@@ -1145,8 +1339,40 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       if (f->samples == 4 && v13)
          tctx[2] = (tctx[2] & ~(0xfu << 20)) | (((env->tile_log2 - 2) & 0xfu) << 20);
    }
-   if ((rc = mali_render_pack_fbd(env, f, fbd, geometry ? va_tctx : 0, va_smp)))
+   if (d0 && (rc = build_frame_shader(hw, env, f, tsd, &tls_have, va_tsd, &va_pfd)))
       goto out;
+   /* Frames build in mali_cmd_submit during queue submission, not recording.
+    * This device exposes one queue; Vulkan requires external synchronization
+    * of concurrent submissions to that queue. Secondary replay and reused
+    * command buffers still rebuild their FBD on each submit. A concurrent
+    * record-time killer serializes against packing on this image mutex; the
+    * captured pointer bit matches the packed descriptor. Binding-range
+    * tracking kills CRC when an overlapping image or buffer is bound. */
+   struct mali_crc_state *s = f->colour.crc_state;
+   if (s) pthread_mutex_lock(&s->lock);
+   /* kbase r48p0 handle_oom_event (mali_kbase_csf.c:1894-1943) uses
+    * incremental rendering only with BASE_CSF_TILER_OOM_EXCEPTION_FLAG;
+    * queue.c:47-58 zeroes csi_handlers and never sets it. On -EBUSY the
+    * firmware waits for fragment jobs; other failures terminate the group
+    * and report TILER_HEAP_OOM (mali_kbase_csf.c:1950-1964, 2056-2071).
+    * Nothing later submitted to that group executes, and the failed pass's
+    * fragment job wrote neither pixels nor checksums. We create the group
+    * once and never recreate it. Re-check this for other kbase releases. */
+   crc_active = mali_frame_crc_write(f, d0 != 0);
+   if (s && !crc_active) {
+      bool partial = f->area[0] || f->area[1] || f->area[2] < 0 || f->area[3] < 0 ||
+                     (unsigned)f->area[2] != f->width || (unsigned)f->area[3] != f->height;
+      mali_crc_kill_locked(s, d0 ? CRC_DEAD_INTERSECT : partial ? CRC_DEAD_PARTIAL : CRC_DEAD_OTHER);
+   }
+#ifdef MALI_CRC_TEST_HOOK
+   mali_test_crc_after_decision();
+#endif
+   rc = mali_render_pack_fbd_pf_crc(env, f, fbd, geometry ? va_tctx : 0, va_smp, va_pfd, crc_active);
+   if (s) pthread_mutex_unlock(&s->lock);
+   if (rc) {
+      if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: frame FBD pack failed: %d\n", rc);
+      goto out;
+   }
 
    /* head: flush stale descriptor lines, WAIT for it (async), then registers */
    E(&c, kb_cs_nop());
@@ -1167,7 +1393,9 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       memset(&dd_prev, 0, sizeof dd_prev);
       struct dwp dwp_prev, dwp_cur;
       bool have_dwp = false;
-      for (unsigned i = 0; i < f->ndraws; i++) {
+      if (d0)
+         mali_draw_expand(&x, &f->draws[0]);   /* the pre-frame shader's record: the running draw starts from it */
+      for (unsigned i = d0; i < f->ndraws; i++) {
          mali_draw_expand(&x, &f->draws[i]);
          struct mali_draw *dr = &x;
          {
@@ -1182,20 +1410,22 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
             }
          }
          if (dr->gfx.poly_mode) {
-            if ((rc = poly_lines(hw, dr, &mod)))
+            if ((rc = mali_poly_lines(hw, dr, &mod)))
                goto out;
             dr = &mod;
          }
          /* poly_lines rewrites gfx.prim (an empty POINT draw even picks a different one than a non-empty one) behind the record-time dirty
           * mask's back: a change of the EFFECTIVE primitive, in either direction, must not reuse the previous draw's descriptors. */
-         if (i && prev_prim != dr->gfx.prim)
+         if (i > d0 && prev_prim != dr->gfx.prim)
             dr->dirty |= MALI_D_PIPE;
          prev_prim = dr->gfx.prim;
          /* zeroed like the array it replaces: build_draw_descs leaves the fields of a reused group to the previous draw, and
           * the blend words (bl23) are only written on the path that rebuilds them */
          memset(&dd, 0, sizeof dd);
-         if ((rc = build_draw_descs(hw, f, dr, &dd, i ? &pv : NULL, i ? &dd_prev : NULL)))
+         if ((rc = build_draw_descs(hw, f, dr, &dd, i > d0 ? &pv : NULL, i > d0 ? &dd_prev : NULL))) {
+            if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: draw %u descriptor build failed: %d\n", i, rc);
             goto out;
+         }
          /* an indirect draw's FAU words are patched from the loaded arguments, and each draw gets its own FAU block, so the
           * register group is never "the same words" for it - even two calls with the same buffer address */
          const bool same_words = !dr->ind_va && same_draw_words(have_dwp ? &dwp_prev : NULL, dr);
@@ -1203,7 +1433,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
          dwp_of(&dwp_cur, dr);
          dwp_prev = dwp_cur;
          have_dwp = true;
-         if (i == 0) {
+         if (i == d0) {
             M48(&c, R->heap, env->heap_ctx_va);
             E(&c, kb_cs_heap_set(R->heap));
             E(&c, kb_cs_set_state_imm32(KB_CS_SB_SEL_ENDPOINT, env->slot));
@@ -1230,7 +1460,9 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       E(&c, kb_cs_wait(1u << env->slot));
       E(&c, kb_cs_heap_operation(KB_CS_HEAP_VT_COMPLETED));
    }
-   emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry);
+   emit_fragment(&c, env, f, R, va_fbd, va_tctx, geometry, crc_active);
+   if (crc_prof_enabled)
+      crc_prof_note(f, d0 != 0, crc_active);
    if (geometry && !getenv("MALI_NOTF")) {
       M32(&c, R->flush_id, 0);
       E(&c, kb_cs_flush_cache2(1, 1, 0, R->flush_id));
@@ -1419,7 +1651,7 @@ mali_frame_add_draw(struct mali_frame *f, const struct mali_draw *d)
    memcpy(bd->d, d->dyn_desc, d->ndyn * sizeof bd->d[0]);
    struct mali_rec r = {
       .dirty = MALI_D_ALL, .pipe = bp, .bind = bb, .push = bu, .dyn = bd,
-      .indexed = d->indexed, .index_va = d->index_va, .index_cpu = d->index_cpu, .index_bytes = d->index_bytes, .index_size = d->index_size,
+      .indexed = d->indexed, .index_null = d->index_null, .index_va = d->index_va, .index_cpu = d->index_cpu, .index_bytes = d->index_bytes, .index_size = d->index_size,
       .first_index = d->first_index, .count = d->count, .instance_count = d->instance_count, .first_vertex = d->first_vertex,
       .first_instance = d->first_instance, .draw_id = d->draw_id, .occ_va = d->occ_va, .ind = d->ind, .ind_count = d->ind_count,
       .ind_n = d->ind_n, .ind_stride = d->ind_stride, .occ_mode = d->occ_mode,
@@ -1454,7 +1686,7 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
    if (m & MALI_D_PUSH)
       memcpy(x->push, r->push->push, sizeof x->push);
    x->dirty = m;
-   x->indexed = r->indexed; x->index_va = r->index_va; x->index_cpu = r->index_cpu; x->index_bytes = r->index_bytes;
+   x->indexed = r->indexed; x->index_null = r->index_null; x->index_va = r->index_va; x->index_cpu = r->index_cpu; x->index_bytes = r->index_bytes;
    x->index_size = r->index_size; x->first_index = r->first_index;
    x->count = r->count; x->instance_count = r->instance_count; x->first_vertex = r->first_vertex; x->first_instance = r->first_instance;
    x->draw_id = r->draw_id; x->occ_va = r->occ_va; x->ind = r->ind; x->ind_count = r->ind_count; x->ind_n = r->ind_n;

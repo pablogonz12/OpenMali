@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""frametime: Megabonk-like frame-time bench (mdbench --scene megabonk) in the DroidDeck guest, with a cost-bucket breakdown against the 120 Hz budget.
+
+  tools/frametime <alias> [--so libvulkan_mali.so] [--env "MALI_AFBC=1"] [--secs 8] [--size 1920x1080] [--hz 120] [--label main] [--out f.json] [--dry-run]
+  tools/frametime --summarize a.json b.json ...        side-by-side table of earlier runs (no phone)
+
+Run it INSIDE a farm hold (e.g. `farm hold poco-x8 --max 25 -- tools/frametime poco-x8 --so ...`): reuses bench2's Phone gate (qsafe lock, 43/38 C
+health gate, focus rule). One mdbench run per variant, nothing installed on the phone. Variants (all presented via Wayland unless noted):
+  full        shadow + scene (cubes + blended particles) + post, fifo
+  mailbox     same, mailbox (does the 120 Hz cadence cost anything over an uncapped present?)
+  offscreen   same, headless (no acquire/present: what remains is submit + GPU)
+  noshadow / noparticles / nopost   one pass skipped
+  scissor64   scene pass scissored to 64x64 px: draws and tiler/CPU work stay, fragment work goes away
+Buckets: gpu_pass_ms (shadow/scene/post, from timestamps), fragment estimate ~ full-scene minus scissor64-scene at matching actual sizes,
+gpu_scene_scissored_ms = the scissored scene GPU interval (not CPU time), present/acquire = cpu_ms.present_acquire,
+wait = cpu_ms.fence_wait. GPU timestamps are bottom-of-pipe: tiler of pass N+1 overlaps fragment of pass N on Mali,
+so per-pass values are attribution, not a strict partition; gpu_ms (whole frame) is exact. Incomplete runs save diagnostics and exit nonzero.
+"""
+import argparse, datetime, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys, tempfile, uuid
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_bench2():
+    ld = importlib.machinery.SourceFileLoader("bench2", os.path.join(REPO, "tools", "bench2"))
+    spec = importlib.util.spec_from_loader("bench2", ld)
+    m = importlib.util.module_from_spec(spec)
+    ld.exec_module(m)
+    return m
+
+
+def source_checkout():
+    """The runner checkout, not a claim about the binaries' build commit."""
+    try:
+        commit = subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "-C", REPO, "status", "--porcelain"], text=True))
+        return {"commit": commit, "dirty": dirty}
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": None, "dirty": None}
+
+
+def runner_hashes():
+    result = {}
+    for name in ("frametime", "bench2"):
+        with open(os.path.join(REPO, "tools", name), "rb") as source:
+            result[name] = hashlib.sha256(source.read()).hexdigest()
+    return result
+
+
+def default_output(run, directory="/tmp/oc"):
+    # Labels are display text; only safe, bounded slugs belong in filenames.
+    slug = lambda value: re.sub(r"[^A-Za-z0-9._-]+", "_", value)[:48] or "run"
+    return os.path.join(directory, f"frametime-{slug(run['device'])}-{slug(run['label'] or run['so_sha'][:12])}-{run['run_id']}.json")
+
+
+def write_receipt(out, run):
+    """Publish a complete JSON file atomically, never replacing an older run."""
+    directory = os.path.dirname(out) or "."
+    os.makedirs(directory, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as receipt:
+            temporary = receipt.name
+            json.dump(run, receipt, indent=1)
+            receipt.flush()
+            os.fsync(receipt.fileno())
+        os.link(temporary, out)  # Atomic no-clobber publication, including symlinks.
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def variants(size, hz):
+    base = f"--scene megabonk --size {size} --target-hz {hz}"
+    P = lambda extra="", mode="fifo": {"scene": f"{base} {extra}".strip(), "wsi": "--wsi wayland", "mode": mode, "images": 0, "fif": 2}
+    return {
+        "full": P(),
+        "mailbox": P(mode="mailbox"),
+        "offscreen": {"scene": base, "wsi": "--wsi headless", "mode": "mailbox", "images": 0, "fif": 2},
+        "noshadow": P("--mega-skip shadow"),
+        "noparticles": P("--mega-skip particles"),
+        "nopost": P("--mega-skip post"),
+        "scissor64": P("--mega-scissor-px 64"),
+    }
+
+
+def measurement_modes(m):
+    actual = m.get("present_mode")
+    requested = m.get("present_mode_requested")
+    return {
+        "present_mode": actual if actual in ("fifo", "mailbox", "immediate", "other", "none(headless)") else None,
+        "present_mode_requested": requested if requested in ("fifo", "mailbox", "immediate") else None,
+    }
+
+
+def mode_summary(measured, legacy):
+    # Old receipts may still have the actual mode in the raw mdbench result.
+    modes = measurement_modes(legacy) | {k: v for k, v in measurement_modes(measured).items() if v}
+    actual, requested = modes["present_mode"], modes["present_mode_requested"]
+    note = " (fallback)" if actual and requested and actual not in (requested, "none(headless)") else ""
+    return f"actual={actual or 'unknown'} requested={requested or 'unknown'}{note}"
+
+
+def row(r):
+    m = r["mdbench"]
+    return {
+        "fps": m["fps"], "p50": m["frame_time_ms"]["all"]["p50"], "p99": m["frame_time_ms"]["all"]["p99"],
+        "width": m.get("width"), "height": m.get("height"),
+        **measurement_modes(m),
+        "budget_ms": m.get("budget_ms"), "over_budget": m.get("over_budget"), "over_budget_pct": m.get("over_budget_pct"),
+        "gpu": (m.get("gpu_ms") or {}).get("mean"), "gpu_p99": (m.get("gpu_ms") or {}).get("p99"),
+        "shadow": ((m.get("gpu_pass_ms") or {}).get("shadow") or {}).get("mean"), "scene": ((m.get("gpu_pass_ms") or {}).get("scene") or {}).get("mean"),
+        "post": ((m.get("gpu_pass_ms") or {}).get("post") or {}).get("mean"),
+        "record": m["cpu_ms"]["record"]["mean"], "submit": m["cpu_ms"]["submit"]["mean"],
+        "present_acquire": m["cpu_ms"]["present_acquire"]["mean"], "fence_wait": m["cpu_ms"]["fence_wait"]["mean"],
+    }
+
+
+def same_extent(a, b):
+    if not a or not b:
+        return False
+    size_a = a.get("width"), a.get("height")
+    size_b = b.get("width"), b.get("height")
+    return size_a == size_b and all(type(dim) is int and dim > 0 for dim in (*size_a, *size_b))
+
+
+def buckets(rows):
+    """Cost buckets in ms; omit comparisons whose inputs cannot be compared."""
+    f, s, o = rows.get("full"), rows.get("scissor64"), rows.get("offscreen")
+    b = {}
+    if s and s.get("scene") is not None:
+        b["gpu_scene_scissored_ms"] = round(s["scene"], 3)
+    if same_extent(f, s) and f.get("scene") is not None and s.get("scene") is not None:
+        b["fragment_scene_ms"] = round(f["scene"] - s["scene"], 3)
+    if f:
+        b["shadow_ms"], b["post_ms"], b["gpu_frame_ms"] = f.get("shadow"), f.get("post"), f.get("gpu")
+        b["present_acquire_cpu_ms"], b["fence_wait_ms"] = f["present_acquire"], f["fence_wait"]
+        b["frame_p99_ms"], b["budget_ms"] = f["p99"], f.get("budget_ms")
+    if same_extent(f, o) and f.get("p50") is not None and o.get("p50") is not None:
+        b["present_cost_ms"] = round(f["p50"] - o["p50"], 3)  # presented minus headless median frame time
+    return b
+
+
+def table(runs):
+    cols = ["width", "height", "fps", "p50", "p99", "over_budget_pct", "gpu", "shadow", "scene", "post", "record", "submit", "present_acquire", "fence_wait"]
+    if len(runs) > 1:
+        keys = ("device", "mdbench_sha256", "size", "hz", "secs", "variants")
+        differing = [key for key in keys if any(run.get(key) != runs[0].get(key) for run in runs[1:])]
+        if differing:
+            print("Comparison warning: differing workload/provenance fields:", ", ".join(differing))
+        if any(not run.get("mdbench_sha256") or not run.get("variants") for run in runs):
+            print("Comparison warning: legacy receipt lacks benchmark or workload provenance")
+    for run in runs:
+        print(f"\n== {run.get('label')}  {run.get('device')}  so={run.get('so_sha')}  env={run.get('env') or '-'}")
+        print(f"run={run.get('run_id', 'legacy')}  date={run.get('date')}  complete={run.get('complete', 'unknown')}  mdbench={run.get('mdbench_sha256', 'unknown')}")
+        print(f"{'variant':12s}" + "".join(f"{c:>12s}" for c in cols) + "  presentation")
+        for v, r in run["rows"].items():
+            legacy = (run.get("raw_results") or {}).get(v, {}).get("mdbench") or {}
+            metrics = "".join(f"{(r.get(c) if r.get(c) is not None else float('nan')):12.3f}" for c in cols)
+            print(f"{v:12s}{metrics}  {mode_summary(r, legacy)}")
+        print("buckets:", json.dumps(run.get("buckets")))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("target", nargs="?")
+    ap.add_argument("--so")
+    ap.add_argument("--env", default="")
+    ap.add_argument("--secs", type=int, default=8)
+    ap.add_argument("--size", default="1920x1080")
+    ap.add_argument("--hz", type=float, default=120)
+    ap.add_argument("--label", default="")
+    ap.add_argument("--only", default="", help="comma list of variants")
+    ap.add_argument("--out")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--summarize", nargs="*")
+    a = ap.parse_args()
+    if a.summarize is not None:
+        table([json.load(open(p)) for p in a.summarize])
+        return
+    if not a.target:
+        ap.error("target alias required")
+    if a.out and not a.dry_run and os.path.lexists(a.out):
+        ap.error("--out already exists; choose a new receipt path")
+    B = load_bench2()
+    cfg, devs = B.L.load_devices()
+    dev = next((d for al, d in devs.items() if al == a.target), None) or B.die(f"no device {a.target}")
+    so = a.so or os.path.join(REPO, "vk", "out", "a64-glibc-wl", "libvulkan_mali.so")
+    V = variants(a.size, a.hz)
+    if a.only:
+        V = {k: V[k] for k in a.only.split(",")}
+    if a.dry_run:
+        for k, v in V.items():
+            print(k, v)
+        return
+    if not os.path.exists(B.MDB) or not os.path.exists(so):
+        B.die(f"need {B.MDB} (bench/mdbench/build.sh aarch64) and {so}")
+    ph = B.Phone(dev, B.L.load_config())
+    env = a.env.split()
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    run_id = uuid.uuid4().hex
+    source = source_checkout()
+    runners = runner_hashes()
+    try:
+        why = ph.admit()
+        if why:
+            print(f"{ph.alias}: PENDING: {why}")
+            sys.exit(3)
+        ok, foc = ph.focus_ok()
+        if not ok:
+            print(f"{ph.alias}: PENDING: focus rule ({foc})")
+            sys.exit(3)
+        mdb_sha = ph.push(B.MDB, "mdbench")
+        reaper_sha = ph.push(os.path.join(ph.root, "driver", "libkbase", "out", "reaper-aarch64"), "reaper")
+        so_sha = ph.push(so, "mdb_icd.so")
+        if not ph.session():
+            B.die("guest session did not start")
+        rows, errs, raw_results = {}, {}, {}
+        for k, v in V.items():
+            h = ph.health()
+            if h:
+                errs[k] = "gated: " + h
+                print(f"{k}: stopped, {h}")
+                break
+            r, note = ph.run("ours", dict(v, env=env), f"frametime-{k}", a.secs)
+            if r is None:
+                errs[k] = note
+                print(f"{k}: FAIL {note}")
+                continue
+            rows[k] = row(r)
+            raw_results[k] = r
+            print(f"{k}: fps {rows[k]['fps']:.1f} p99 {rows[k]['p99']:.2f} ms "
+                  f"over-budget {rows[k]['over_budget_pct']}% {mode_summary(rows[k], {})}")
+        run = {"label": a.label, "device": dev["alias"], "so_sha": so_sha, "env": a.env, "size": a.size, "hz": a.hz, "secs": a.secs,
+               "date": started, "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+               "schema_version": 2, "run_id": run_id, "complete": len(rows) == len(V),
+               "source_checkout": source, "runner_sha256": runners, "mdbench_sha256": mdb_sha, "reaper_sha256": reaper_sha,
+               "variants": {k: dict(v, env=env) for k, v in V.items()}, "raw_results": raw_results,
+               "rows": rows, "errors": errs, "buckets": buckets(rows)}
+        out = a.out or default_output(run)
+        write_receipt(out, run)
+        table([run])
+        print("wrote", out)
+        return 0 if len(rows) == len(V) else 1
+    finally:
+        if ph.lock:
+            ph.lock.release()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

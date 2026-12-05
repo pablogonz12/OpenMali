@@ -68,6 +68,44 @@ eq(const char *name, uint64_t a, uint64_t b)
    CHECK(a == b, "%s: aggregate %llu != individual %llu", name, (unsigned long long)a, (unsigned long long)b);
 }
 
+static void
+test_nv12_external_format(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageFormatProperties2 get_image_format)
+{
+   VkPhysicalDeviceImageFormatInfo2 in = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImageFormatProperties2 out = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+   VkResult r = get_image_format(pd, &in, &out);
+   CHECK(r == VK_SUCCESS && out.imageFormatProperties.maxExtent.width > 0,
+         "ordinary NV12 sampled image format: %d", r);
+
+   VkPhysicalDeviceExternalImageFormatInfo ext = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkExternalImageFormatProperties ext_out = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+   in.pNext = &ext;
+   out.pNext = &ext_out;
+   in.format = VK_FORMAT_R8G8B8A8_UNORM;
+   r = get_image_format(pd, &in, &out);
+   CHECK(r == VK_SUCCESS && out.imageFormatProperties.maxExtent.width > 0 &&
+         (ext_out.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT),
+         "external RGBA8 sampled image format: %d", r);
+
+   in.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+   r = get_image_format(pd, &in, &out);
+   CHECK(r == VK_ERROR_FORMAT_NOT_SUPPORTED, "external NV12 refusal: %d", r);
+   const VkImageFormatProperties *p = &out.imageFormatProperties;
+   CHECK(!p->maxExtent.width && !p->maxExtent.height && !p->maxExtent.depth &&
+         !p->maxMipLevels && !p->maxArrayLayers && !p->sampleCounts && !p->maxResourceSize,
+         "external NV12 refusal must zero all core image format properties: extent %ux%ux%u, mips %u, layers %u",
+         p->maxExtent.width, p->maxExtent.height, p->maxExtent.depth, p->maxMipLevels, p->maxArrayLayers);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -94,6 +132,7 @@ main(int argc, char **argv)
    if (!inst) return 1;
    I(EnumeratePhysicalDevices); I(GetPhysicalDeviceProperties2); I(GetPhysicalDeviceFeatures2);
    I(GetPhysicalDeviceQueueFamilyProperties2); I(GetPhysicalDeviceFormatProperties2); I(GetPhysicalDeviceImageFormatProperties);
+   I(GetPhysicalDeviceImageFormatProperties2);
    I(EnumerateDeviceExtensionProperties);
    I(CreateDevice); I(DestroyInstance);
 
@@ -157,7 +196,7 @@ main(int argc, char **argv)
    CHECK(L->maxUniformBufferRange >= 16384 && L->maxUniformBufferRange <= 1048576, "ubo range");
    CHECK(L->maxBoundDescriptorSets == 8, "bound sets %u (8 SRT tables: t_vk_draw sets8 binds all)", L->maxBoundDescriptorSets);
    CHECK(L->maxComputeWorkGroupInvocations >= 128 && L->maxComputeWorkGroupInvocations <= 1024, "wg invocations");
-   CHECK(L->maxComputeSharedMemorySize >= 16384 && L->maxComputeSharedMemorySize <= 32768, "shared mem");
+   CHECK(L->maxComputeSharedMemorySize == 32768, "shared mem");
    CHECK(L->maxSamplerAnisotropy <= 16.0f && L->maxViewports >= 1 && L->maxViewports <= 16, "aniso/viewports");
    CHECK(L->maxFragmentOutputAttachments <= 8 && L->maxVertexInputAttributes >= 16 && L->maxVertexInputBindings >= 16, "vertex/frag");
    CHECK(L->maxPerStageDescriptorSamplers >= 16 && L->maxPerStageDescriptorSampledImages >= 16, "per-stage minimums");
@@ -408,6 +447,8 @@ main(int argc, char **argv)
       CHECK(nwr > 0 && ndc > 0, "format sweep saw no storage-capable (%u) or depth-comparison (%u) format", nwr, ndc);
       CHECK(f2.features.shaderStorageImageWriteWithoutFormat, "writeWithoutFormat advertised");
    }
+
+   test_nv12_external_format(pd, GetPhysicalDeviceImageFormatProperties2);
 
    /* ---- device + probes ---- */
    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,

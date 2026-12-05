@@ -16,6 +16,7 @@ import gate  # noqa: E402
 G = "/data/local/tmp/g"                    # staged once (DEVICE-<phone>.md): sysroot libs, ld.so, shim, deqp-vk, vulkan/ data
 V = "/data/local/tmp/farm"                 # per-run smoke dirs
 ONLY_DRAW = "many_draws share triangle two depth rot idx16 idx32 scissor viewport multivp clearatt ring pushfs ubo descupd texture".split()
+ONLY_COMPUTE = "dyn shared32 saxpy saxpy_ind atomic atomic256 atomic_ind scan".split()  # batch is a compile benchmark, not a smoke dispatch
 ONLY_META = "buf fill img copyimg blit clearc cleard resolve event ts".split()
 ONLY_FEAT = ["storfmt_nf", "ycbcr", "spec", "linerast", "divisor"]               # t_vk_feat cases of the smoke set (Steam-session features); linerast/divisor: pixel tests of the line-rasterization and vertex-divisor patches (skip until advertised); same list as FEAT in vk/tests/valguest.sh
 PASSLIKE = {"Pass", "QualityWarning", "CompatibilityWarning"}
@@ -511,6 +512,7 @@ def smoke(a):
     except OSError:
         feat_bin = b""
     feat = [c for c in ONLY_FEAT if c.encode() + b"\0" in feat_bin]
+    by_binary = {"t_vk_draw": ONLY_DRAW, "t_vk_compute": ONLY_COMPUTE, "t_vk_meta": ONLY_META, "t_vk_feat": feat}
     for n, extra in (("t_vk_draw", f"--loop {a.loop}"), ("t_vk_compute", "--loop 5"), ("t_vk_meta", ""), ("t_vk_feat", "")):
         if not a.only:
             if n == "t_vk_feat":
@@ -521,9 +523,9 @@ def smoke(a):
                 runs.append((n, "--only many_draws", "many_draws"))   # 3k/10k/50k draws in one frame (arena overflow, was DEVICE_LOST)
             continue
         for c in a.only.split(","):                                  # --only: one run per case this binary knows, binaries without a match are skipped
-            if c in (ONLY_DRAW if n == "t_vk_draw" else feat if n == "t_vk_feat" else ONLY_META):
+            if c in by_binary[n]:
                 runs.append((n, f"{extra} --only {c}", c))
-    for n, extra, oc in runs:
+    for run_index, (n, extra, oc) in enumerate(runs):
         if gated(a.lock):
             sys.exit(75)
         if sha_phone(f"{d}/libvulkan_mali.so") != a.sha:
@@ -542,18 +544,49 @@ def smoke(a):
                 sys.exit(83)
             print("phone unreachable: " + o.strip()[-120:], flush=True)
             sys.exit(79)
-        lp = os.path.join(tmp, n + ".log")
-        adb("pull", f"{d}/{n}.log", lp, timeout=60)
-        log = open(lp, errors="replace").read() if os.path.exists(lp) else ""
+        # A binary can run repeatedly (draw suite, then many_draws, or several --only cases). A failed transfer must
+        # never inherit a previous invocation's result, even if adb returned success without creating the file.
+        lp = os.path.join(tmp, f"{run_index}-{n}.log")
+        pull_rc, pull_out = adb("pull", f"{d}/{n}.log", lp, timeout=60)
+        try:
+            if pull_rc:
+                raise OSError(f"adb pull rc={pull_rc}: {pull_out.strip()[-120:]}")
+            with open(lp, errors="replace") as fh:
+                log = fh.read()
+        except OSError as exc:
+            print(f"smoke log unavailable for {n}: {exc}", flush=True)
+            sys.exit(79)
         fl = [x for x in log.splitlines() if '"fail"' in x]
+        # Every t_vk_* binary emits a final {"pass":true|false}, including completed feature-gated skips.
+        # Count complete JSON records, not a substring that also appears in a truncated log.
+        passes, terminal = [], None
+        selected_compute = n == "t_vk_compute" and bool(oc)
+        seen_compute = False
+        for line in log.splitlines():
+            if not line.strip():
+                continue
+            terminal = None   # an earlier pass does not complete a later, truncated log
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if selected_compute and isinstance(rec, dict) and rec.get("test") == oc and rec.get("ok") is True:
+                seen_compute = True
+            if isinstance(rec, dict) and "pass" in rec:
+                passes.append(rec["pass"])
+                if set(rec) == {"pass"}:
+                    terminal = rec["pass"]
+        if selected_compute and not seen_compute:
+            fl.append("no result for requested compute case " + oc)
+        pass_lines = sum(p is True for p in passes)
         for x in log.splitlines()[-200:]:                            # kept by farmd (farm log)
             print(json.dumps({"log": n + (":" + oc if oc else ""), "line": x[:400]}), flush=True)
         r = int(m.group(1))
         if r == 134 and OOM_RE.search(log):                      # the memory bound, not a QPA crash: never let BurstGuard retry it
             print("verdict: memory_cap rc=134 in %s: the smoke run hit its memory bound; shard smaller" % n, flush=True)
             sys.exit(83)
-        ok = ok and r == 0
-        print('{"test":"%s","rc":%d,"fail_lines":%d,"pass_lines":%d}' % (n, r, len(fl), log.count('"pass":true')), flush=True)
+        ok = ok and r == 0 and not fl and terminal is True and all(p is True for p in passes)
+        print('{"test":"%s","rc":%d,"fail_lines":%d,"pass_lines":%d}' % (n, r, len(fl), pass_lines), flush=True)
     print('{"test":"summary","ok":%s}' % ("true" if ok else "false"), flush=True)
     print(f"SO_ON_PHONE {d}/libvulkan_mali.so", flush=True)
 

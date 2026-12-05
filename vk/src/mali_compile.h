@@ -82,7 +82,8 @@ struct mali_compiled {
    uint32_t ubo_count, attribute_count, texture_count, sampler_count;
    uint32_t uses_ld_var, wait_6, wait_7, writes_global;
    /* FS */
-   uint32_t fs_can_discard, fs_writes_depth, fs_writes_stencil, fs_writes_colour, fs_early_fragment_tests, fs_can_early_z, fs_can_fpk, fs_sidefx, fs_reads_frag_coord;
+   uint32_t fs_can_discard, fs_writes_depth, fs_writes_stencil, fs_writes_colour, fs_early_fragment_tests, fs_can_early_z, fs_can_fpk, fs_sidefx, fs_reads_frag_coord, fs_writes_coverage;
+   uint32_t fs_requires_helper_threads;
    /* VS */
    uint32_t vs_writes_point_size, vs_secondary_enable, vs_secondary_offset, vs_secondary_work_reg_count;
    uint64_t vs_secondary_preload;
@@ -93,6 +94,7 @@ struct mali_compiled {
    struct mali_varying_slot varying[64];   /* VS: layout it writes; FS: layout it reads */
    struct mali_varying_blob layout;        /* VS: pass to the FS compile (link_vs) */
    uint32_t local_size[3];        /* CS: workgroup size */
+   uint32_t cs_num_workgroups;    /* CS: FAU bytes 0..11 hold dispatch group counts; API push block starts at byte 16 */
    uint32_t allow_merge;          /* CS: COMPUTE_SIZE_WORKGROUP bit 31 (no shared memory, workgroup barrier or subgroup op: HW may merge workgroups) */
    uint32_t subgroup_size;        /* CS: the warp width the code was compiled for (mali_subgroup_size_for_arch) */
    uint32_t cache_hit;            /* 1 if this result came from the disk cache */
