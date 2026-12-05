@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Decode existing vk/check.sh fake-v13 color LOAD traces. No new workloads.
+# Decode existing vk/check.sh fake-v13 framebuffer traces. No new workloads.
 set -euo pipefail
 export LC_ALL=C
 V=$(cd -- "$(dirname -- "$0")/.." && pwd)
@@ -9,13 +9,14 @@ BUILD=${MESA_BUILD:-"$V/../third_party/build-vk"}
 GEN="$BUILD/src/panfrost/genxml"
 test -s "$GEN/v13_pack.h"
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-   echo 'usage: build-t_preload_genxml.sh PRELOAD_TRACE_DIR [color|stencil]' >&2
+   echo 'usage: build-t_preload_genxml.sh PRELOAD_TRACE_DIR [color|stencil|msaa-layered]' >&2
    exit 2
 fi
 case "${2:-color}" in
    color) oracle=t_preload_genxml_oracle.c; replay=test_preload_genxml.py ;;
    stencil) oracle=t_stencil_load_genxml_oracle.c; replay=test_stencil_load_genxml.py ;;
-   *) echo 'expected color or stencil' >&2; exit 2 ;;
+   msaa-layered) oracle=t_msaa_layered_genxml_oracle.c; replay=test_msaa_layered_genxml.py ;;
+   *) echo 'expected color, stencil or msaa-layered' >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
