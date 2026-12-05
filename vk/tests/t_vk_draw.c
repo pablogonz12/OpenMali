@@ -2530,12 +2530,15 @@ dp_create(struct dp_fixture *s, VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImag
       .attachmentCount = 3, .pAttachments = views, .width = DP_SIDE, .height = DP_SIDE, .layers = 1};
    CHECK(CreateFramebuffer(dev, &fc, NULL, &s->fb) == VK_SUCCESS, "pixel framebuffer");
 
-   /* preload.vert is a full-screen triangle with z=0. Set viewport minDepth
-    * to .25 for marks and .5 for reads. solid.frag writes exactly alpha=1. */
-   s->vs = load_spv("preload.vert.spv");
+   /* quad.vert generates a viewport-bounded quad at z=.5, independent of
+    * the rasterizer's partial-scissor implementation. Viewport depth range
+    * [0,.5] marks at .25, [0,1] probes at .5. solid.frag writes alpha=1. */
+   s->vs = load_spv("quad.vert.spv");
    s->fs = load_spv("solid.frag.spv");
    CHECK(s->vs && s->fs, "pixel shaders");
-   const VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   const VkPushConstantRange pc_range = {.stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .size = 16};
+   const VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1, .pPushConstantRanges = &pc_range};
    CHECK(CreatePipelineLayout(dev, &lc, NULL, &s->layout) == VK_SUCCESS, "pixel pipeline layout");
    for (enum dp_mode m = DP_DEPTH; m < DP_MODE_COUNT; m++)
       for (unsigned lane = 0; lane < DP_SAMPLES + (m == DP_PROBE ? 1u : 0u); lane++)
@@ -2585,26 +2588,31 @@ dp_begin(const struct dp_fixture *s, enum dp_pass pass)
       .renderPass = s->pass[pass], .framebuffer = s->fb, .renderArea = {{0, 0}, {DP_SIDE, DP_SIDE}},
       .clearValueCount = 3, .pClearValues = clears};
    CmdBeginRenderPass(s->cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+   const VkRect2D sc = {{0, 0}, {DP_SIDE, DP_SIDE}};
+   const float uv[4] = {1, 1, 0, 0};
+   CmdSetScissor(s->cb, 0, 1, &sc);
+   CmdPushConstants(s->cb, s->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof uv, uv);
 }
 
 static void
 dp_mark(const struct dp_fixture *s)
 {
-   const VkViewport vp = {0, 0, DP_SIDE, DP_SIDE, .25f, 1};
-   CmdSetViewport(s->cb, 0, 1, &vp);
+   /* Integer geometry edges between pixels keep the pattern analytic while
+    * avoiding llvmpipe 25.2's MSAA scissor-plane spill into adjacent pixels.
+    * Both triangles use the same sample mask and share their diagonal. */
    for (unsigned i = 0; i < sizeof dp_depth; i++) {
-      const VkRect2D x = {{i * DP_STRIPE, 0}, {DP_STRIPE, DP_SIDE}};
-      const VkRect2D y = {{0, i * DP_STRIPE}, {DP_SIDE, DP_STRIPE}};
+      const VkViewport x = {i * DP_STRIPE, 0, DP_STRIPE, DP_SIDE, 0, .5f};
+      const VkViewport y = {0, i * DP_STRIPE, DP_SIDE, DP_STRIPE, 0, .5f};
       for (unsigned q = 0; q < DP_SAMPLES; q++) {
          if (dp_depth[i] & dp_masks[q]) {
-            CmdSetScissor(s->cb, 0, 1, &x);
+            CmdSetViewport(s->cb, 0, 1, &x);
             CmdBindPipeline(s->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe[DP_DEPTH][q]);
-            CmdDraw(s->cb, 3, 1, 0, 0);
+            CmdDraw(s->cb, 6, 1, 0, 0);
          }
          if (dp_stencil[i] & dp_masks[q]) {
-            CmdSetScissor(s->cb, 0, 1, &y);
+            CmdSetViewport(s->cb, 0, 1, &y);
             CmdBindPipeline(s->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe[DP_STENCIL][q]);
-            CmdDraw(s->cb, 3, 1, 0, 0);
+            CmdDraw(s->cb, 6, 1, 0, 0);
          }
       }
    }
@@ -2650,12 +2658,10 @@ dp_render(struct dp_fixture *s, enum dp_pass pass, unsigned lane, uint8_t alpha[
       dp_between_passes(s);
       dp_begin(s, pass);
    }
-   const VkViewport vp = {0, 0, DP_SIDE, DP_SIDE, .5f, 1};
-   const VkRect2D sc = {{0, 0}, {DP_SIDE, DP_SIDE}};
+   const VkViewport vp = {0, 0, DP_SIDE, DP_SIDE, 0, 1};
    CmdSetViewport(s->cb, 0, 1, &vp);
-   CmdSetScissor(s->cb, 0, 1, &sc);
    CmdBindPipeline(s->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe[DP_PROBE][lane]);
-   CmdDraw(s->cb, 3, 1, 0, 0);
+   CmdDraw(s->cb, 6, 1, 0, 0);
    CmdEndRenderPass(s->cb);
    /* Same color→host dependency as scene_draw's g_hostread: a fence by
     * itself doesn't make attachment writes visible through the mapping. */

@@ -25,7 +25,7 @@ work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/openmali-d24s8-lvp.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-parameter \
    "$repo/vk/tests/t_vk_draw.c" -ldl -lm -pthread -o "$work/t_vk_draw"
-sha256sum "$lvp" "$work/t_vk_draw" "$repo/vk/shader/preload.vert.spv" "$repo/vk/shader/solid.frag.spv"
+sha256sum "$lvp" "$work/t_vk_draw" "$repo/vk/shader/quad.vert.spv" "$repo/vk/shader/solid.frag.spv"
 # Check the actual producer status as well as the JSONL. VK_DRIVER_FILES is
 # not a selector for the direct harness; the absolute .so path above is.
 timeout --kill-after=5s 45s env -u MALI_BACKEND -u MALI_SKIP_CASES -u LD_PRELOAD \
