@@ -16,10 +16,14 @@ Developer packaging alone does not produce a release-qualified pair. For a relea
 approved full GitHub main SHA and update the genuine `origin/main` reference on the authorized build host.
 A clean exact-main WSI build must have a matching `tools/build-artefact.sh --allow-branch` local build receipt
 (the off-fleet check does not authorize deployment). In release mode, pass `--release-main FULL_SHA` with
-`--bundle`, only `a64-glibc-wsi`, and a new output directory. All verified output appears together in that directory. It checks the receipt against staged/ZIP ICD bytes, writes the full source
-SHA into package metadata, and creates a sanitized `.zip.provenance` beside the pair. Record the approved
-source/ICD/ZIP digests before publishing; do not copy any raw build receipt or publish an output lacking its
-matching provenance. This binds local build evidence; it is not signing, attestation, or a hardware test.
+`--bundle`, `--android-sha256 FULL_SHA256`, only `a64-glibc-wsi`, and a new output directory.
+Use a digest independently approved from the trusted, authorized Android bundle publisher. The packager
+checks a private copy against that digest before opening it and uses that same copy throughout. It also checks
+the Linux receipt against staged/ZIP ICD bytes. All verified output appears together in the new directory,
+including a sanitized `.zip.provenance` with the full source commit, Linux ICD digest, original Android ZIP
+digest and output pair ZIP digest. Do not copy any raw build receipt or publish output lacking its matching
+provenance. This binds bytes; it does not independently authenticate a publisher or test the stock importer,
+loader, graphics, or rollback.
 
 Names, `VERSION` and ZIP timestamps use the source commit timestamp in UTC by default. To pin a different
 release time (or package outside Git), set `SOURCE_DATE_EPOCH` to Unix seconds. Given the same tool versions,

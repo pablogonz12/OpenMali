@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Package the own Vulkan driver as a DroidDeck/MediaDeck "Linux Vulkan driver" zip.
 #   ./build-zip.sh [-o outdir] [--bundle <PanVK-Android adrenotools zip>] [variant...]     variants: a64-glibc a64-glibc-wsi a64-glibc-wl native   (default: a64-glibc a64-glibc-wsi)
-# --release-main FULL_SHA: require an approved current-main WSI build receipt for a release pair.
+# --release-main FULL_SHA --android-sha256 FULL_SHA256: pin both release inputs.
 # Output: <outdir>/mali-open-<variant>-<YYYYmmdd>.zip   (outdir default: ./dist)
 # Date and ZIP timestamps use SOURCE_DATE_EPOCH or the source commit's time, in UTC.
 # a64-* zips are importable in the app. The "native" zip is x86-64, for verify-zip.sh on the laptop ONLY (the app rejects non-aarch64).
@@ -27,7 +27,8 @@ out=$P/dist
 requested_out=$out
 android_zip=
 release_main=
-while [[ ${1:-} = -o || ${1:-} = --bundle || ${1:-} = --release-main ]]; do
+release_android_sha=
+while [[ ${1:-} = -o || ${1:-} = --bundle || ${1:-} = --release-main || ${1:-} = --android-sha256 ]]; do
    [ $# -ge 2 ] || { printf '%s requires a value\n' "$1" >&2; exit 2; }
    case $1 in
       -o) requested_out=$2; out=$(realpath -m "$2") ;;
@@ -36,6 +37,11 @@ while [[ ${1:-} = -o || ${1:-} = --bundle || ${1:-} = --release-main ]]; do
          [[ -z $release_main && $2 =~ ^[0-9a-f]{40}$ ]] ||
             { echo "--release-main requires one full main commit SHA" >&2; exit 2; }
          release_main=$2
+         ;;
+      --android-sha256)
+         [[ -z $release_android_sha && $2 =~ ^[0-9a-f]{64}$ ]] ||
+            { echo "--android-sha256 requires one full lowercase SHA-256" >&2; exit 2; }
+         release_android_sha=$2
          ;;
    esac
    shift 2
@@ -47,10 +53,13 @@ if [ "${#variants[@]}" -eq 0 ]; then
    if [ -n "$release_main" ]; then variants=(a64-glibc-wsi)
    else variants=(a64-glibc a64-glibc-wsi); fi
 fi
+if [[ -n $release_android_sha && -z $release_main ]]; then
+   echo "--android-sha256 requires --release-main" >&2; exit 2
+fi
 if [ -n "$release_main" ]; then
    . "$P/release-provenance.sh"
-   if [[ -z $android_zip || ${#variants[@]} -ne 1 || ${variants[0]} != a64-glibc-wsi ]]; then
-      echo "--release-main requires --bundle and only a64-glibc-wsi" >&2; exit 2
+   if [[ -z $android_zip || -z $release_android_sha || ${#variants[@]} -ne 1 || ${variants[0]} != a64-glibc-wsi ]]; then
+      echo "--release-main requires --bundle, --android-sha256 and only a64-glibc-wsi" >&2; exit 2
    fi
    openmali_release_snapshot_ok "$V/.." "$release_main" ||
       { echo "release requires clean checkout HEAD and origin/main matching the approved full SHA" >&2; exit 1; }
@@ -206,10 +215,16 @@ J
    fi
    if [ "${modes[index]}" = pair ]; then
       b=$w/bundle; mkdir -p "$b/android" "$b/linux"
-      unzip -q -j "$android_zip" libvulkan_panfrost.so meta.json -d "$b/android"
-      android_entries=$(unzip -Z1 "$android_zip")
+      android_input=$android_zip
+      if [ -n "$release_main" ]; then
+         android_input=$w/android-input.zip
+         openmali_release_stage_android_input "$release_android_sha" "$android_zip" "$android_input" ||
+            { echo "Android bundle input does not match the approved SHA-256" >&2; exit 1; }
+      fi
+      unzip -q -j "$android_input" libvulkan_panfrost.so meta.json -d "$b/android"
+      android_entries=$(unzip -Z1 "$android_input")
       if grep -qxF 'libdrm_full.so' <<<"$android_entries"; then
-         unzip -q -j "$android_zip" libdrm_full.so -d "$b/android"
+         unzip -q -j "$android_input" libdrm_full.so -d "$b/android"
       fi
       android_info=$(read_android_aarch64_elf "$b/android/libvulkan_panfrost.so" driver) ||
          { echo "$var: Android driver failed AArch64 ELF/dependency checks" >&2; exit 1; }
@@ -238,11 +253,13 @@ J
          [[ ${packed_hash%% *} = "$release_hash" && ${flat_hash%% *} = "$release_hash" ]] ||
             { echo "archived ICD bytes do not match the approved release receipt" >&2; exit 1; }
          zip_hash=$(sha256sum <"$results/$bn")
-         printf 'sourceCommit %s\nlinuxIcdSha256 %s\npairZipSha256 %s\n' \
-            "$release_main" "$release_hash" "${zip_hash%% *}" >"$results/$bn.provenance"
+         printf 'sourceCommit %s\nlinuxIcdSha256 %s\nandroidInputZipSha256 %s\npairZipSha256 %s\n' \
+            "$release_main" "$release_hash" "$release_android_sha" "${zip_hash%% *}" >"$results/$bn.provenance"
          openmali_release_snapshot_ok "$V/.." "$release_main" &&
             [ "$(openmali_release_receipt_digest "$so.provenance" "$release_main")" = "$release_hash" ] ||
             { echo "release checkout or build receipt changed before output" >&2; exit 1; }
+         openmali_release_staged_hash "$release_android_sha" "$android_input" ||
+            { echo "staged Android input changed before output" >&2; exit 1; }
          openmali_release_publish_dir "$results" "$out" ||
             { echo "release output was not published; existing output was not overwritten" >&2; exit 1; }
          echo "$out/$name  (flat WSI archive)"

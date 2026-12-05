@@ -25,6 +25,14 @@ openmali_release_staged_hash() {
    [ "${got%% *}" = "$expected" ]
 }
 
+# Copy only into a new file under the caller's private, disposable release staging directory.
+# All archive readers must use this verified copy, never reopen the caller's source path.
+openmali_release_stage_android_input() {
+   local expected=$1 src=$2 staged=$3
+   [[ $expected =~ ^[0-9a-f]{64}$ && -f $src && ! -e $staged && ! -L $staged ]] || return 1
+   cp -T -- "$src" "$staged" && openmali_release_staged_hash "$expected" "$staged"
+}
+
 # Local guard only: the caller verifies the exact approved SHA against GitHub.
 openmali_release_snapshot_ok() {
    local repo=$1 approved=$2 head main

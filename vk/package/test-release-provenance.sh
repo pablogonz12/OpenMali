@@ -34,6 +34,40 @@ receipt "$approved" "$digest" 0; printf 'sha256 %s\n' "$digest" >>"$rcpt"; rejec
 printf 'commit %s\nsha256 %s\n' "$approved" "$digest" >"$rcpt"; reject_receipt missing-clean
 echo "OK: exact clean source and digest required; staged bytes match only their own approved receipt"
 
+# Harmless fixture stands in for input ZIP bytes; no archive tool or ELF is involved.
+candidate="$w/candidate input.txt"
+staged="$w/pinned input.txt"
+cp -- "$w/approved" "$candidate"
+openmali_release_stage_android_input "$digest" "$candidate" "$staged"
+cmp -- "$w/approved" "$staged"
+cp -- "$w/changed" "$candidate"
+openmali_release_staged_hash "$digest" "$staged"
+reject_android_input() {
+   if openmali_release_stage_android_input "$1" "$2" "$3"; then
+      echo "unexpected Android input accepted: $4" >&2; exit 1
+   fi
+}
+reject_android_input "$digest" "$candidate" "$w/wrong bytes" mismatched-input
+reject_android_input "$digest" "$w/missing" "$w/missing bytes" missing-input
+reject_android_input "$digest" "$w" "$w/directory bytes" non-file-input
+reject_android_input truncated "$w/approved" "$w/invalid digest" invalid-digest
+reject_android_input "$digest" "$candidate" "$staged" existing-snapshot
+openmali_release_staged_hash "$digest" "$staged"
+echo "OK: only approved Android input bytes qualify and the staged snapshot does not follow source edits"
+
+# CLI negative cases all stop before the Git, build, and packaging checks.
+reject_release_cli() {
+   local expected=$1 message status=0; shift
+   message=$(bash "$P/build-zip.sh" "$@" 2>&1) || status=$?
+   if [[ $status != 2 || $message != *"$expected"* ]]; then
+      printf 'unexpected release flag result (%s): %s\n' "$status" "$message" >&2; exit 1
+   fi
+}
+reject_release_cli 'requires --release-main' --android-sha256 "$digest"
+reject_release_cli 'requires one full lowercase SHA-256' --android-sha256 truncated
+reject_release_cli 'requires one full lowercase SHA-256' --android-sha256 "$digest" --android-sha256 "$digest"
+reject_release_cli 'requires --bundle, --android-sha256' --release-main "$approved" --bundle "$w/approved"
+
 # Test the independent ref/worktree gate using only a disposable local repository.
 (
    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
