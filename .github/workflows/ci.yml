@@ -49,6 +49,8 @@ jobs:
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
         run: python3 tools/progress.py --check
+      - name: Synthetic release-pair identity (no device)
+        run: python3 -B vk/package/test_pair_id.py -v
 
   # Job B: build the ICD for the host against a pinned Mesa and run vk/check.sh on the fake backend.
   # Covered: the whole vk/check.sh (loader and direct dlopen on fake v11/v13, caps, queue, fault injection, resources,
@@ -72,7 +74,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config git bison flex glslang-tools binutils \
+            build-essential pkg-config git bison flex glslang-tools binutils jq zip unzip \
             python3-venv python3-dev \
             libdrm-dev libelf-dev libudev-dev libzstd-dev libexpat1-dev zlib1g-dev \
             libvulkan-dev vulkan-tools mesa-vulkan-drivers \
@@ -186,6 +188,18 @@ jobs:
 
       - name: vk/check.sh (builds the ICD, fake backend)
         run: timeout 600 vk/check.sh
+      - name: Reproduce and verify the hosted native TESTONLY ZIP (no device)
+        run: bash vk/package/test-native-reproducible-zip.sh
+      - name: Synthetic Linux package schema (no device)
+        run: python3 -B vk/package/test_linux_package_schema.py -v
+      - name: Synthetic release-pair variant routing (no device)
+        run: bash vk/package/test-package-variant.sh
+      - name: Synthetic release ZIP inventory (no device)
+        run: python3 -B vk/package/test_package_archive.py -v
+      - name: Synthetic Android ELF metadata (no device)
+        run: bash vk/package/test-android-elf-metadata.sh
+      - name: Synthetic release provenance and staged bytes (no device)
+        run: bash vk/package/test-release-provenance.sh
 
       - name: v13 color-LOAD descriptor replay against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_preload_genxml.sh vk/out/native/preload_stream
