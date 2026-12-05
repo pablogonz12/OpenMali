@@ -88,6 +88,13 @@ for route in mrt clear clear_attachments resubmit copy_image copy_buffer blit re
    timeout -k 5 120 env MALI_CRC=1 MALI_PROF=1 MALI_CRC_WIRING_ROUTE="$route" KB_FAKE_ARCH=11 "$OUT/t_cmd11" --extra
 done
 timeout -k 5 120 env KB_FAKE_ARCH=10 "$OUT/t_cmd10" --loadstore >/dev/null
+# v10 keeps its existing load/store run; check only the named bind-point case here.
+if ! bindpoint_v10=$(timeout -k 5 120 env KB_FAKE_ARCH=10 "$OUT/t_cmd10" --bind-points); then
+   printf '%s\n' "$bindpoint_v10" >&2
+   exit 1
+fi
+printf '%s\n' "$bindpoint_v10"
+grep -Fxq '{"test":"descriptor-bind-points","arch":10,"pass":true}' <<<"$bindpoint_v10"
 timeout -k 5 20 env MALI_ASYNC_EXT_WAIT=1 KB_FAKE_ARCH=11 "$OUT/t_cmd11" --gate-read
 # The 5 s budget covers record + submit + decode + diff (everything after the build).
 exec timeout -k 5 120 python3 -I "$V/tests/cmp_cmd.py" "$OUT" "$KB/tools/decode_stream.py" "$(date +%s.%N)" "$@"
