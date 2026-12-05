@@ -2364,6 +2364,410 @@ test_msaa_stencil_load(const char *name, int kind)
    return ok;
 }
 
+/* Explicit, offscreen physical-pixel test for #360. Unlike the stencil-only
+ * coverage check, this makes depth and stencil independently non-uniform at
+ * the same pixel and probes all four samples (including individual identity).
+ * Use the existing direct ICD loader, shader loader, and memory selection. */
+#define DS_PIXEL_CASE "msaa_load_d24s8_pixels"
+enum { DP_SIDE = 64, DP_STRIPE = 8, DP_SAMPLES = 4 };
+enum dp_pass { DP_MARK, DP_LOAD, DP_CLEAR_DEPTH, DP_CLEAR_STENCIL, DP_PASS_COUNT };
+enum dp_mode { DP_DEPTH, DP_STENCIL, DP_PROBE, DP_MODE_COUNT };
+static const VkSampleMask dp_masks[] = {1, 2, 4, 8, 15};
+static const uint8_t dp_depth[] = {0, 15, 1, 2, 4, 8, 7, 9};
+static const uint8_t dp_stencil[] = {15, 0, 1, 2, 4, 8, 11, 6};
+
+struct dp_image {
+   VkImage image;
+   VkImageView view;
+   VkDeviceMemory memory;
+   VkDeviceSize size;
+   VkMemoryPropertyFlags flags;
+};
+
+struct dp_fixture {
+   struct dp_image msaa, resolve, ds;
+   VkShaderModule vs, fs;
+   VkRenderPass pass[DP_PASS_COUNT];
+   VkPipelineLayout layout;
+   VkPipeline pipe[DP_MODE_COUNT][DP_SAMPLES + 1];
+   VkFramebuffer fb;
+   VkCommandPool pool;
+   VkCommandBuffer cb;
+   VkFence fence;
+   void *mapping;
+   VkSubresourceLayout linear;
+};
+
+static int
+dp_image_create(struct dp_image *a, VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageFormatProperties formats,
+                VkFormat format, VkSampleCountFlagBits samples, VkImageTiling tiling,
+                VkImageAspectFlags aspect)
+{
+   const VkImageUsageFlags usage = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+      ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   VkImageFormatProperties caps;
+   CHECK(formats(pd, format, VK_IMAGE_TYPE_2D, tiling, usage, 0, &caps) == VK_SUCCESS &&
+         (caps.sampleCounts & samples) && caps.maxExtent.width >= DP_SIDE && caps.maxExtent.height >= DP_SIDE &&
+         caps.maxMipLevels && caps.maxArrayLayers,
+         DS_PIXEL_CASE ": unsupported image format %d tiling %d samples %u", format, tiling, samples);
+   VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+      .format = format, .extent = {DP_SIDE, DP_SIDE, 1}, .mipLevels = 1, .arrayLayers = 1,
+      .samples = samples, .tiling = tiling, .usage = usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+   CHECK(CreateImage(dev, &ci, NULL, &a->image) == VK_SUCCESS, "pixel image (format %d)", format);
+   VkMemoryRequirements mr;
+   GetImageMemoryRequirements(dev, a->image, &mr);
+   int mt = memtype(mr.memoryTypeBits, tiling == VK_IMAGE_TILING_LINEAR ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : 0);
+   CHECK(mt >= 0, "pixel image memory type (format %d)", format);
+   a->flags = memprops.memoryTypes[mt].propertyFlags;
+   a->size = mr.size;
+   VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
+   CHECK(AllocateMemory(dev, &ai, NULL, &a->memory) == VK_SUCCESS, "pixel image memory (format %d)", format);
+   CHECK(BindImageMemory(dev, a->image, a->memory, 0) == VK_SUCCESS, "bind pixel image");
+   VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = a->image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = {aspect, 0, 1, 0, 1}};
+   CHECK(CreateImageView(dev, &vi, NULL, &a->view) == VK_SUCCESS, "pixel image view");
+   return 1;
+}
+
+static int
+dp_pipeline_create(struct dp_fixture *s, enum dp_mode mode, unsigned lane)
+{
+   const VkPipelineShaderStageCreateInfo shaders[] = {
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+       .module = s->vs, .pName = "main"},
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+       .module = s->fs, .pName = "main"},
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+   const VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+   const VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .scissorCount = 1};
+   const VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1};
+   const VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_4_BIT, .pSampleMask = &dp_masks[lane]};
+   const VkStencilOpState ss = {.failOp = VK_STENCIL_OP_KEEP, .depthFailOp = VK_STENCIL_OP_KEEP,
+      .passOp = mode == DP_STENCIL ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP,
+      .compareOp = mode == DP_STENCIL ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, .reference = 1,
+      .compareMask = 0xff, .writeMask = mode == DP_STENCIL ? 0xff : 0};
+   const VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = mode != DP_STENCIL, .depthWriteEnable = mode == DP_DEPTH,
+      .depthCompareOp = mode == DP_PROBE ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_ALWAYS,
+      .stencilTestEnable = mode != DP_DEPTH, .front = ss, .back = ss};
+   const VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = mode == DP_PROBE
+      ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT : 0};
+   const VkPipelineColorBlendStateCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &blend};
+   const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+   const VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2, .pDynamicStates = dyn};
+   const VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2, .pStages = shaders, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+      .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
+      .pColorBlendState = &bc, .pDynamicState = &dy, .layout = s->layout, .renderPass = s->pass[DP_MARK]};
+   CHECK(CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pc, NULL, &s->pipe[mode][lane]) == VK_SUCCESS,
+         "pixel pipeline mode %d lane %u", mode, lane);
+   return 1;
+}
+
+static int
+dp_create(struct dp_fixture *s, VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageFormatProperties formats)
+{
+   const VkFormat color = VK_FORMAT_R8G8B8A8_UNORM, depth = VK_FORMAT_D24_UNORM_S8_UINT;
+   const VkImageAspectFlags ds_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   if (!dp_image_create(&s->msaa, pd, formats, color, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT) ||
+       !dp_image_create(&s->resolve, pd, formats, color, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_LINEAR, VK_IMAGE_ASPECT_COLOR_BIT) ||
+       !dp_image_create(&s->ds, pd, formats, depth, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_TILING_OPTIMAL, ds_aspects))
+      return 0;
+   VkImageSubresource sr = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+   GetImageSubresourceLayout(dev, s->resolve.image, &sr, &s->linear);
+   const VkDeviceSize row = DP_SIDE * 4;
+   CHECK(s->linear.rowPitch >= row && s->linear.offset <= s->resolve.size &&
+         row <= s->resolve.size - s->linear.offset &&
+         s->linear.rowPitch <= (s->resolve.size - s->linear.offset - row) / (DP_SIDE - 1) &&
+         s->linear.rowPitch <= (SIZE_MAX - row) / (DP_SIDE - 1) &&
+         s->linear.offset <= SIZE_MAX - ((DP_SIDE - 1) * s->linear.rowPitch + row),
+         "pixel readback layout out of bounds");
+   void *map = NULL;
+   CHECK(MapMemory(dev, s->resolve.memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS, "map pixel readback");
+   s->mapping = map;
+
+   /* Like the existing MSAA fixture: no deferred STORE+resolve for colour.
+    * The four passes are compatible: only attachment ops/layouts differ. */
+   VkAttachmentDescription a[] = {
+      {.format = color, .samples = VK_SAMPLE_COUNT_4_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+       .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+       .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+       .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+      {.format = color, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+       .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+       .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+       .finalLayout = VK_IMAGE_LAYOUT_GENERAL},
+      {.format = depth, .samples = VK_SAMPLE_COUNT_4_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+       .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+       .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+       .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+   };
+   const VkAttachmentReference cr = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   const VkAttachmentReference rr = {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   const VkAttachmentReference dr = {2, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+   const VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
+      .pColorAttachments = &cr, .pResolveAttachments = &rr, .pDepthStencilAttachment = &dr};
+   const VkRenderPassCreateInfo rc = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 3, .pAttachments = a, .subpassCount = 1, .pSubpasses = &sub};
+   for (unsigned i = 0; i < DP_PASS_COUNT; i++) {
+      if (i != DP_MARK) {
+         a[2].initialLayout = a[2].finalLayout;
+         a[2].loadOp = i == DP_CLEAR_DEPTH ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+         a[2].stencilLoadOp = i == DP_CLEAR_STENCIL ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+         a[2].storeOp = a[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      }
+      CHECK(CreateRenderPass(dev, &rc, NULL, &s->pass[i]) == VK_SUCCESS, "pixel pass %u", i);
+   }
+   const VkImageView views[] = {s->msaa.view, s->resolve.view, s->ds.view};
+   const VkFramebufferCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = s->pass[DP_MARK],
+      .attachmentCount = 3, .pAttachments = views, .width = DP_SIDE, .height = DP_SIDE, .layers = 1};
+   CHECK(CreateFramebuffer(dev, &fc, NULL, &s->fb) == VK_SUCCESS, "pixel framebuffer");
+
+   /* quad.vert generates a viewport-bounded quad at z=.5, independent of
+    * the rasterizer's partial-scissor implementation. Viewport depth range
+    * [0,.5] marks at .25, [0,1] probes at .5. solid.frag writes alpha=1. */
+   s->vs = load_spv("quad.vert.spv");
+   s->fs = load_spv("solid.frag.spv");
+   CHECK(s->vs && s->fs, "pixel shaders");
+   const VkPushConstantRange pc_range = {.stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .size = 16};
+   const VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1, .pPushConstantRanges = &pc_range};
+   CHECK(CreatePipelineLayout(dev, &lc, NULL, &s->layout) == VK_SUCCESS, "pixel pipeline layout");
+   for (enum dp_mode m = DP_DEPTH; m < DP_MODE_COUNT; m++)
+      for (unsigned lane = 0; lane < DP_SAMPLES + (m == DP_PROBE ? 1u : 0u); lane++)
+         if (!dp_pipeline_create(s, m, lane))
+            return 0;
+
+   const VkCommandPoolCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0};
+   CHECK(CreateCommandPool(dev, &pc, NULL, &s->pool) == VK_SUCCESS, "pixel command pool");
+   const VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+   CHECK(AllocateCommandBuffers(dev, &ca, &s->cb) == VK_SUCCESS, "pixel command buffer");
+   const VkFenceCreateInfo fc2 = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   CHECK(CreateFence(dev, &fc2, NULL, &s->fence) == VK_SUCCESS, "pixel fence");
+   return 1;
+}
+
+static void
+dp_destroy(struct dp_fixture *s)
+{
+   /* No pending submissions reach here. A wait failure exits the process. */
+   if (s->fence) DestroyFence(dev, s->fence, NULL);
+   if (s->pool) DestroyCommandPool(dev, s->pool, NULL);
+   for (unsigned m = 0; m < DP_MODE_COUNT; m++)
+      for (unsigned i = 0; i <= DP_SAMPLES; i++)
+         if (s->pipe[m][i]) DestroyPipeline(dev, s->pipe[m][i], NULL);
+   if (s->layout) DestroyPipelineLayout(dev, s->layout, NULL);
+   if (s->vs) DestroyShaderModule(dev, s->vs, NULL);
+   if (s->fs) DestroyShaderModule(dev, s->fs, NULL);
+   if (s->fb) DestroyFramebuffer(dev, s->fb, NULL);
+   for (unsigned i = 0; i < DP_PASS_COUNT; i++)
+      if (s->pass[i]) DestroyRenderPass(dev, s->pass[i], NULL);
+   if (s->mapping) UnmapMemory(dev, s->resolve.memory);
+   const struct dp_image *images[] = {&s->msaa, &s->resolve, &s->ds};
+   for (unsigned i = 0; i < 3; i++) {
+      if (images[i]->view) DestroyImageView(dev, images[i]->view, NULL);
+      if (images[i]->image) DestroyImage(dev, images[i]->image, NULL);
+      if (images[i]->memory) FreeMemory(dev, images[i]->memory, NULL);
+   }
+}
+
+static void
+dp_begin(const struct dp_fixture *s, enum dp_pass pass)
+{
+   const VkClearValue clears[] = {{.color = {{0, 0, 0, 0}}}, {.color = {{0, 0, 0, 0}}},
+      {.depthStencil = {1.0f, 0}}};
+   const VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = s->pass[pass], .framebuffer = s->fb, .renderArea = {{0, 0}, {DP_SIDE, DP_SIDE}},
+      .clearValueCount = 3, .pClearValues = clears};
+   CmdBeginRenderPass(s->cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+   const VkRect2D sc = {{0, 0}, {DP_SIDE, DP_SIDE}};
+   const float uv[4] = {1, 1, 0, 0};
+   CmdSetScissor(s->cb, 0, 1, &sc);
+   CmdPushConstants(s->cb, s->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof uv, uv);
+}
+
+static void
+dp_mark(const struct dp_fixture *s)
+{
+   /* Integer geometry edges between pixels keep the pattern analytic while
+    * avoiding llvmpipe 25.2's MSAA scissor-plane spill into adjacent pixels.
+    * Both triangles use the same sample mask and share their diagonal. */
+   for (unsigned i = 0; i < sizeof dp_depth; i++) {
+      const VkViewport x = {i * DP_STRIPE, 0, DP_STRIPE, DP_SIDE, 0, .5f};
+      const VkViewport y = {0, i * DP_STRIPE, DP_SIDE, DP_STRIPE, 0, .5f};
+      for (unsigned q = 0; q < DP_SAMPLES; q++) {
+         if (dp_depth[i] & dp_masks[q]) {
+            CmdSetViewport(s->cb, 0, 1, &x);
+            CmdBindPipeline(s->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe[DP_DEPTH][q]);
+            CmdDraw(s->cb, 6, 1, 0, 0);
+         }
+         if (dp_stencil[i] & dp_masks[q]) {
+            CmdSetViewport(s->cb, 0, 1, &y);
+            CmdBindPipeline(s->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe[DP_STENCIL][q]);
+            CmdDraw(s->cb, 6, 1, 0, 0);
+         }
+      }
+   }
+}
+
+static void
+dp_between_passes(const struct dp_fixture *s)
+{
+   const VkPipelineStageFlags2 fragtest = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   const VkImageMemoryBarrier2 ds = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = fragtest, .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = fragtest,
+      .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = s->ds.image, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}};
+   /* The second pass discards the old color contents, but cannot race the
+    * first pass's color writes/layout transitions on those same images. */
+   const VkMemoryBarrier2 color = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+   const VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ds, .memoryBarrierCount = 1, .pMemoryBarriers = &color};
+   CmdPipelineBarrier2(s->cb, &di);
+}
+
+static int
+dp_render(struct dp_fixture *s, enum dp_pass pass, unsigned lane, uint8_t alpha[DP_SIDE * DP_SIDE])
+{
+   CHECK(ResetCommandPool(dev, s->pool, 0) == VK_SUCCESS, "reset pixel command pool");
+   CHECK(ResetFences(dev, 1, &s->fence) == VK_SUCCESS, "reset pixel fence");
+   const VkCommandBufferBeginInfo cb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+   CHECK(BeginCommandBuffer(s->cb, &cb) == VK_SUCCESS, "begin pixel commands");
+   dp_begin(s, DP_MARK);
+   dp_mark(s);
+   if (pass != DP_MARK) {
+      CmdEndRenderPass(s->cb);
+      dp_between_passes(s);
+      dp_begin(s, pass);
+   }
+   const VkViewport vp = {0, 0, DP_SIDE, DP_SIDE, 0, 1};
+   CmdSetViewport(s->cb, 0, 1, &vp);
+   CmdBindPipeline(s->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe[DP_PROBE][lane]);
+   CmdDraw(s->cb, 6, 1, 0, 0);
+   CmdEndRenderPass(s->cb);
+   /* Same color→host dependency as scene_draw's g_hostread: a fence by
+    * itself doesn't make attachment writes visible through the mapping. */
+   const VkMemoryBarrier2 hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+   const VkDependencyInfo hd = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &hb};
+   CmdPipelineBarrier2(s->cb, &hd);
+   CHECK(EndCommandBuffer(s->cb) == VK_SUCCESS, "end pixel commands");
+   const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cb};
+   VkResult submit = QueueSubmit(queue, 1, &si, s->fence);
+   VkResult wait = submit == VK_SUCCESS ? WaitForFences(dev, 1, &s->fence, VK_TRUE, 5000000000ull) : VK_NOT_READY;
+   if (submit != VK_SUCCESS || wait != VK_SUCCESS) {
+      /* Do not reach the legacy unbounded DeviceWaitIdle or destroy in-flight
+       * objects. The isolated test process is disposable; a timeout is a fail. */
+      printf("{\"test\":\"" DS_PIXEL_CASE "\",\"submit\":%d,\"wait\":%d,\"ok\":false}\n", submit, wait);
+      fflush(stdout);
+      _Exit(EXIT_FAILURE);
+   }
+   if (!(s->resolve.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+      const VkMappedMemoryRange r = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s->resolve.memory,
+         .offset = 0, .size = VK_WHOLE_SIZE};
+      CHECK(InvalidateMappedMemoryRanges(dev, 1, &r) == VK_SUCCESS, "invalidate pixel readback");
+   }
+   const uint8_t *base = (const uint8_t *)s->mapping + s->linear.offset;
+   for (unsigned y = 0; y < DP_SIDE; y++)
+      for (unsigned x = 0; x < DP_SIDE; x++)
+         alpha[y * DP_SIDE + x] = base[y * s->linear.rowPitch + 4 * x + 3];
+   return 1;
+}
+
+static unsigned
+dp_compare(const uint8_t *got, const uint8_t *ref, unsigned mask, int diagnose)
+{
+   unsigned mismatches = 0, populated = 0;
+   for (unsigned y = 0; y < DP_SIDE; y++) {
+      for (unsigned x = 0; x < DP_SIDE; x++) {
+         const unsigned bits = dp_depth[x / DP_STRIPE] & dp_stencil[y / DP_STRIPE] & mask;
+         const unsigned n = (bits & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1) + ((bits >> 3) & 1);
+         const int expected = (255 * n + 2) / 4, tol = n > 0 && n < 4;
+         const unsigned i = y * DP_SIDE + x;
+         populated += got[i] != 0;
+         if (abs((int)got[i] - expected) <= tol && (!ref || got[i] == ref[i])) continue;
+         if (!mismatches && diagnose)
+            printf("{\"test\":\"" DS_PIXEL_CASE "\",\"mask\":%u,\"x\":%u,\"y\":%u,\"want\":%d,\"tolerance\":%d,"
+                   "\"got\":%u,\"reference\":%d,\"ok\":false}\n",
+                   mask, x, y, expected, tol, got[i], ref ? (int)ref[i] : -1);
+         mismatches++;
+      }
+   }
+   if (diagnose && mismatches)
+      printf("{\"pixel_mismatches\":%u,\"mask\":%u,\"nonzero\":%u}\n", mismatches, mask, populated);
+   return mismatches;
+}
+
+static int
+test_d24s8_pixels(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageFormatProperties formats)
+{
+   if (g_fake) {
+      printf("{\"test\":\"" DS_PIXEL_CASE "\",\"skipped\":\"fake backend\",\"pixels\":0,\"ok\":true}\n");
+      return 1;
+   }
+   CHECK(formats, DS_PIXEL_CASE ": missing vkGetPhysicalDeviceImageFormatProperties");
+   struct dp_fixture s = {0};
+   uint8_t ref[DP_SIDE * DP_SIDE], got[DP_SIDE * DP_SIDE];
+   const unsigned nonzero[] = {768, 768, 576, 576, 1920};
+   unsigned compared = 0;
+   int ok = dp_create(&s, pd, formats);
+   for (unsigned lane = 0; ok && lane <= DP_SAMPLES; lane++) {
+      const unsigned mask = dp_masks[lane];
+      ok = dp_render(&s, DP_MARK, lane, ref) && dp_render(&s, DP_LOAD, lane, got);
+      if (!ok) break;
+      unsigned nr = 0, ng = 0;
+      for (unsigned i = 0; i < sizeof ref; i++) {
+         nr += ref[i] != 0;
+         ng += got[i] != 0;
+      }
+      const unsigned rdiff = dp_compare(ref, NULL, mask, 1), gdiff = dp_compare(got, ref, mask, 1);
+      ok = !rdiff && !gdiff && nr == nonzero[lane] && ng == nonzero[lane];
+      printf("{\"pixel_mask\":%u,\"nonzero_reference\":%u,\"nonzero_load\":%u,\"expected_nonzero\":%u,\"ok\":%s}\n",
+             mask, nr, ng, nonzero[lane], ok ? "true" : "false");
+      if (ok) compared += DP_SIDE * DP_SIDE;
+   }
+   const unsigned total = (DP_SAMPLES + 1) * DP_SIDE * DP_SIDE;
+   unsigned controls = 0;
+   for (enum dp_pass pass = DP_CLEAR_DEPTH; ok && pass <= DP_CLEAR_STENCIL; pass++) {
+      ok = dp_render(&s, pass, DP_SAMPLES, got);
+      if (!ok) break;
+      unsigned nonblack = 0;
+      for (unsigned i = 0; i < sizeof got; i++)
+         nonblack += got[i] != 0;
+      /* Clear only ONE aspect while keeping the other LOAD: either alone
+       * should turn the full probe black and be rejected by our main oracle. */
+      const unsigned rejected = dp_compare(got, NULL, 15, 0);
+      ok = !nonblack && rejected == nonzero[DP_SAMPLES];
+      printf("{\"pixel_control\":\"%s\",\"nonzero\":%u,\"rejected\":%u,\"ok\":%s}\n",
+             pass == DP_CLEAR_DEPTH ? "clear_depth" : "clear_stencil", nonblack, rejected, ok ? "true" : "false");
+      controls += ok;
+   }
+   ok = ok && compared == total && controls == 2;
+   printf("{\"test\":\"" DS_PIXEL_CASE "\",\"pixels\":%u,\"controls\":%u,\"row_pitch\":%llu,\"memory_flags\":%u,\"ok\":%s}\n",
+          compared, controls, (unsigned long long)s.linear.rowPitch, s.resolve.flags, ok ? "true" : "false");
+   dp_destroy(&s);
+   return ok;
+}
+
 static int
 test_two(int depth)
 {
@@ -3603,6 +4007,10 @@ main(int argc, char **argv)
    if (ok && g_only && (CASE_ON("msaa_load_stencil") || CASE_ON("msaa_load_stencil_d24s8")))
       ok &= test_msaa_stencil_load("msaa_load_stencil", 5);
    if (ok && g_only && CASE_ON("msaa_load_stencil_s8")) ok &= test_msaa_stencil_load("msaa_load_stencil", 6);
+
+   if (ok && g_only && CASE_ON(DS_PIXEL_CASE))
+      ok &= test_d24s8_pixels(pd, (PFN_vkGetPhysicalDeviceImageFormatProperties)
+                              gipa(inst, "vkGetPhysicalDeviceImageFormatProperties"));
 
    DeviceWaitIdle(dev);
    DestroyDevice(dev, NULL);
