@@ -67,6 +67,9 @@ thermal_stop thermal_resume`. A gated device keeps its jobs pending, writes one 
 state/battery/temp, run JSON has battery_pct_/temp_c_ start+end. qdeqp stops with rc 75 and resumes from its TSV.
 
 ## Result integrity
+- Smoke requires a fresh, successfully transferred log for every shell-route invocation and a complete terminal
+  `{"pass":true}` record from each test binary. Missing/empty/incomplete logs and summaries without the full suite's
+  draw, compute and meta records cannot pass. Explicit feature skips remain valid when the binary completes normally.
 - The driver `.so` is verified by sha256 ON THE PHONE against the job's `so_sha256` before every dEQP chunk (qdeqp, `QDEQP_SO_SHA256`),
   after valrun's push and after each run; a mismatch makes the run `invalid` (kept as `runs/<job>-<class>.invalid-N.json`, alert line, re-queued).
 - Each dEQP run uses its own on-phone ICD paths (`QDEQP_RUN`), so concurrent runs cannot swap each other's driver.

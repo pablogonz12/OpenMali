@@ -37,6 +37,8 @@ jobs:
         run: tools/private-lint.sh
       - name: skill-lint
         run: tools/skill-lint.sh
+      - name: Smoke evidence fixtures (no device)
+        run: python3 tools/farm/test_farm.py ValguestEvidence ShellRoute SmokeRoute
       # On main the "progress" job refreshes a stale diagram instead of failing the run.
       - name: progress diagram is current
         if: github.event_name == 'pull_request'

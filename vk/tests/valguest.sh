@@ -18,12 +18,22 @@ for c in "t_vk_draw --loop $LOOP" "t_vk_compute --loop 5" "t_vk_meta" "t_vk_feat
   if [ -z "$ONLY" ]; then CASES="-"; [ $n = t_vk_feat ] && CASES=$FEAT; else CASES=""; K=$META; [ $n = t_vk_draw ] && K=$DRAW; [ $n = t_vk_feat ] && K=$FEAT
     for o in $ONLY; do m=0; case "$K" in *" $o "*) m=1;; esac; case "$n:$o" in t_vk_draw:fx_*) m=1;; esac   # fx_<name>: one t_vk_draw fx case
       [ $m = 1 ] && CASES="$CASES $o" && RAN="$RAN $o"; done; [ -n "$CASES" ] || continue; fi
-  : >$T/$n.log; rc=0
+  : >$T/$n.log; rc=0; pass_lines=0
   for o in $CASES; do OA=""; [ $o = - ] || OA="--only $o"
-    timeout 120 $T/$n --direct $T/libvulkan_mali.so $sp "$@" $OA >>$T/$n.log 2>&1 || rc=$?
+    # Each invocation must have its own terminal result, even if an earlier
+    # --only case from the same binary passed. All four harnesses emit this
+    # exact standalone JSON line after cleanup, including completed skips.
+    timeout 120 $T/$n --direct $T/libvulkan_mali.so $sp "$@" $OA >$T/$n.case.log 2>&1 || rc=$?
+    cat $T/$n.case.log >>$T/$n.log || { rc=1; ok=0; }
+    if awk 'NF { last=$0 } END { exit !(last == "{\"pass\":true}") }' $T/$n.case.log; then
+      pass_lines=$((pass_lines + 1))
+    else
+      printf '%s\n' '{"fail":"valguest: missing final passing record for an invocation"}' >>$T/$n.log
+      ok=0
+    fi
   done
   [ $rc = 0 ] || ok=0
-  echo "{\"test\":\"$n\",\"rc\":$rc,\"fail_lines\":$(grep -c '"fail"' $T/$n.log),\"pass_lines\":$(grep -c '"pass":true' $T/$n.log)}"
+  echo "{\"test\":\"$n\",\"rc\":$rc,\"fail_lines\":$(grep -c '"fail"' $T/$n.log),\"pass_lines\":$pass_lines}"
   grep '"fail"' $T/$n.log | head -3 | sed 's/\\/\\\\/g; s/"/\\"/g; s/^\(.*\)$/{"line":"\1"}/'
   tail -200 $T/$n.log | sed 's/\\/\\\\/g; s/"/\\"/g; s/^\(.*\)$/{"log":"'$n'","line":"\1"}/'
 done
