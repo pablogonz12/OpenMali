@@ -92,11 +92,14 @@ duration; their suite receipt labels the approximate measured window
 Custom `--app-cmd` producers must report `present_path=none` for offscreen measurements or
 name the actual presentation path. Missing or unknown paths produce an invalid receipt and
 a nonzero exit, even with `BENCH_ALLOW_PRESENTED=1`. `displayed_fps` is added only when a
-presentation path is known and used. `gpu_busy_pct` comes from
-Mali sysfs (`/sys/class/misc/mali0/device/utilisation`, or a devfreq `gpu_busy_percent`, or
-`MALI_UTIL`); if none is readable it is `null` and the summary prints `n/a` — it is never
-invented. Temperature is the first `thermal_zone` whose type names the GPU/SoC, or
-`MALI_TEMP_ZONE`.
+presentation path is known and used. The optional sensor fields require one complete
+decimal value in the source's known units. Auto-detected `gpu_busy_percent` is percent;
+standard Linux thermal-zone temperatures are millidegrees Celsius. Set
+`MALI_UTIL_UNIT=percent|permille` for `MALI_UTIL` or an otherwise ambiguous vendor counter,
+and `MALI_TEMP_UNIT=celsius|millicelsius` for `MALI_TEMP_ZONE`. Missing, malformed,
+out-of-range or unknown-unit samples are `null`; an incomplete utilization sampling
+series is also `null`. These optional sensors do not determine FPS validity.
+Utilization covers the process lifecycle, not GPU-active time alone.
 
 ## Building and where the numbers hold
 

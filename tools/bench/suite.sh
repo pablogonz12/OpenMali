@@ -15,6 +15,7 @@
 #
 # Env: GPU_SIZE=1920x1080 GPU_SAMPLES=1 GPU_LAYERS=1 CPU_DRAWS=50000 APP_CMD=... APP_NAME=...
 #      MALI_PANEL_HZ=120 MALI_UTIL=<file> MALI_TEMP_ZONE=<dir or temp file>
+#      MALI_UTIL_UNIT=percent|permille MALI_TEMP_UNIT=celsius|millicelsius (manual sensors).
 #      BENCH_BIN_DIR=... BENCH_DRIVER=... BENCH_DISPLAYED_FPS=... BENCH_ALLOW_PRESENTED=0
 # Mali sysfs is read when present; otherwise gpu_busy_pct / temp are null (printed as n/a).
 set -uo pipefail
@@ -68,51 +69,77 @@ export VK_LOADER_LAYERS_DISABLE=${VK_LOADER_LAYERS_DISABLE:-~all~}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/bench-suite.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
-# ---------------------------------------------------------------- Mali sysfs (absent = null)
+# ---------------------------------------------------------------- Mali sysfs (absent or unproven = null)
 UTIL_FILE=
+UTIL_UNIT=
 find_util() {
    local c
-   [ -n "${MALI_UTIL:-}" ] && { UTIL_FILE=$MALI_UTIL; return; }
-   for c in /sys/class/misc/mali0/device/utilisation /sys/class/misc/mali0/device/gpu_busy \
-            /sys/class/misc/mali0/device/gpu_busy_percent /sys/kernel/debug/mali0/utilisation; do
-      [ -r "$c" ] && { UTIL_FILE=$c; return; }
+   if [ -n "${MALI_UTIL:-}" ]; then
+      UTIL_FILE=$MALI_UTIL
+      UTIL_UNIT=${MALI_UTIL_UNIT:-}
+      return
+   fi
+   for c in /sys/class/misc/mali0/device/gpu_busy_percent /sys/class/devfreq/*/gpu_busy_percent; do
+      [ -r "$c" ] && { UTIL_FILE=$c; UTIL_UNIT=percent; return; }
    done
-   for c in /sys/class/devfreq/*/gpu_busy_percent; do
-      [ -r "$c" ] && { UTIL_FILE=$c; return; }
+   # The vendor attributes do not identify their units in the path.
+   [ -n "${MALI_UTIL_UNIT:-}" ] || return 0
+   for c in /sys/class/misc/mali0/device/utilisation /sys/class/misc/mali0/device/gpu_busy \
+            /sys/kernel/debug/mali0/utilisation; do
+      [ -r "$c" ] && { UTIL_FILE=$c; UTIL_UNIT=$MALI_UTIL_UNIT; return; }
    done
 }
 find_util
 
-read_util() { # percent, empty when unavailable or not a number
-   [ -n "$UTIL_FILE" ] && [ -r "$UTIL_FILE" ] || return 1
-   local v
-   v=$(tr -dc '0-9.' <"$UTIL_FILE" 2>/dev/null | head -c 16)
-   [ -n "$v" ] || return 1
-   awk -v v="$v" 'BEGIN { if (v+0 < 0 || v+0 > 1000) exit 1; print (v+0 > 100 ? (v+0)/10 : v+0) }'
-}
-
 TEMP_FILE=
+TEMP_UNIT=
 find_temp() {
    local z t
    if [ -n "${MALI_TEMP_ZONE:-}" ]; then
       if [ -d "$MALI_TEMP_ZONE" ]; then TEMP_FILE=$MALI_TEMP_ZONE/temp; else TEMP_FILE=$MALI_TEMP_ZONE; fi
+      TEMP_UNIT=${MALI_TEMP_UNIT:-}
       return
    fi
    for z in /sys/class/thermal/thermal_zone*; do
       [ -r "$z/temp" ] || continue
       t=$(cat "$z/type" 2>/dev/null)
-      case $t in *gpu*|*GPU*|*soc*|*SOC*|*mtktsgpu*) TEMP_FILE=$z/temp; return ;; esac
+      case $t in *gpu*|*GPU*|*soc*|*SOC*|*mtktsgpu*)
+         TEMP_FILE=$z/temp; TEMP_UNIT=millicelsius; return ;;
+      esac
    done
 }
 find_temp
 
-read_temp() {
-   [ -n "$TEMP_FILE" ] && [ -r "$TEMP_FILE" ] || { echo ""; return; }
-   local v
-   v=$(tr -dc '0-9.-' <"$TEMP_FILE" 2>/dev/null | head -c 16)
-   [ -n "$v" ] || { echo ""; return; }
-   awk -v v="$v" 'BEGIN { if (v+0 > 1000) v/=1000; if (v+0 < -40 || v+0 > 200) exit 1; printf "%.1f", v+0 }' 2>/dev/null
+read_sensor_scalar() {
+   local file=$1 unit=$2 kind=$3
+   [ -n "$file" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
+   case "$kind:$unit" in
+      util:percent|util:permille|temp:celsius|temp:millicelsius) ;;
+      *) return 1 ;;
+   esac
+   # Read enough to detect an overlong line or a second line. Do not strip
+   # punctuation or guess a unit from the value's magnitude.
+   LC_ALL=C head -c 130 -- "$file" 2>/dev/null |
+      LC_ALL=C awk -v kind="$kind" -v unit="$unit" '
+         NR == 1 { raw = $0 }
+         END {
+            if (NR != 1 || length(raw) > 128 ||
+                raw !~ /^[[:space:]]*[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)[[:space:]]*$/) exit 1
+            v = raw + 0
+            if (unit == "permille") v /= 10
+            if (unit == "millicelsius") v /= 1000
+            if (kind == "util") {
+               if (v < 0 || v > 100) exit 1
+               printf "%.6f\n", v
+            } else {
+               if (v < -40 || v > 200) exit 1
+               printf "%.1f\n", v
+            }
+         }'
 }
+
+read_util() { read_sensor_scalar "$UTIL_FILE" "$UTIL_UNIT" util; }
+read_temp() { read_sensor_scalar "$TEMP_FILE" "$TEMP_UNIT" temp; }
 
 cpu_idle_total() { # "idle jiffies" and "total jiffies"
    awk '/^cpu / { idle=$5+$6; total=0; for (i=2;i<=NF;i++) total+=$i; print idle, total; exit }' /proc/stat
@@ -137,7 +164,11 @@ run_one() {
    rm -f "$TMP/stop"
    (
       while [ ! -e "$TMP/stop" ]; do
-         u=$(read_util) && printf '%s\n' "$u" >>"$util"
+         if u=$(read_util); then
+            printf '%s\n' "$u" >>"$util"
+         else
+            printf '%s\n' invalid >>"$util"
+         fi
          sleep 0.2
       done
    ) &
@@ -173,7 +204,10 @@ run_one() {
 
    local gpu_busy=null temp_bs=null temp_as=null
    if [ -s "$util" ]; then
-      gpu_busy=$(awk '{ s+=$1; n++ } END { if (n) printf "%.1f", s/n; else print "null" }' "$util")
+      gpu_busy=$(LC_ALL=C awk '
+         $0 == "invalid" { bad=1; next }
+         { s+=$1; n++ }
+         END { if (n && !bad) printf "%.1f", s/n; else print "null" }' "$util")
    fi
    [ -n "$temp_b" ] && temp_bs=$temp_b
    [ -n "$temp_a" ] && temp_as=$temp_a

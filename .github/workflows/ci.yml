@@ -116,6 +116,9 @@ jobs:
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
 
+      - name: Benchmark optional telemetry parsing (synthetic files, no device)
+        run: python3 tools/bench/test_suite_telemetry.py
+
       - name: Benchmark app receipt freshness (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_fresh.py
 
