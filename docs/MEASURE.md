@@ -32,7 +32,8 @@ selects — the same guest ICD the lanes deploy. No environ or device selection 
    Do not clamp a `render_fps` above `panel_hz`; that is the expected uncapped result. (The
    README rule "fps > panel_hz + 2 is an instrument error" applies to `displayed_fps` only.)
 5. Reject a run whose JSON has `valid:false` or a `present_path` other than `none`; fix the
-   cause, never edit the number.
+   cause, never edit the number. A failed JSONL write makes the suite exit nonzero, even if later repetitions
+   save successfully. Stdout can still contain a measurement whose requested file write failed.
 6. Watch temperature: the suite records `temp_before_c`, `temp_after_c`, `cpu_idle_pct` and
    `gpu_busy_pct` (Mali sysfs when readable, otherwise `null`). A throttled second half is
    not the chip's steady state.

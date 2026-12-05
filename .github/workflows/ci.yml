@@ -79,6 +79,9 @@ jobs:
           cc -std=gnu11 -O2 bench/mdbench/tests/test_stream_load.c -ldl -lm -o "$RUNNER_TEMP/mdbench-test-load"
           "$RUNNER_TEMP/mdbench-test-load"
 
+      - name: Benchmark JSONL output (synthetic app, no device)
+        run: python3 tools/bench/test_suite_output.py
+
       - name: Frametime receipts and benchmark regressions (no device)
         run: |
           python3 tools/test_frametime.py
