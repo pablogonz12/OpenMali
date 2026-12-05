@@ -2462,7 +2462,7 @@ class SmokeRoute(unittest.TestCase):
         f.alive = lambda dev: True
         f.adb = lambda dev, *a, **k: (self.adb_rc, dumpsys) if "dumpsys" in a[-1] else (0, "")
         f.verify_so = lambda job, dev, path, key="so_sha256": (True, job.get(key))
-        f.run_shellroute = lambda job, dev, mode, rid, extra, tmo, nodim=False: (self.calls.append(("shell", nodim)) or (0, SMOKE_OUT))
+        f.run_shellroute = lambda job, dev, mode, rid, extra, tmo, nodim=False: (self.calls.append(("shell", nodim)) or (0, SHELL_SMOKE_OUT))
         f.keep_log = lambda job, dev, part, out, rc: setattr(self, "kept", out)
         return f
 
@@ -2568,6 +2568,31 @@ class SmokeRoute(unittest.TestCase):
         result = self.smoke_result(out, only="ycbcr")
         self.assertEqual(result["verdict"], "pass", result)
 
+    def test_full_shell_needs_both_ordinary_and_stress_draws(self):
+        from unittest.mock import patch
+        rows = [json.loads(line) for line in SHELL_SMOKE_OUT.splitlines()]
+        for route in ("shell", "shell-fallback"):
+            cases = (
+                ("both draws", rows, "pass", ""),
+                ("stress missing", rows[:2] + rows[4:], "error", "many_draws"),
+                ("ordinary replaced by stress", rows[2:4] + rows[2:], "error", "ordinary draw suite"),
+                ("empty selected tag is not ordinary", [dict(rows[0], log="t_vk_draw:")] + rows[1:], "error", "ordinary draw suite"),
+                ("stress tag without terminal", rows[:2] + [dict(rows[2], line='{"pass":true')] + rows[3:], "error", "many_draws"),
+            )
+            for label, receipt, expect, missing in cases:
+                with self.subTest(route=route, case=label):
+                    f = self.farm(fallback=route == "shell-fallback")
+                    if route == "shell":
+                        self.dev["route"] = "shell"
+                    out = "\n".join(json.dumps(r) for r in receipt)
+                    f.run_shellroute = lambda *a, **k: (0, out)
+                    with patch.object(f, "smoke_guest", side_effect=AssertionError("unexpected guest route")):
+                        result = f.suite_smoke(dict(self.JOB), self.dev)
+                    self.assertEqual(result["verdict"], expect, result)
+                    if missing:
+                        self.assertIn("incomplete full shell smoke evidence", result["notes"])
+                        self.assertIn(missing, result["notes"])
+
     def test_guest_requires_a_completion_for_each_requested_case(self):
         rows = [dict(test=n, rc=0, fail_lines=0, pass_lines=1) for n in ("t_vk_compute", "t_vk_meta")]
         def receipt(tests):
@@ -2617,7 +2642,7 @@ class SmokeRoute(unittest.TestCase):
         built = []
         f.build_bionic = lambda job, tree: (built.append(job["id"]) or "c" * 64, "")
         seen = []
-        f.run_shellroute = lambda job, dev, mode, rid, extra, tmo, nodim=False: (seen.append(job["so_sha256_bionic"]) or (0, SMOKE_OUT))
+        f.run_shellroute = lambda job, dev, mode, rid, extra, tmo, nodim=False: (seen.append(job["so_sha256_bionic"]) or (0, SHELL_SMOKE_OUT))
         job = dict(self.JOB)
         del job["so_sha256_bionic"]
         r = f.suite_smoke(job, self.dev)
@@ -2839,6 +2864,14 @@ class Bench2Rank(unittest.TestCase):
 
 SMOKE_OUT = "\n".join(['{"test":"t_vk_draw","rc":0,"fail_lines":0,"pass_lines":3}', '{"test":"t_vk_compute","rc":0,"fail_lines":0,"pass_lines":1}',
                       '{"test":"t_vk_meta","rc":0,"fail_lines":0,"pass_lines":1}', '{"test":"summary","ok":true}'])
+
+SHELL_SMOKE_OUT = "\n".join(
+    [json.dumps(row) for binary, suffix in (("t_vk_draw", ""), ("t_vk_draw", ":many_draws"),
+                                           ("t_vk_compute", ""), ("t_vk_meta", ""))
+     for row in ({"log": binary + suffix, "line": '{"pass":true}'},
+                 {"test": binary, "rc": 0, "fail_lines": 0, "pass_lines": 1})]
+    + ['{"test":"summary","ok":true}']
+)
 
 class Review(T):
     """Job update and restart regressions using the existing fake farm fixtures."""
