@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: MIT
 """`farm ready`: READY-TO-MERGE table for all open PRs (head, covering smoke job, GitHub checks, review threads, symlinks, mergeable).
 Pure decision functions (no network) are unit-tested in test_farm.py; fetch_* shell out to gh/git."""
-import json, os, subprocess
+import json, os, re, subprocess, time
 
 REPO_DEFAULT = "pablogonz12/mali-open"
+OPENMALI_REPOS = {REPO_DEFAULT, "pablogonz12/openmali"}
+PR_CI_PATH = ".github/workflows/ci.yml"
+PR_CI_JOBS = ("lint", "check")
 BAD_PATHS = ("third_party", "vk/deqp/lists", "vk/deqp/out")
 
 
@@ -71,6 +74,57 @@ def checks_state(rollup):
     return "FAIL" if bad else "pending" if pend else "ok"
 
 
+def newest_pr_ci(pr, runs):
+    """Newest actual OpenMali CI run of this PR, not green checks for a former head or different trigger."""
+    head, number, base = pr.get("headRefOid"), pr.get("number"), pr.get("baseRefName")
+    if base != "main" or type(number) is not int or not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head):
+        return None
+    matches = [
+        r for r in runs
+        if r.get("path") == PR_CI_PATH and r.get("event") == "pull_request" and r.get("head_sha") == head
+        and type(r.get("id")) is int and r["id"] > 0
+        and any(p.get("number") == number and (p.get("base") or {}).get("ref") == base
+                and (p.get("head") or {}).get("sha") == head for p in (r.get("pull_requests") or ()))
+    ]
+    return max(matches, key=lambda r: r["id"], default=None)
+
+
+def required_ci_state(pr, runs, jobs):
+    """Pure decision; earlier successful jobs within the SAME run can survive a failed-jobs-only rerun."""
+    run = newest_pr_ci(pr, runs)
+    if run is None:
+        return "missing"
+    if run.get("status") != "completed":
+        return "pending"
+    if run.get("conclusion") != "success":
+        return "FAIL"
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt < 1:
+        return "missing"
+    by_name = {name: [] for name in PR_CI_JOBS}
+    for job in jobs:
+        name = job.get("name")
+        if name not in PR_CI_JOBS:
+            continue
+        seq = job.get("run_attempt")
+        if (job.get("run_id") != run["id"] or job.get("head_sha") != pr["headRefOid"]
+                or type(seq) is not int or not 1 <= seq <= attempt):
+            return "missing"
+        by_name[name].append(job)
+    if any(not rows for rows in by_name.values()):
+        return "missing"
+    for rows in by_name.values():
+        latest = max(j["run_attempt"] for j in rows)
+        current = [j for j in rows if j["run_attempt"] == latest]
+        if len(current) != 1:
+            return "missing"
+        if current[0].get("status") != "completed":
+            return "pending"
+        if current[0].get("conclusion") != "success":
+            return "FAIL"
+    return "ok"
+
+
 def bad_files(paths):
     """symlinks are checked by the caller (mode 120000); here: files that must never be in a PR"""
     return [p for p in paths if any(p == b or p.startswith(b + "/") for b in BAD_PATHS)]
@@ -90,8 +144,11 @@ def verdict(row):
         return "smoke pending"
     if row["smoke"] == "FAIL":
         return "smoke FAIL"
+    if row["checks"] == "missing":
+        return row.get("ci_reason") or "no verified GitHub CI for head"
     if row["checks"] in ("FAIL", "pending"):
-        return f"GitHub checks {row['checks']}"
+        reason = row.get("ci_reason")
+        return f"GitHub checks {row['checks']}" + (f": {reason}" if reason else "")
     if row["threads"]:
         return f"{row['threads']} unresolved thread(s)"
     if row["links"]:
@@ -103,15 +160,18 @@ def verdict(row):
     return "READY"
 
 
-def make_row(pr, jobs, is_anc, verdict_fn, threads, links):
+def make_row(pr, jobs, is_anc, verdict_fn, threads, links, exact_ci="missing"):
     head = pr["headRefOid"]
     cover, stale, unknown = covering_job(jobs, head, is_anc)
     smoke = job_state(cover, verdict_fn) if cover else ("unknown" if unknown else "stale" if stale else "none")
     if not cover and unknown and not stale:
         stale = unknown
+    checks = checks_state(pr.get("statusCheckRollup"))
+    if checks not in ("FAIL", "pending") and exact_ci is not None:
+        checks = exact_ci
     row = {"pr": pr["number"], "head": head[:8], "title": (pr.get("title") or "")[:40], "draft": bool(pr.get("isDraft")),
            "smoke": smoke, "job": (cover or stale or {}).get("id", "-")[9:] if (cover or stale) else "-",
-           "checks": checks_state(pr.get("statusCheckRollup")), "threads": threads, "links": links,
+           "checks": checks, "threads": threads, "links": links,
            "mergeable": pr.get("mergeable") or "UNKNOWN"}
     row["verdict"] = verdict(row)
     return row
@@ -126,8 +186,8 @@ def render(rows):
     return "\n".join(out)
 
 
-def gh(*a):
-    r = subprocess.run(["gh", *a], capture_output=True, text=True)
+def gh(*a, timeout=None):
+    r = subprocess.run(["gh", *a], capture_output=True, text=True, timeout=timeout)
     if r.returncode:
         raise SystemExit("farm: gh " + " ".join(a[:3]) + ": " + r.stderr.strip()[:200])
     return r.stdout
@@ -135,8 +195,51 @@ def gh(*a):
 
 def fetch_prs(repo):
     return json.loads(gh("pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json",
-                         "number,title,headRefOid,isDraft,mergeable,statusCheckRollup"))
+                         "number,title,headRefOid,baseRefName,isDraft,mergeable,statusCheckRollup"))
 
+
+def fetch_exact_ci(repo, pr):
+    """Return (state, reason); one refresh retry for a moving run, bounded read-only requests."""
+    head, number = pr.get("headRefOid"), pr.get("number")
+    if pr.get("baseRefName") != "main" or type(number) is not int or not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head):
+        return "missing", "no compatible GitHub CI policy for this PR target/head"
+    deadline = time.monotonic() + 25
+
+    def request(*args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("GitHub CI request budget expired")
+        return json.loads(gh(*args, timeout=min(10, remaining)))
+
+    def read_pages(path, key):
+        return [r for page in request("api", "--paginate", "--slurp", path) for r in page[key]]
+
+    endpoint = f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}&per_page=100"
+    try:
+        for _ in range(2):
+            runs = read_pages(endpoint, "workflow_runs")
+            run = newest_pr_ci(pr, runs)
+            if run is None:
+                return "missing", "no verified GitHub CI run for this PR head"
+            rid = run["id"]
+            if run.get("status") != "completed":
+                return "pending", f"CI run {rid} has not finished"
+            if run.get("conclusion") != "success":
+                return "FAIL", f"CI run {rid} did not succeed"
+            jobs = read_pages(f"repos/{repo}/actions/runs/{rid}/jobs?filter=all&per_page=100", "jobs")
+            state = required_ci_state(pr, runs, jobs)
+            if state != "ok":
+                return state, f"CI run {rid} lacks successful, verified lint and check results"
+            current = request("pr", "view", str(number), "-R", repo, "--json", "number,state,headRefOid,baseRefName")
+            if current != {"number": number, "state": "OPEN", "headRefOid": head, "baseRefName": "main"}:
+                return "missing", "PR changed while verifying GitHub CI"
+            fresh = newest_pr_ci(current, read_pages(endpoint, "workflow_runs"))
+            fields = ("id", "run_attempt", "status", "conclusion")
+            if fresh is not None and all(fresh.get(k) == run.get(k) for k in fields):
+                return "ok", ""
+        return "missing", "GitHub CI changed during verification; check again"
+    except (AttributeError, KeyError, OSError, subprocess.TimeoutExpired, SystemExit, TypeError, ValueError):
+        return "missing", "GitHub CI evidence unavailable; check again"
 
 def fetch_threads(repo, n):
     """unresolved review threads; follows the GraphQL cursor so thread 101+ is counted"""
@@ -184,5 +287,11 @@ def run(repo, jobs, is_anc, verdict_fn, only=None):
     for pr in fetch_prs(repo):
         if only and pr["number"] not in only:
             continue
-        rows.append(make_row(pr, jobs, is_anc, verdict_fn, fetch_threads(repo, pr["number"]), fetch_links(repo, pr["number"], pr["headRefOid"])))
+        row = make_row(pr, jobs, is_anc, verdict_fn, fetch_threads(repo, pr["number"]),
+                       fetch_links(repo, pr["number"], pr["headRefOid"]), exact_ci=None)
+        # Query Actions for possible READY rows only. Other --repo targets keep their existing displayed policy.
+        if repo.lower() in OPENMALI_REPOS and row["verdict"] == "READY":
+            row["checks"], row["ci_reason"] = fetch_exact_ci(repo, pr)
+            row["verdict"] = verdict(row)
+        rows.append(row)
     return rows

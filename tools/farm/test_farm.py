@@ -2935,7 +2935,7 @@ for _n in [n for n in dir(T) if n.startswith("test_") and n not in Review.__dict
 
 class ReadyTests(unittest.TestCase):
     """farm ready: decision logic with fixtures (no gh, no git)"""
-    HEAD, MERGE, OLD = "h" * 40, "m" * 40, "o" * 40
+    HEAD, MERGE, OLD = "a" * 40, "b" * 40, "c" * 40
     ANC = {(HEAD, MERGE), (OLD, HEAD)}                       # pairs (ancestor, descendant)
     anc = staticmethod(lambda a, b: (a, b) in ReadyTests.ANC)
 
@@ -2943,14 +2943,80 @@ class ReadyTests(unittest.TestCase):
         return {"id": jid, "suite": "smoke", "commit": commit, "parts": {"v13": {"state": state, "verdict": verdict}}}
 
     def pr(self, **kw):
-        d = {"number": 7, "headRefOid": self.HEAD, "mergeable": "MERGEABLE", "isDraft": False,
+        d = {"number": 7, "headRefOid": self.HEAD, "baseRefName": "main", "mergeable": "MERGEABLE", "isDraft": False,
              "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}
         d.update(kw)
         return d
 
-    def row(self, jobs, threads=0, links=(), **kw):
+    def row(self, jobs, threads=0, links=(), exact_ci="ok", **kw):
         import ready as R
-        return R.make_row(self.pr(**kw), jobs, self.anc, L.job_verdict, threads, list(links))
+        return R.make_row(self.pr(**kw), jobs, self.anc, L.job_verdict, threads, list(links), exact_ci)
+
+    def workflow(self, **kw):
+        run = {"id": 101, "run_attempt": 1, "path": ".github/workflows/ci.yml", "event": "pull_request",
+               "head_sha": self.HEAD, "status": "completed", "conclusion": "success",
+               "pull_requests": [{"number": 7, "head": {"sha": self.HEAD}, "base": {"ref": "main"}}]}
+        return dict(run, **kw)
+
+    def ci_job(self, name, **kw):
+        return dict({"name": name, "run_id": 101, "run_attempt": 1, "head_sha": self.HEAD,
+                     "status": "completed", "conclusion": "success"}, **kw)
+
+    def test_exact_ci_checks_fail_closed(self):
+        import ready as R
+        j = self.job(self.HEAD, "pass")
+        green_rollup = [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
+        skipped_rollup = [{"status": "COMPLETED", "conclusion": "SKIPPED", "name": "progress"}]
+        good = [self.ci_job("lint"), self.ci_job("check"), self.ci_job("progress", conclusion="skipped")]
+        bad_assoc = [{"number": 8, "head": {"sha": self.HEAD}, "base": {"ref": "main"}}]
+        test_cases = [
+            ("empty rollup", [], [], [], "missing"),
+            ("only optional job", skipped_rollup, [self.workflow()], good[-1:], "missing"),
+            ("old green rollup", green_rollup, [self.workflow(head_sha=self.OLD)], good, "missing"),
+            ("same head push", green_rollup, [self.workflow(event="push")], good, "missing"),
+            ("other PR", green_rollup, [self.workflow(pull_requests=bad_assoc)], good, "missing"),
+            ("wrong workflow", green_rollup, [self.workflow(path=".github/workflows/other.yml")], good, "missing"),
+            ("new run queued", green_rollup, [self.workflow(), self.workflow(id=102, status="queued")], good, "pending"),
+            ("required job skipped", skipped_rollup, [self.workflow()], [*good[:1], self.ci_job("check", conclusion="skipped")], "FAIL"),
+            ("stale job SHA", green_rollup, [self.workflow()], [*good[:1], self.ci_job("check", head_sha=self.OLD)], "missing"),
+            ("job from other run", green_rollup, [self.workflow()], [*good[:1], self.ci_job("check", run_id=99)], "missing"),
+            ("duplicate required name", green_rollup, [self.workflow()], [*good, good[0]], "missing"),
+            ("required jobs pass, progress skipped", skipped_rollup, [self.workflow()], good, "ok"),
+            ("failed-jobs-only rerun", green_rollup, [self.workflow(run_attempt=2)],
+             [good[0], self.ci_job("check", conclusion="failure"), self.ci_job("check", run_attempt=2), good[2]], "ok"),
+        ]
+        for label, rollup, runs, receipts, expect in test_cases:
+            with self.subTest(label=label):
+                state = R.required_ci_state(self.pr(), runs, receipts)
+                self.assertEqual(state, expect)
+                self.assertEqual(self.row([j], exact_ci=state, statusCheckRollup=rollup)["verdict"] == "READY", expect == "ok")
+
+    def test_exact_ci_rechecks_pr_identity_and_newest_attempt(self):
+        import ready as R
+        from unittest.mock import patch
+        run = self.workflow()
+        pr = self.pr()
+        current = {"number": 7, "state": "OPEN", "headRefOid": self.HEAD, "baseRefName": "main"}
+        runs = json.dumps([{"workflow_runs": [run]}])
+        jobs = json.dumps([{"jobs": [self.ci_job("lint"), self.ci_job("check")]}])
+        latest = json.dumps([{"workflow_runs": [self.workflow(run_attempt=2, status="queued")]}])
+        with patch.object(R, "gh", side_effect=[runs, jobs, json.dumps(current), runs]) as gh:
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr), ("ok", ""))
+            self.assertIn(f"event=pull_request&head_sha={self.HEAD}", gh.call_args_list[0].args[-1])
+            self.assertIn("/runs/101/jobs?filter=all", gh.call_args_list[1].args[-1])
+            self.assertTrue(all(0 < call.kwargs["timeout"] <= 10 for call in gh.call_args_list))
+        with patch.object(R, "gh", side_effect=[runs, jobs, json.dumps(current), latest, latest]) as gh:
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr)[0], "pending")
+            self.assertEqual(gh.call_count, 5)
+        with patch.object(R, "gh", side_effect=[runs, jobs, json.dumps(current), latest] * 2) as gh:
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr),
+                             ("missing", "GitHub CI changed during verification; check again"))
+            self.assertEqual(gh.call_count, 8)
+        with patch.object(R, "gh", side_effect=[runs, jobs, json.dumps(dict(current, headRefOid=self.OLD))]):
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr), ("missing", "PR changed while verifying GitHub CI"))
+        with patch.object(R, "gh", side_effect=SystemExit("CI metadata unavailable")):
+            self.assertEqual(R.fetch_exact_ci("pablogonz12/OpenMali", pr),
+                             ("missing", "GitHub CI evidence unavailable; check again"))
 
     def test_ready_exact_and_merge_commit(self):
         self.assertEqual(self.row([self.job(self.HEAD, "pass")])["verdict"], "READY")
@@ -2998,7 +3064,7 @@ class ReadyTests(unittest.TestCase):
         unk = lambda a, b: None                                                              # git could not tell (pruned commit)
         r = R.make_row(self.pr(), [self.job(self.MERGE, "pass")], unk, L.job_verdict, 0, [])
         self.assertEqual(r["verdict"], "smoke ancestry unknown (commit not resolvable)")
-        self.assertEqual(R.make_row(self.pr(), [self.job(self.HEAD, "pass")], unk, L.job_verdict, 0, [])["verdict"], "READY")   # exact head needs no git
+        self.assertEqual(R.make_row(self.pr(), [self.job(self.HEAD, "pass")], unk, L.job_verdict, 0, [], exact_ci="ok")["verdict"], "READY")
 
     def test_symlink_by_tree_mode(self):
         import ready as R
