@@ -223,8 +223,8 @@ static Load make_load(double gs, double cs, int *capped)
       if (O.iters >= 0 && O.scene != SC_ALU) K = O.iters;
       if (O.tex >= 0 && O.scene != SC_TEX) T = O.tex;
       if (O.groups >= 0 && O.scene != SC_COMPUTE) C = O.groups;
-      if (O.stream >= 0 && O.scene != SC_STREAM) S = O.stream;
    }
+   if (O.stream >= 0 && O.scene != SC_STREAM) S = O.stream;
    if (O.cpu_work >= 0) cw = O.cpu_work;
    l.draws = N ? (int)scaled(N, N == 1 && O.scene == SC_CUBE ? 1 : cs, 1) : 0;
    if (O.scene == SC_CUBE) l.draws = 1;
