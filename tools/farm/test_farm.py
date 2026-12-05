@@ -2568,6 +2568,44 @@ class SmokeRoute(unittest.TestCase):
         result = self.smoke_result(out, only="ycbcr")
         self.assertEqual(result["verdict"], "pass", result)
 
+    def test_guest_requires_a_completion_for_each_requested_case(self):
+        rows = [dict(test=n, rc=0, fail_lines=0, pass_lines=1) for n in ("t_vk_compute", "t_vk_meta")]
+        def receipt(tests):
+            return "\n".join(json.dumps(r) for r in [*tests, {"test": "summary", "ok": True}])
+        r = self.smoke_result(receipt(rows[:1]), only="saxpy,buf")
+        self.assertEqual(r["verdict"], "error", r)
+        self.assertIn("only 1 of 2 requested case completions", r["notes"])
+        good = self.smoke_result(receipt(rows), only="saxpy,buf")
+        self.assertEqual(good["verdict"], "pass")
+        self.assertIn("not verified individually", good["notes"])
+
+    def test_shell_requires_the_exact_requested_case_completions(self):
+        def row(n, c):
+            return [{"log": f"{n}:{c}", "line": '{"pass":true}'},
+                    dict(test=n, rc=0, fail_lines=0, pass_lines=1)]
+
+        def result(rows, only):
+            f = self.farm(fallback=False)
+            self.dev["route"] = "shell"
+            out = "\n".join(json.dumps(r) for r in [*rows, {"test": "summary", "ok": True}])
+            f.run_shellroute = lambda *a, **k: (0, out)
+            return f.suite_smoke(dict(self.JOB, only=only), self.dev)
+
+        saxpy = row("t_vk_compute", "saxpy")
+        buf = row("t_vk_meta", "buf")
+        r = result(saxpy * 2, "saxpy,buf")
+        self.assertEqual(r["verdict"], "error", r)
+        self.assertIn("missing terminal completion for buf", r["notes"])
+        self.assertEqual(result(saxpy + buf, "saxpy,buf")["verdict"], "pass")
+        r = result(saxpy + [dict(buf[0], line='{"pass":true'), buf[1]], "saxpy,buf")
+        self.assertEqual(r["verdict"], "error", r)
+        self.assertIn("missing terminal completion for buf", r["notes"])
+        self.assertEqual(result(saxpy * 2, "saxpy,saxpy")["verdict"], "pass")
+        bad = result(saxpy + [dict(buf[1], rc=1)], "saxpy,buf")
+        self.assertEqual(bad["verdict"], "fail", bad)  # genuine reported failures keep their verdict
+        feature_skip = [{"log": "t_vk_feat:ycbcr", "line": '{"test":"ycbcr","skipped":"feature not advertised","ok":true}'}]
+        self.assertEqual(result(feature_skip + row("t_vk_feat", "ycbcr"), "ycbcr")["verdict"], "pass")
+
     def test_job_built_before_the_fallback_gets_its_bionic_build_on_demand(self):
         f = self.farm()
         f.tree = lambda jid: tempfile.gettempdir()
