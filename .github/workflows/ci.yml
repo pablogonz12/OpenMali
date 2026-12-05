@@ -129,6 +129,8 @@ jobs:
         run: python3 -B vk/package/test_package_archive.py -v
       - name: Synthetic Android ELF metadata (no device)
         run: bash vk/package/test-android-elf-metadata.sh
+      - name: Synthetic release provenance and staged bytes (no device)
+        run: bash vk/package/test-release-provenance.sh
 
   # Job C: refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
   progress:

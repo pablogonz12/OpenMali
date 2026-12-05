@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Package the own Vulkan driver as a DroidDeck/MediaDeck "Linux Vulkan driver" zip.
 #   ./build-zip.sh [-o outdir] [--bundle <PanVK-Android adrenotools zip>] [variant...]     variants: a64-glibc a64-glibc-wsi a64-glibc-wl native   (default: a64-glibc a64-glibc-wsi)
+# --release-main FULL_SHA: require an approved current-main WSI build receipt for a release pair.
 # Output: <outdir>/mali-open-<variant>-<YYYYmmdd>.zip   (outdir default: ./dist)
 # Date and ZIP timestamps use SOURCE_DATE_EPOCH or the source commit's time, in UTC.
 # a64-* zips are importable in the app. The "native" zip is x86-64, for verify-zip.sh on the laptop ONLY (the app rejects non-aarch64).
@@ -23,13 +24,37 @@ P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P"); MESA=$V/../third_party/mesa
 . "$P/package-variant.sh"
 . "$P/android-elf.sh"
 out=$P/dist
+requested_out=$out
 android_zip=
-while [ "${1:-}" = "-o" ] || [ "${1:-}" = "--bundle" ]; do
-   case $1 in -o) out=$(realpath -m "$2");; --bundle) android_zip=$(realpath "$2");; esac; shift 2
+release_main=
+while [[ ${1:-} = -o || ${1:-} = --bundle || ${1:-} = --release-main ]]; do
+   [ $# -ge 2 ] || { printf '%s requires a value\n' "$1" >&2; exit 2; }
+   case $1 in
+      -o) requested_out=$2; out=$(realpath -m "$2") ;;
+      --bundle) android_zip=$(realpath "$2") ;;
+      --release-main)
+         [[ -z $release_main && $2 =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "--release-main requires one full main commit SHA" >&2; exit 2; }
+         release_main=$2
+         ;;
+   esac
+   shift 2
 done
 # a64-glibc-wsi (Wayland + X11) is the shipping WSI variant: Steam's CEF/ANGLE client and GLX/zink are X11 clients of Xwayland.
 # a64-glibc-wl (Wayland only) stays importable but cannot create an X11 surface (VK_KHR_xlib/xcb_surface absent).
-variants=("$@"); [ ${#variants[@]} -gt 0 ] || variants=(a64-glibc a64-glibc-wsi)
+variants=("$@")
+if [ "${#variants[@]}" -eq 0 ]; then
+   if [ -n "$release_main" ]; then variants=(a64-glibc-wsi)
+   else variants=(a64-glibc a64-glibc-wsi); fi
+fi
+if [ -n "$release_main" ]; then
+   . "$P/release-provenance.sh"
+   if [[ -z $android_zip || ${#variants[@]} -ne 1 || ${variants[0]} != a64-glibc-wsi ]]; then
+      echo "--release-main requires --bundle and only a64-glibc-wsi" >&2; exit 2
+   fi
+   openmali_release_snapshot_ok "$V/.." "$release_main" ||
+      { echo "release requires clean checkout HEAD and origin/main matching the approved full SHA" >&2; exit 1; }
+fi
 modes=()
 has_pair=false
 for var in "${variants[@]}"; do
@@ -42,7 +67,8 @@ if [ -n "$android_zip" ] && [ "$has_pair" = false ]; then
    echo "--bundle requires a64-glibc-wsi in selected variants" >&2
    exit 2
 fi
-epoch=${SOURCE_DATE_EPOCH-$(git -C "$V" show -s --format=%ct HEAD 2>/dev/null)}
+epoch_ref=${release_main:-HEAD}
+epoch=${SOURCE_DATE_EPOCH-$(git -C "$V" show -s --format=%ct "$epoch_ref" 2>/dev/null)}
 if [[ ! $epoch =~ ^[0-9]+$ ]] ||
    ! date=$(date -u -d "@$epoch" +%Y%m%d) ||
    [[ ! $date =~ ^[0-9]{8}$ || $date > 21071231 ]]; then
@@ -52,7 +78,15 @@ fi
 # ZIP DOS timestamps start in 1980. Keep the requested release date in VERSION.
 zip_epoch=$epoch
 if [[ $date < 19800101 ]]; then zip_epoch=315532800; fi
-mkdir -p "$out"
+if [ -n "$release_main" ]; then
+   out_parent=$(realpath -m -- "$(dirname -- "$requested_out")")
+   out=$out_parent/$(basename -- "$requested_out")
+   [ ! -e "$out" ] && [ ! -L "$out" ] ||
+      { echo "release output directory must not already exist" >&2; exit 1; }
+   mkdir -p -- "$out_parent"
+else
+   mkdir -p "$out"
+fi
 
 write_zip() { # Run from the staging directory; pass regular files in fixed order.
    local archive=$1; shift
@@ -67,17 +101,46 @@ for index in "${!variants[@]}"; do
    so=$V/out/$var/libvulkan_mali.so
    [ -f "$so" ] || { echo "missing $so (build: ../cross/build-cross.sh all / ../build.sh)"; exit 1; }
    case $var in native) arch=x86_64; test_only=true ;; *) arch=aarch64; test_only=false ;; esac
-   w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-   cp "$so" "$w/libvulkan_panfrost.so"
+   if [ -n "$release_main" ]; then
+      # Keep packaging scratch and publication on the same filesystem.
+      w=$(mktemp -d -- "$out_parent/.openmali-release.XXXXXX")
+      trap 'rm -rf -- "$w"' EXIT
+      results=$w/results
+      mkdir -- "$results"
+   else
+      w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+      results=$out
+   fi
+   packed_so=$w/libvulkan_panfrost.so
+   metadata_so=$so
+   if [ -n "$release_main" ]; then
+      release_hash=$(openmali_release_receipt_digest "$so.provenance" "$release_main") ||
+         { echo "release receipt must bind one clean main commit and ICD SHA-256" >&2; exit 1; }
+      # This uses the existing OFF-FLEET build check; no deployment or device access.
+      if ! checked=$("$V/../tools/build-artefact.sh" --check --allow-branch 2>&1); then
+         printf 'release build receipt check failed:\n%s\n' "$checked" >&2; exit 1
+      fi
+   fi
+   cp "$so" "$packed_so"
+   if [ -n "$release_main" ]; then
+      openmali_release_staged_hash "$release_hash" "$packed_so" ||
+         { echo "staged ICD bytes do not match the approved release receipt" >&2; exit 1; }
+      receipt_now=$(openmali_release_receipt_digest "$so.provenance" "$release_main") ||
+         { echo "release receipt invalid after staging" >&2; exit 1; }
+      [ "$receipt_now" = "$release_hash" ] ||
+         { echo "release receipt changed during staging" >&2; exit 1; }
+      metadata_so=$packed_so
+   fi
    if [ $arch = aarch64 ]; then
       readelf -h "$w/libvulkan_panfrost.so" | grep -q 'AArch64' || { echo "$var: not AArch64"; exit 1; }
       grep -aq 'libc.so.6' "$w/libvulkan_panfrost.so" || { echo "$var: no libc.so.6 string (importer would reject: not glibc)"; exit 1; }
    fi
    # highest GLIBC symbol version needed -> minGlibc
-   minglibc=$(readelf -V "$so" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1 || true)
+   minglibc=$(readelf -V "$metadata_so" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1 || true)
    [ -n "$minglibc" ] || minglibc=2.38
    mesa_ver=$(cat "$MESA/VERSION" 2>/dev/null || echo unknown)
-   src_id=$(cd "$V" && git rev-parse --short HEAD 2>/dev/null || echo nogit)
+   if [ -n "$release_main" ]; then src_id=$release_main
+   else src_id=$(cd "$V" && git rev-parse --short HEAD 2>/dev/null || echo nogit); fi
    cat > "$w/meta.json" <<J
 {
   "schemaVersion": 1,
@@ -126,19 +189,21 @@ J
    } > "$w/NOTICE-MESA.txt"
    {
       echo "# readelf -d NEEDED (libs the guest rootfs must provide; none are bundled, the importer copies one .so only)"
-      readelf -d "$so" | grep NEEDED
+      readelf -d "$metadata_so" | grep NEEDED
        echo; echo "# highest GLIBC symbol version: $minglibc"
    } > "$w/NEEDED.txt"
    cat > "$w/README.txt" <<J
 Mali-open $var: own Vulkan ICD for Mali (Valhall v11 and 5th-gen v13 picked at runtime from the GPU id).
 Import in DroidDeck/MediaDeck: Setup > GPU drivers > import Linux driver, pick this zip. Details: driver/vk/package/README.md.
-Needs in the guest: $(readelf -d "$so" | grep -o 'Shared library: \[[^]]*\]' | sed 's/.*\[\(.*\)\]/\1/' | tr '\n' ' ')
+Needs in the guest: $(readelf -d "$metadata_so" | grep -o 'Shared library: \[[^]]*\]' | sed 's/.*\[\(.*\)\]/\1/' | tr '\n' ' ')
 J
    (cd "$w" && sha256sum $(ls | grep -v SHA256SUMS) > SHA256SUMS)
    name=mali-open-$var-$date.zip
    [ "$test_only" = true ] && name=mali-open-$var-TESTONLY-$date.zip
-   (cd "$w" && write_zip "$out/$name" meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION NEEDED.txt README.txt SHA256SUMS)
-   echo "$out/$name  ($(du -h "$out/$name" | cut -f1); needs: $(readelf -d "$so" | grep -o 'Shared library: \[[^]]*\]' | sed 's/.*\[\(.*\)\]/\1/' | tr '\n' ' '))"
+   (cd "$w" && write_zip "$results/$name" meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION NEEDED.txt README.txt SHA256SUMS)
+   if [ -z "$release_main" ]; then
+      echo "$out/$name  ($(du -h "$out/$name" | cut -f1); needs: $(readelf -d "$metadata_so" | grep -o 'Shared library: \[[^]]*\]' | sed 's/.*\[\(.*\)\]/\1/' | tr '\n' ' '))"
+   fi
    if [ "${modes[index]}" = pair ]; then
       b=$w/bundle; mkdir -p "$b/android" "$b/linux"
       unzip -q -j "$android_zip" libvulkan_panfrost.so meta.json -d "$b/android"
@@ -166,7 +231,26 @@ J
 J
       (cd "$b" && sha256sum manifest.json android/* linux/* > SHA256SUMS)
        bn=mali-open-bundle-$var-$date-$pair_id.zip
-       (cd "$b" && write_zip "$out/$bn" manifest.json SHA256SUMS android/* linux/*)
+      if [ -n "$release_main" ]; then
+         (cd "$b" && write_zip "$results/$bn" manifest.json SHA256SUMS android/* linux/*)
+         packed_hash=$(unzip -p "$results/$bn" linux/libvulkan_panfrost.so | sha256sum)
+         flat_hash=$(unzip -p "$results/$name" libvulkan_panfrost.so | sha256sum)
+         [[ ${packed_hash%% *} = "$release_hash" && ${flat_hash%% *} = "$release_hash" ]] ||
+            { echo "archived ICD bytes do not match the approved release receipt" >&2; exit 1; }
+         zip_hash=$(sha256sum <"$results/$bn")
+         printf 'sourceCommit %s\nlinuxIcdSha256 %s\npairZipSha256 %s\n' \
+            "$release_main" "$release_hash" "${zip_hash%% *}" >"$results/$bn.provenance"
+         openmali_release_snapshot_ok "$V/.." "$release_main" &&
+            [ "$(openmali_release_receipt_digest "$so.provenance" "$release_main")" = "$release_hash" ] ||
+            { echo "release checkout or build receipt changed before output" >&2; exit 1; }
+         # Same-filesystem, whole-directory publication. Do not overwrite another build.
+         mv -nT -- "$results" "$out"
+         [ ! -e "$results" ] ||
+            { echo "release output already exists; did not overwrite it" >&2; exit 1; }
+         echo "$out/$name  (flat WSI archive)"
+      else
+         (cd "$b" && write_zip "$out/$bn" manifest.json SHA256SUMS android/* linux/*)
+      fi
       echo "$out/$bn  (bundle, id $tag, android half from $(basename "$android_zip"))"
    fi
    rm -rf "$w"; trap - EXIT

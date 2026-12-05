@@ -12,6 +12,15 @@ Build inputs come from `../out/<variant>/` (`../cross/build-cross.sh all`, `../b
 `--bundle` requires `a64-glibc-wsi` among the selected variants; only that variant makes a pair.
 All selected variants still produce their matching flat ZIP.
 
+Developer packaging alone does not produce a release-qualified pair. For a release, first verify the
+approved full GitHub main SHA and update the genuine `origin/main` reference on the authorized build host.
+A clean exact-main WSI build must have a matching `tools/build-artefact.sh --allow-branch` local build receipt
+(the off-fleet check does not authorize deployment). In release mode, pass `--release-main FULL_SHA` with
+`--bundle`, only `a64-glibc-wsi`, and a new output directory. All verified output appears together in that directory. It checks the receipt against staged/ZIP ICD bytes, writes the full source
+SHA into package metadata, and creates a sanitized `.zip.provenance` beside the pair. Record the approved
+source/ICD/ZIP digests before publishing; do not copy any raw build receipt or publish an output lacking its
+matching provenance. This binds local build evidence; it is not signing, attestation, or a hardware test.
+
 Names, `VERSION` and ZIP timestamps use the source commit timestamp in UTC by default. To pin a different
 release time (or package outside Git), set `SOURCE_DATE_EPOCH` to Unix seconds. Given the same tool versions,
 source and payload bytes, packaging normalizes file mode, timestamp and entry order. This does not claim
