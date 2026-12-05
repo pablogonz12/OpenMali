@@ -64,7 +64,11 @@ fast host even at 50k draws, and `bound` says which side won.
 
 ## JSON line (`schema: mali-bench/1`)
 
-One line per run. Field order is fixed; absent device data is `null`:
+One strict JSON line per run. Field order is fixed; absent or non-finite optional device
+data is `null`. Valid measurements require positive finite FPS and elapsed seconds and
+a positive integer frame count. A missing duration can still be derived from the frame
+count and FPS; a supplied invalid duration is never replaced. Invalid numerical data
+remains visible as a diagnostic row with `valid:false`, and the suite exits nonzero:
 
 ```json
 {"schema":"mali-bench/1","ts":"2026-11-20T15:00:00+01:00","host":"cmf","workload":"gpu",
