@@ -6,7 +6,7 @@
 # Date and ZIP timestamps use SOURCE_DATE_EPOCH or the source commit's time, in UTC.
 # a64-* zips are importable in the app. The "native" zip is x86-64, for verify-zip.sh on the laptop ONLY (the app rejects non-aarch64).
 #
-# --bundle: ALSO write mali-open-bundle-<variant>-<date>-<pair-id>.zip (manifest.json + android/ + linux/).
+# --bundle: ALSO write a pair ZIP for a64-glibc-wsi; other selected variants still get only their flat ZIP.
 #   The bundle id starts with "PanVK-MaliOpen-" on purpose: DriverPairs.isNonAdreno() only accepts ids matching ^PanVK-..., and only then does
 #   the app set BL_OPEN_DRIVER=1 and count the open driver as able to draw (DeviceSupport.openDriverActive/canDraw). The android half
 #   (display side) is a stock PanVK adrenotools driver from the --bundle zip; it is only used for display on non-system-Vulkan phones.
@@ -20,6 +20,7 @@ set -euo pipefail
 export LC_ALL=C TZ=UTC0
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P"); MESA=$V/../third_party/mesa
 . "$P/pair-id.sh"
+. "$P/package-variant.sh"
 out=$P/dist
 android_zip=
 while [ "${1:-}" = "-o" ] || [ "${1:-}" = "--bundle" ]; do
@@ -28,6 +29,18 @@ done
 # a64-glibc-wsi (Wayland + X11) is the shipping WSI variant: Steam's CEF/ANGLE client and GLX/zink are X11 clients of Xwayland.
 # a64-glibc-wl (Wayland only) stays importable but cannot create an X11 surface (VK_KHR_xlib/xcb_surface absent).
 variants=("$@"); [ ${#variants[@]} -gt 0 ] || variants=(a64-glibc a64-glibc-wsi)
+modes=()
+has_pair=false
+for var in "${variants[@]}"; do
+   mode=$(openmali_variant_mode "$var" "$android_zip") ||
+      { printf 'unknown package variant: %s\n' "$var" >&2; exit 2; }
+   modes+=("$mode")
+   if [ "$mode" = pair ]; then has_pair=true; fi
+done
+if [ -n "$android_zip" ] && [ "$has_pair" = false ]; then
+   echo "--bundle requires a64-glibc-wsi in selected variants" >&2
+   exit 2
+fi
 epoch=${SOURCE_DATE_EPOCH-$(git -C "$V" show -s --format=%ct HEAD 2>/dev/null)}
 if [[ ! $epoch =~ ^[0-9]+$ ]] ||
    ! date=$(date -u -d "@$epoch" +%Y%m%d) ||
@@ -48,7 +61,8 @@ write_zip() { # Run from the staging directory; pass regular files in fixed orde
    zip -q -X -9 "$archive" "$@"
 }
 
-for var in "${variants[@]}"; do
+for index in "${!variants[@]}"; do
+   var=${variants[index]}
    so=$V/out/$var/libvulkan_mali.so
    [ -f "$so" ] || { echo "missing $so (build: ../cross/build-cross.sh all / ../build.sh)"; exit 1; }
    case $var in native) arch=x86_64; test_only=true ;; *) arch=aarch64; test_only=false ;; esac
@@ -124,7 +138,7 @@ J
    [ "$test_only" = true ] && name=mali-open-$var-TESTONLY-$date.zip
    (cd "$w" && write_zip "$out/$name" meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSION NEEDED.txt README.txt SHA256SUMS)
    echo "$out/$name  ($(du -h "$out/$name" | cut -f1); needs: $(readelf -d "$so" | grep -o 'Shared library: \[[^]]*\]' | sed 's/.*\[\(.*\)\]/\1/' | tr '\n' ' '))"
-   if [ -n "$android_zip" ] && [ $arch = aarch64 ]; then
+   if [ "${modes[index]}" = pair ]; then
       b=$w/bundle; mkdir -p "$b/android" "$b/linux"
       unzip -q -j "$android_zip" libvulkan_panfrost.so meta.json -d "$b/android"
       android_entries=$(unzip -Z1 "$android_zip")

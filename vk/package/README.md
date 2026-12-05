@@ -9,6 +9,8 @@ Variants: `a64-glibc` (no WSI platform), `a64-glibc-wsi` (**Wayland + X11 WSI, t
 The default is `a64-glibc a64-glibc-wsi`. Steam's CEF/ANGLE web helper and GLX (zink/kopper) are **X11 clients of Xwayland**, so an
 X11-less build dies there with "VK_KHR_xlib_surface missing"; `a64-glibc-wl` is kept for A/B only.
 Build inputs come from `../out/<variant>/` (`../cross/build-cross.sh all`, `../build.sh`).
+`--bundle` requires `a64-glibc-wsi` among the selected variants; only that variant makes a pair.
+All selected variants still produce their matching flat ZIP.
 
 Names, `VERSION` and ZIP timestamps use the source commit timestamp in UTC by default. To pin a different
 release time (or package outside Git), set `SOURCE_DATE_EPOCH` to Unix seconds. Given the same tool versions,

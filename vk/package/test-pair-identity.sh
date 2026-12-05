@@ -12,7 +12,7 @@ w=$(mktemp -d "$P/../out/pair-test.XXXXXX")
 trap 'rm -rf "$w"' EXIT
 export TMPDIR="$w/tmp"
 mkdir -p "$TMPDIR" "$w/package" "$w/out/a64-glibc-wsi" "$w/android"
-cp "$P/build-zip.sh" "$P/pair-id.sh" "$w/package/"
+cp "$P/build-zip.sh" "$P/pair-id.sh" "$P/package-variant.sh" "$w/package/"
 # Pin the release date for the collision regression (also works outside Git).
 export SOURCE_DATE_EPOCH=1796169600
 

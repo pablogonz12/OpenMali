@@ -123,6 +123,8 @@ jobs:
         run: bash vk/package/test-native-reproducible-zip.sh
       - name: Synthetic Linux package schema (no device)
         run: python3 -B vk/package/test_linux_package_schema.py -v
+      - name: Synthetic release-pair variant routing (no device)
+        run: bash vk/package/test-package-variant.sh
 
   # Job C: refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
   progress:
