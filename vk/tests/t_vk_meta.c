@@ -2,7 +2,7 @@
 /* M12/M13 test: meta copies/blits/clears/resolve, events, timestamps through the ICD. Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_meta --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts|interleave] [--destroy-a-first]
+ *   t_vk_meta --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts|interleave|interleave_d24s8] [--destroy-a-first]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -28,6 +28,8 @@
 
 static int g_fail, g_fake, g_loop = 1, g_ms4 = 1;   /* g_ms4: 4x colour samples advertised (MALI_EXPERIMENTAL_MSAA gate) */
 static const char *g_only;
+static bool g_interleave_zs, g_stencil_off;
+#define ZS_H 48
 
 
 #define CASE_ON(n) (!g_only || !strcmp(g_only, n))
@@ -217,11 +219,49 @@ use_ctx(const struct dev_ctx *c)
    dev = c->d; queue = c->q; pool = c->p; fence = c->f;
 }
 
-struct pass_objs { struct img at; VkImageView view; VkRenderPass rp; VkFramebuffer fb; struct buf b; };
+struct pass_objs {
+   struct img at;
+   VkImageView view;
+   VkRenderPass rp, clear_rp;
+   VkFramebuffer fb;
+   struct buf b;
+};
+
+static int
+mk_zs_pass(struct pass_objs *o)
+{
+   const VkFormat format = VK_FORMAT_D24_UNORM_S8_UINT;
+   const VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+   TRY(mkimg(&o->at, format, W, ZS_H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_SAMPLE_COUNT_4_BIT));
+   VkImageViewCreateInfo v = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->at.i,
+                              .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                              .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}};
+   CHECK(CreateImageView(dev, &v, NULL, &o->view) == VK_SUCCESS, "combined D24S8 view");
+   VkAttachmentDescription ad = {.format = format, .samples = VK_SAMPLE_COUNT_4_BIT,
+                                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .stencilLoadOp = g_stencil_off ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                 .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .initialLayout = layout, .finalLayout = layout};
+   VkAttachmentReference ar = {0, layout};
+   VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .pDepthStencilAttachment = &ar};
+   VkRenderPassCreateInfo r = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+                               .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sp};
+   CHECK(CreateRenderPass(dev, &r, NULL, &o->rp) == VK_SUCCESS, "combined D24S8 LOAD pass");
+   ad.loadOp = ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   ad.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   CHECK(CreateRenderPass(dev, &r, NULL, &o->clear_rp) == VK_SUCCESS, "combined D24S8 clear pass");
+   VkFramebufferCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = o->rp,
+                                    .attachmentCount = 1, .pAttachments = &o->view, .width = W, .height = ZS_H, .layers = 1};
+   CHECK(CreateFramebuffer(dev, &f, NULL, &o->fb) == VK_SUCCESS, "combined D24S8 framebuffer");
+   TRY(mkbuf(&o->b, 1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+   return 1;
+}
 
 static int
 mk_pass(struct pass_objs *o)
 {
+   if (g_interleave_zs)
+      return mk_zs_pass(o);
    TRY(mkimg(&o->at, VK_FORMAT_R8G8B8A8_UNORM, W, H,
              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
              VK_SAMPLE_COUNT_1_BIT));
@@ -252,6 +292,7 @@ static void
 rm_pass(struct pass_objs *o)
 {
    if (o->fb) DestroyFramebuffer(dev, o->fb, NULL);
+   if (o->clear_rp) DestroyRenderPass(dev, o->clear_rp, NULL);
    if (o->rp) DestroyRenderPass(dev, o->rp, NULL);
    if (o->view) DestroyImageView(dev, o->view, NULL);
    rmimg(&o->at);
@@ -266,13 +307,30 @@ rec_pass(struct pass_objs *o, const char *label, uint32_t fill)
    if (!cb)
       return NULL;
    fprintf(stderr, "interleave: setup %s\n", label);
-   VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-   layout_tr(cb, o->at.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-   VkClearColorValue colour = {.float32 = {0.25f, 0.5f, 0.75f, 1}};
-   CmdClearColorImage(cb, o->at.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
-   barrier_all(cb);
    VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = o->rp, .framebuffer = o->fb,
-                               .renderArea = {{0, 0}, {W, H}}};
+                               .renderArea = {{0, 0}, {W, g_interleave_zs ? ZS_H : H}}};
+   if (g_interleave_zs) {
+      VkClearValue z = {.depthStencil = {0.25f, 0x5a}};
+      VkRenderPassBeginInfo clear = rb;
+      clear.renderPass = o->clear_rp;
+      clear.clearValueCount = 1;
+      clear.pClearValues = &z;
+      CmdBeginRenderPass(cb, &clear, VK_SUBPASS_CONTENTS_INLINE);
+      CmdEndRenderPass(cb);
+      VkMemoryBarrier dep = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+      const VkPipelineStageFlags tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+      CmdPipelineBarrier(cb, tests, tests, 0, 1, &dep, 0, NULL, 0, NULL);
+   } else {
+      VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      layout_tr(cb, o->at.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+      VkClearColorValue colour = {.float32 = {0.25f, 0.5f, 0.75f, 1}};
+      CmdClearColorImage(cb, o->at.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
+      barrier_all(cb);
+   }
    fprintf(stderr, "interleave: record %s preload\n", label);
    CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
    CmdEndRenderPass(cb);
@@ -349,7 +407,7 @@ case_survivor(const struct dev_ctx *survivor, const struct dev_ctx *peer, char p
    TRY(submit_recorded(cb));
    rm_pass(&pass);
    fprintf(stderr, "interleave: done\n");
-   report("interleave", "pixels: fake backend");
+   report(g_interleave_zs ? "interleave_d24s8" : "interleave", "pixels: fake backend");
    return 1;
 }
 
@@ -1263,6 +1321,7 @@ main(int argc, char **argv)
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
       else if (!strcmp(argv[i], "--loop") && i + 1 < argc) g_loop = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--destroy-a-first")) destroy_a_first = true;
+      else if (!strcmp(argv[i], "--stencil-load-off")) g_stencil_off = true;
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
       else { fprintf(stderr, "usage: t_vk_meta --direct icd.so [--loop N] [--only case] [--destroy-a-first]\n"); return 2; }
    }
@@ -1307,7 +1366,24 @@ main(int argc, char **argv)
    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
    if (CreateDevice(pd, &di, NULL, &dev) != VK_SUCCESS) { printf("{\"fail\":\"CreateDevice\"}\n"); return 1; }
    /* Instance trampolines dispatch through the handle for the two-device case. */
-   const bool interleave = g_only && !strcmp(g_only, "interleave");
+   g_interleave_zs = g_only && !strcmp(g_only, "interleave_d24s8");
+   if (g_stencil_off && !g_interleave_zs) {
+      fprintf(stderr, "--stencil-load-off requires interleave_d24s8\n");
+      return 2;
+   }
+   if (g_interleave_zs) {
+      PFN_vkGetPhysicalDeviceImageFormatProperties GIFP =
+         (PFN_vkGetPhysicalDeviceImageFormatProperties)gipa(inst, "vkGetPhysicalDeviceImageFormatProperties");
+      VkImageFormatProperties f = {0};
+      if (!g_fake || !GIFP ||
+          GIFP(pd, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0, &f) != VK_SUCCESS ||
+          !(f.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+         fprintf(stderr, "interleave_d24s8 requires fake 4x D24S8 support\n");
+         return 1;
+      }
+   }
+   const bool interleave = g_interleave_zs || (g_only && !strcmp(g_only, "interleave"));
 #define LOAD(n) n = (PFN_vk##n)(interleave ? gipa(inst, "vk" #n) : GDPA(dev, "vk" #n)); \
    if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
    DEV_FNS(LOAD)

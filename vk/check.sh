@@ -292,7 +292,7 @@ ownership_preload=()
 if [ "$SAN" = 1 ]; then ownership_preload=(--ld-preload "$LD_PRELOAD"); fi
 for g in v10 v11 v13; do
    LD_PRELOAD= run "two-device ownership $g" 0 python3 "$V/tests/check_two_device_ownership.py" \
-      "$OUT/t_vk_meta" "$OUT/libvulkan_mali.so" "${ownership_preload[@]}" "$g"
+      "$OUT/t_vk_meta" "$OUT/libvulkan_mali.so" "${ownership_preload[@]}" --include-d24s8 "$g"
 done
 
 # M11: compute through the ICD (fake backend: compile, CS build and submit; results only on hardware).
