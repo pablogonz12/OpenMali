@@ -18,6 +18,7 @@
 set -euo pipefail
 export LC_ALL=C
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P"); MESA=$V/../third_party/mesa
+. "$P/pair-id.sh"
 out=$P/dist
 android_zip=
 while [ "${1:-}" = "-o" ] || [ "${1:-}" = "--bundle" ]; do
@@ -124,9 +125,7 @@ J
       cp "$w/libvulkan_panfrost.so" "$w/meta.json" "$w/icd.json" "$w/LICENSE" "$w/NOTICE-MESA.txt" "$w/VERSION" "$b/linux/"
       # Stock DroidDeck removes an installed non-Adreno pair on a tag match.
       # Keep different packages installed side by side, even on the same day.
-      pair_id=$(cd "$b" && sha256sum android/meta.json android/*.so \
-         linux/meta.json linux/libvulkan_panfrost.so | sha256sum)
-      pair_id=${pair_id:0:32}
+      pair_id=$(openmali_pair_id "$b")
       tag=PanVK-MaliOpen-$pair_id
       cat > "$b/manifest.json" <<J
 {"package":"PanVK-MaliOpen","version":"own ICD 0.1.0 ($var, $src_id, ${pair_id:0:8})","tag":"$tag","drivers":{"android":{"path":"android"},"linux":{"path":"linux"}}}

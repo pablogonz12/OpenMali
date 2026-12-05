@@ -8,6 +8,7 @@
 set -uo pipefail
 export LC_ALL=C
 P=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$P")
+. "$P/pair-id.sh"
 [ $# -ge 1 ] || { echo "usage: verify-zip.sh <zip> [--t-icd path]"; exit 2; }
 zip=$(realpath "$1"); shift
 ticd=$V/out/native/t_icd
@@ -26,6 +27,9 @@ if [ -f manifest.json ]; then
       .drivers.android.path == "android" and .drivers.linux.path == "linux"' manifest.json >/dev/null ||
       { bad "pair manifest"; exit "$fail"; }
    ok "pair manifest"
+   pair_tag=$(jq -er .tag manifest.json) && openmali_pair_tag_matches . "$pair_tag" ||
+      { bad "pair tag does not match package identity"; exit "$fail"; }
+   ok "pair tag matches package identity"
    jq -e '.libraryName == "libvulkan_panfrost.so" and
       (.kind != "linux-vulkan-icd" and .kind != "wayland-game-driver")' android/meta.json >/dev/null &&
       ok "Android metadata" || bad "Android metadata"

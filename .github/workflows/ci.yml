@@ -33,6 +33,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Synthetic release-pair identity (no device)
+        run: python3 -B vk/package/test_pair_id.py -v
       - name: private-lint
         run: tools/private-lint.sh
       - name: skill-lint
