@@ -33,3 +33,45 @@ receipt "$approved" "$digest" 0; printf 'commit %s\n' "$approved" >>"$rcpt"; rej
 receipt "$approved" "$digest" 0; printf 'sha256 %s\n' "$digest" >>"$rcpt"; reject_receipt duplicate-digest
 printf 'commit %s\nsha256 %s\n' "$approved" "$digest" >"$rcpt"; reject_receipt missing-clean
 echo "OK: exact clean source and digest required; staged bytes match only their own approved receipt"
+
+# Test the independent ref/worktree gate using only a disposable local repository.
+(
+   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+   fixture="$w/git-fixture"
+   git init --quiet --template="" --object-format=sha1 --initial-branch=fixture "$fixture"
+   git -C "$fixture" config user.name "OpenMali release fixture"
+   git -C "$fixture" config user.email "fixture@example.invalid"
+   mkdir "$fixture/vk"
+   printf '%s\n' 'first fixture revision' >"$fixture/README.md"
+   git -C "$fixture" add README.md
+   git -C "$fixture" commit --quiet --no-gpg-sign -m "first fixture revision"
+   prior=$(git -C "$fixture" rev-parse HEAD)
+   printf '%s\n' 'second fixture revision' >"$fixture/README.md"
+   git -C "$fixture" add README.md
+   git -C "$fixture" commit --quiet --no-gpg-sign -m "second fixture revision"
+   pinned=$(git -C "$fixture" rev-parse HEAD)
+
+   reject_snapshot() {
+      if openmali_release_snapshot_ok "$fixture/vk/.." "$2" 2>/dev/null; then
+         echo "unexpected Git snapshot accepted: $1" >&2
+         exit 1
+      fi
+   }
+
+   # This ref is just a fixture; there is no remote or network request.
+   reject_snapshot missing-origin-main "$pinned"
+   git -C "$fixture" update-ref refs/remotes/origin/main "$prior"
+   reject_snapshot stale-origin-main "$pinned"
+   git -C "$fixture" update-ref refs/remotes/origin/main "$pinned"
+   openmali_release_snapshot_ok "$fixture/vk/.." "$pinned"
+   reject_snapshot wrong-approved-head "$prior"
+
+   # README is deliberately outside vk/: release mode requires the whole tracked tree.
+   printf '%s\n' 'tracked edit outside vk' >"$fixture/README.md"
+   reject_snapshot unstaged-tracked-edit "$pinned"
+   git -C "$fixture" add README.md
+   git -C "$fixture" diff --quiet -- README.md # Confirm the next case is staged-only.
+   reject_snapshot staged-only-tracked-edit "$pinned"
+)
+echo "OK: release Git snapshot requires matched full refs and a clean tracked tree"
