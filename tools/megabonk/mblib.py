@@ -3,14 +3,14 @@
 """Helpers for tools/megabonk/run.sh (pure functions, unit-tested in test_megabonk.py).
 
   mblib.py evidence <file> [--allow-unknown]   classify driver evidence; print the DRIVER-EVIDENCE line; exit 0 only for kind=ours
-  mblib.py stats <pacing.json> <secs>   avg fps, 1% low, % frames <= 8.3 ms from `droiddeckctl pacing` output
+  mblib.py stats <pacing.json> <secs>   pacing diagnostics; estimates are not unique presented FPS
   mblib.py errors <log> [n]         first n DXVK/Vulkan device-creation error lines
 
 Evidence file = lines of `key=value` (driver_pref, debug_pref, vkBridge, driverName, icd, env=K=V) plus any raw guest/DXVK log
 text; "Found device: NAME (DRIVER VER)" lines from the DXVK log count as driverName evidence. Same classification as MediaDeck's
 scripts/quick/driverinfo.py: ours | bridge | panvk | unknown | conflict. Only `ours` may report fps.
 """
-import json, re, sys
+import json, math, re, sys
 
 ERR_RE = re.compile(r"(err:|error:|vkCreateDevice|VK_ERROR_|DXVK_MISSING|Failed to create|not supported|missing (required )?feature|"
                     r"Required feature|geometryShader|shaderCullDistance|robustBufferAccess|DEVICE_LOST|Segmentation fault|SIGSEGV)", re.I)
@@ -108,21 +108,44 @@ def cmd_evidence(path, allow_unknown=False):
     return 0
 
 
+def finite_nonnegative(value):
+    # JSON booleans and numeric strings are not reported metric fields.
+    if type(value) not in (int, float):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def stats(pacing, secs):
+    if pacing.get("ok") is False:
+        return None
+    reported = finite_nonnegative(pacing.get("fpsOnScreen"))
     h = {int(k): int(v) for k, v in (pacing.get("presentToPresentMs") or {}).items()}
     n = sum(h.values())
-    if not n:
+    if not n and not reported:
         return None
-    frames = pacing.get("frames") or n
-    acc, p99 = 0, max(h)
+    frames = pacing.get("frames")
+    has_frames = type(frames) is int and frames > 0
+    count, basis = (frames, "reported frame counter") if has_frames else (n, "histogram interval count")
+    count_for_rate = finite_nonnegative(count)
+    requested = finite_nonnegative(secs)
+    requested_estimate = count_for_rate / requested if count_for_rate and requested else None
+    requested_estimate = finite_nonnegative(requested_estimate)
+    acc, p99 = 0, None
     for ms in sorted(h):                      # 99th percentile interval (1 ms bins from SurfaceFlinger's histogram)
         acc += h[ms]
-        if acc >= 0.99 * n:
+        if n and acc >= 0.99 * n:
             p99 = ms
             break
-    fast = sum(c for ms, c in h.items() if ms <= 8)     # bin resolution is 1 ms: "<= 8.3 ms" = bins 0..8
-    return {"frames": frames, "secs": secs, "avg_fps": frames / secs, "low1_fps": 1000.0 / max(p99, 1), "p99_ms": p99,
-            "pct_le_8_3ms": 100.0 * fast / n}
+    fast = sum(c for ms, c in h.items() if ms <= 8)
+    return {"layer_fps_reported": reported, "requested_s": requested,
+            "diagnostic_count": count, "diagnostic_count_basis": basis,
+            "requested_fps_estimate": requested_estimate, "p99_ms": p99,
+            "low1_fps": 1000.0 / max(p99, 1) if p99 is not None else None,
+            "pct_le_8_3ms": 100.0 * fast / n if n else None}
 
 
 def cmd_stats(path, secs):
@@ -130,8 +153,16 @@ def cmd_stats(path, secs):
     if not s:
         print("NO-FRAMES: pacing recorded no frames of the game layer")
         return 4
-    print(f"avg fps {s['avg_fps']:.1f} ({s['frames']} frames / {s['secs']:.0f} s) | 1% low {s['low1_fps']:.1f} fps (p99 interval {s['p99_ms']} ms) | "
-          f"frames <= 8.3 ms {s['pct_le_8_3ms']:.1f} % (1 ms bins: <= 8 ms)")
+    print("Unique presented FPS: not measured")
+    if s["layer_fps_reported"] is not None:
+        print(f"Collector-reported layer cadence: {s['layer_fps_reported']:.1f} fps")
+    if s["requested_fps_estimate"] is not None:
+        print(f"Unverified requested-window estimate: {s['requested_fps_estimate']:.1f} fps "
+              f"({s['diagnostic_count']} {s['diagnostic_count_basis']} / {s['requested_s']:g} requested s)")
+    if s["p99_ms"] is not None:
+        print(f"Layer interval histogram: 1% low estimate {s['low1_fps']:.1f} fps "
+              f"(p99 interval {s['p99_ms']} ms) | "
+              f"intervals <= 8 ms {s['pct_le_8_3ms']:.1f} % (1 ms bins)")
     return 0
 
 
