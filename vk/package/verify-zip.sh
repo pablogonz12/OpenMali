@@ -21,7 +21,9 @@ scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 unzip -q "$zip" -d "$scratch" || { echo "FAIL  unzip"; exit 1; }
 cd "$scratch" || exit 1   # scratch dir is ours; nothing in it is executed except via explicit paths below
 
+scope=flat
 if [ -f manifest.json ]; then
+   scope=pair
    jq -e '(.tag | type == "string" and length <= 64 and test("^PanVK-MaliOpen-[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")) and
       .package == "PanVK-MaliOpen" and (.version | type == "string" and length > 0) and
       .drivers.android.path == "android" and .drivers.linux.path == "linux"' manifest.json >/dev/null ||
@@ -54,8 +56,6 @@ if [ -f manifest.json ]; then
    sha256sum manifest.json android/* linux/* | cmp -s - SHA256SUMS &&
       ok "pair SHA256SUMS" || bad "pair SHA256SUMS"
    cd linux || exit 1
-   jq -e '.variant == "a64-glibc-wsi" and .arch == "aarch64" and .testOnly == false and .libc == "glibc"' meta.json >/dev/null ||
-      { bad "release pair requires the a64-glibc-wsi Linux variant"; exit "$fail"; }
 else
    sha256sum -c --quiet SHA256SUMS 2>/dev/null && ok "SHA256SUMS" || bad "SHA256SUMS"
 fi
@@ -64,18 +64,28 @@ for f in meta.json libvulkan_panfrost.so icd.json LICENSE NOTICE-MESA.txt VERSIO
    [ -f "$f" ] && ok "has $f" || bad "missing $f"
 done
 
-kind=$(jq -r .kind meta.json 2>/dev/null); lib=$(jq -r .libraryName meta.json 2>/dev/null)
-[ "$kind" = linux-vulkan-icd ] && ok "meta kind=$kind" || bad "meta kind=$kind"
-[ "$lib" = libvulkan_panfrost.so ] && [ -f "$lib" ] && ok "meta libraryName=$lib present" || bad "libraryName=$lib"
+lib=libvulkan_panfrost.so
+elf=$(readelf -W -h "$lib" 2>/dev/null) || { bad "cannot read packaged Linux ELF"; exit 1; }
+grep -Eq 'Class:[[:space:]]+ELF64$' <<<"$elf" &&
+   grep -Eq 'Data:.*little endian$' <<<"$elf" &&
+   grep -Eq 'Type:[[:space:]]+DYN([[:space:]]|$)' <<<"$elf" ||
+   { bad "packaged Linux ELF must be 64-bit, little-endian and shared"; exit 1; }
+mach=$(awk -F: '/Machine/{sub(/^ +/,"",$2);print $2}' <<<"$elf")
+case $mach in
+   "Advanced Micro Devices X86-64") machine=x86_64 ;;
+   AArch64) machine=aarch64 ;;
+   *) bad "unsupported packaged Linux ELF machine: $mach"; exit 1 ;;
+esac
+pkg=$(jq -ers -L "$P" --arg scope "$scope" --arg machine "$machine" '
+   include "linux-package-schema";
+   openmali_linux_package($scope; $machine) | [.variant, (.testOnly | tostring)] | @tsv
+' meta.json) || { bad "Linux variant/architecture/testOnly metadata"; exit 1; }
+IFS=$'\t' read -r variant testonly <<<"$pkg"
+ok "Linux $variant, machine $machine, testOnly $testonly"
 jq -e '.name and .driverVersion and .minGlibc' meta.json >/dev/null && ok "meta name/driverVersion/minGlibc" || bad "meta fields"
 jq -r '.ICD.library_path' icd.json | grep -q '^\./libvulkan_panfrost.so$' && ok "icd.json relative library_path" || bad "icd.json library_path"
 
-testonly=$(jq -r .testOnly meta.json)
-arch=$(jq -r .arch meta.json)
-mach=$(readelf -h "$lib" | awk -F: '/Machine/{gsub(/^ +/,"",$2);print $2}')
-echo "# machine: $mach  arch(meta): $arch  testOnly: $testonly"
 if [ "$testonly" = false ]; then
-   case $mach in AArch64*) ok "aarch64 ELF (importer isAarch64Elf)";; *) bad "not AArch64: $mach";; esac
    grep -aq 'libc.so.6' "$lib" && ok "contains libc.so.6 (importer isGlibc)" || bad "no libc.so.6 string"
 fi
 # WSI: ANGLE's VerifyExtensionsPresent needs VK_EXT_headless_surface (with the headless platform's vkCreateHeadlessSurfaceEXT compiled in)
@@ -90,7 +100,6 @@ echo "# NEEDED: $(readelf -d "$lib" | grep -o 'Shared library: \[[^]]*\]' | sed 
 echo "# highest GLIBC: $(readelf -V "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)  (meta minGlibc: $(jq -r .minGlibc meta.json))"
 # WSI variant: the X11 surface names are what Steam's CEF/ANGLE client asks for through the loader (VK_KHR_xlib/xcb_surface). A Wayland-only
 # library in that slot is the failure this check exists for, so a wsi zip must carry both names and the libxcb NEEDED entry.
-variant=$(jq -r .variant meta.json)
 case $variant in
    *-wsi)
       for n in VK_KHR_surface VK_KHR_xcb_surface VK_KHR_xlib_surface VK_KHR_wayland_surface; do
@@ -104,7 +113,8 @@ case $variant in
       ;;
 esac
 
-if [ "$testonly" = true ] && [ "$mach" = "Advanced Micro Devices X86-64" -o "$arch" = x86_64 ]; then
+if [ "$testonly" = true ]; then
+   [ "$fail" -eq 0 ] || { echo "FAILED: not loading an unverified native package"; exit "$fail"; }
    [ -x "$ticd" ] || { bad "t_icd not found at $ticd (run ../build.sh)"; exit 1; }
    env_base="VK_DRIVER_FILES=$scratch/icd.json VK_ICD_FILENAMES=$scratch/icd.json VK_LOADER_LAYERS_DISABLE=~all~ MALI_BACKEND=fake"
    for g in "v11 Mali-G615" "v13 Mali-G925"; do
