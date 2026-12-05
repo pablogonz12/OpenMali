@@ -80,7 +80,9 @@ arguments, full successful benchmark results and failure notes. The checkout com
 it does not assert which commit produced a supplied binary. `--summarize` still accepts old receipts, shows
 actual render dimensions and completion state, and warns about missing provenance or differing benchmark,
 device and workload settings before comparing runs. Driver hashes and environment changes remain visible
-for intentional A/B comparisons.
+for intentional A/B comparisons. Each row shows the requested presentation mode and the mode actually
+selected by mdbench. A `mailbox` variant can fall back to FIFO, so do not treat its name as an observed mode.
+Headless rows show `none(headless)`; older receipts without a recorded mode show `unknown`.
 Test: `python3 -I tools/test_frametime.py`.
 
 Benchmark regression checks (no phone): `bash bench/mdbench/tests/check.sh` covers render-pass selection,
