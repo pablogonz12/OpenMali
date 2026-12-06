@@ -50,6 +50,10 @@ jobs:
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
         run: python3 tools/progress.py --check
+      - name: Steam menu receipt comparability (synthetic, no device)
+        run: |
+          python3 -B tools/farm/test_menu_evidence.py -v
+          python3 -B tools/farm/test_farm.py MenuUnit.test_aggregate_medians_validity_and_since
 
   # Job B: build the ICD for the host against a pinned Mesa and run vk/check.sh on the fake backend.
   # Covered: the whole vk/check.sh (loader and direct dlopen on fake v11/v13, caps, queue, fault injection, resources,
@@ -124,6 +128,8 @@ jobs:
 
       - name: Offscreen 4x D24S8 LOAD reference (lavapipe software, no device)
         run: bash vk/tests/check-d24s8-lavapipe.sh
+      - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)
+        run: bash vk/tests/check-color-partial-lavapipe.sh
 
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
@@ -136,6 +142,9 @@ jobs:
 
       - name: Benchmark window provenance (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_window.py
+
+      - name: Megabonk advisory pacing receipts (mocked, no device)
+        run: timeout -k 5s 45s python3 -I -B tools/megabonk/test_megabonk.py Stats
 
       # Mesa tree (sources + build tree, about 0.4 GB) is cached. Only main writes the cache; PRs restore it read-only.
       - name: Restore Mesa cache
