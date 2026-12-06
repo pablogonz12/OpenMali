@@ -123,6 +123,8 @@ jobs:
 
       - name: Offscreen 4x D24S8 LOAD reference (lavapipe software, no device)
         run: bash vk/tests/check-d24s8-lavapipe.sh
+      - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)
+        run: bash vk/tests/check-color-partial-lavapipe.sh
 
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
