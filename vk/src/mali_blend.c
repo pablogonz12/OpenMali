@@ -90,7 +90,11 @@ mali_blend_eq(const struct mali_blend_eq_in *fx, uint32_t *eq, unsigned *cm)
       *cm = 0;
       return 0;
    }
-   if (!bfn_of(fx->op_c, fx->src_c, fx->dst_c, &c) || !bfn_of(fx->op_a, fx->src_a, fx->dst_a, &a))
+   /* VK_BLEND_FACTOR_SRC_ALPHA_SATURATE (14) is (f, f, f, 1).
+    * Only the alpha equation can use ONE without a blend shader. */
+   unsigned sa = fx->src_a == 14 ? 1 : fx->src_a;
+   unsigned da = fx->dst_a == 14 ? 1 : fx->dst_a;
+   if (!bfn_of(fx->op_c, fx->src_c, fx->dst_c, &c) || !bfn_of(fx->op_a, sa, da, &a))
       return -1;
    uint32_t ec = c.a | (c.na << 3) | (c.b << 4) | (c.nb << 7) | (c.c << 8) | (c.ic << 11);
    uint32_t ea = a.a | (a.na << 3) | (a.b << 4) | (a.nb << 7) | (a.c << 8) | (a.ic << 11);
