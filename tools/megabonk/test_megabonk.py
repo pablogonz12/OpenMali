@@ -113,6 +113,34 @@ class Stats(unittest.TestCase):
         self.assertIsNone(s["requested_fps_estimate"])
         self.assertEqual(s["p99_ms"], 8)
 
+    def test_malformed_histogram_never_produces_derived_metrics(self):
+        for hist in ({"8": 2, "9": -1}, {"8": True}, {"8": "2"}, {"8": 2.0},
+                     {"08": 1, "8": 2}, {"-8": 2}, {"8": 2**63}):
+            with self.subTest(hist=hist):
+                pacing = {"ok": True, "frames": 3600, "presentToPresentMs": hist}
+                self.assertIsNone(mblib.stats(pacing, 30))
+                s = mblib.stats({**pacing, "fpsOnScreen": 58.2}, 30)
+                self.assertEqual(s["layer_fps_reported"], 58.2)
+                self.assertIs(s["histogram_rejected"], True)
+                for key in ("diagnostic_count", "diagnostic_count_basis", "requested_fps_estimate",
+                            "p99_ms", "low1_fps", "pct_le_8_3ms"):
+                    self.assertIsNone(s[key])
+
+    def test_cli_rejected_histogram_retains_advisory_cadence_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            pacing = os.path.join(d, "pacing.json")
+            with open(pacing, "w") as f:
+                json.dump({"ok": True, "fpsOnScreen": 58.2, "frames": 3600,
+                           "presentToPresentMs": {"8": 2, "9": -1}}, f)
+            result = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "mblib.py"),
+                                     "stats", pacing, "30"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unique presented FPS: not measured", result.stdout)
+        self.assertIn("Collector-reported layer cadence: 58.2 fps", result.stdout)
+        self.assertIn("Layer interval histogram rejected; no derived pacing metrics", result.stdout)
+        self.assertNotIn("Unverified requested-window estimate", result.stdout)
+        self.assertNotIn("1% low", result.stdout)
+
     def test_no_frames(self):
         self.assertIsNone(mblib.stats({"presentToPresentMs": {}}, 60))
 

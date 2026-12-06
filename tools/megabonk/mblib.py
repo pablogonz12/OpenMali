@@ -119,17 +119,41 @@ def finite_nonnegative(value):
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def interval_histogram(raw):
+    """Reject the entire histogram rather than converting or dropping invalid buckets."""
+    if type(raw) is not dict:
+        return None
+    h = {}
+    total = 0
+    for key, count in raw.items():
+        if (type(key) is not str or not re.fullmatch(r"0|[1-9][0-9]{0,9}", key)
+                or int(key) > 2**31 - 1 or type(count) is not int or count < 0):
+            return None
+        total += count
+        if total > 2**63 - 1:
+            return None
+        h[int(key)] = count
+    return h
+
+
 def stats(pacing, secs):
-    if pacing.get("ok") is False:
+    if type(pacing) is not dict or pacing.get("ok") is False:
         return None
     reported = finite_nonnegative(pacing.get("fpsOnScreen"))
-    h = {int(k): int(v) for k, v in (pacing.get("presentToPresentMs") or {}).items()}
+    h = interval_histogram(pacing.get("presentToPresentMs", {}))
+    histogram_rejected = h is None
+    if histogram_rejected:
+        h = {}
     n = sum(h.values())
     if not n and not reported:
         return None
     frames = pacing.get("frames")
     has_frames = type(frames) is int and frames > 0
-    count, basis = (frames, "reported frame counter") if has_frames else (n, "histogram interval count")
+    if histogram_rejected:
+        # Keep independent collector cadence, but no derived pacing from a rejected receipt.
+        count, basis = None, None
+    else:
+        count, basis = (frames, "reported frame counter") if has_frames else (n, "histogram interval count")
     count_for_rate = finite_nonnegative(count)
     requested = finite_nonnegative(secs)
     requested_estimate = count_for_rate / requested if count_for_rate and requested else None
@@ -141,11 +165,14 @@ def stats(pacing, secs):
             p99 = ms
             break
     fast = sum(c for ms, c in h.items() if ms <= 8)
-    return {"layer_fps_reported": reported, "requested_s": requested,
-            "diagnostic_count": count, "diagnostic_count_basis": basis,
-            "requested_fps_estimate": requested_estimate, "p99_ms": p99,
-            "low1_fps": 1000.0 / max(p99, 1) if p99 is not None else None,
-            "pct_le_8_3ms": 100.0 * fast / n if n else None}
+    result = {"layer_fps_reported": reported, "requested_s": requested,
+              "diagnostic_count": count, "diagnostic_count_basis": basis,
+              "requested_fps_estimate": requested_estimate, "p99_ms": p99,
+              "low1_fps": 1000.0 / max(p99, 1) if p99 is not None else None,
+              "pct_le_8_3ms": 100.0 * fast / n if n else None}
+    if histogram_rejected:
+        result["histogram_rejected"] = True
+    return result
 
 
 def cmd_stats(path, secs):
@@ -159,6 +186,8 @@ def cmd_stats(path, secs):
     if s["requested_fps_estimate"] is not None:
         print(f"Unverified requested-window estimate: {s['requested_fps_estimate']:.1f} fps "
               f"({s['diagnostic_count']} {s['diagnostic_count_basis']} / {s['requested_s']:g} requested s)")
+    if s.get("histogram_rejected"):
+        print("Layer interval histogram rejected; no derived pacing metrics")
     if s["p99_ms"] is not None:
         print(f"Layer interval histogram: 1% low estimate {s['low1_fps']:.1f} fps "
               f"(p99 interval {s['p99_ms']} ms) | "
