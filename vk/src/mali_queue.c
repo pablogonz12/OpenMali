@@ -11,11 +11,19 @@
 #include <stdatomic.h>
 #include <sys/random.h>
 #include <time.h>
+#include <unistd.h>
 static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static double prof_acc[6]; static unsigned prof_n;
 static pthread_once_t queue_prof_once = PTHREAD_ONCE_INIT;
 static bool queue_prof;
-static void queue_prof_init(void) { queue_prof = getenv("MALI_PROF") != NULL; }
+static pid_t queue_prof_owner;
+static void
+queue_prof_init(void)
+{
+   queue_prof = getenv("MALI_PROF") != NULL;
+   if (queue_prof)
+      queue_prof_owner = getpid();
+}
 
 /* Process-wide, rather than thread-local: different submit threads belong to
  * one process and must contribute to the same pixel budget. */
@@ -34,7 +42,6 @@ static struct {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "kbase_cs.h"
 #include "kbase_draw.h"
@@ -64,7 +71,10 @@ static void
 wait_prof_print(const struct mali_wait_prof *sum, unsigned calls)
 {
    static _Thread_local uint64_t ordinal;
-   if (!ordinal) {
+   /* A fork without exec can inherit both the source and TLS totals, even
+    * before a first sample. Never attribute those totals to either process. */
+   const bool owns_totals = getpid() == queue_prof_owner;
+   if (owns_totals && !ordinal) {
       pthread_once(&wait_prof_source_once, wait_prof_source_init);
       ordinal = atomic_fetch_add_explicit(&wait_prof_next_thread, 1, memory_order_relaxed) + 1;
    }
@@ -74,7 +84,8 @@ wait_prof_print(const struct mali_wait_prof *sum, unsigned calls)
    fprintf(stderr, "PROF/submit_wait calls=%u kbase_fence_wait=%.2f kb_fence_wait=%.2f kb_ms=%.3f memsync_ms=%.3f wait_lock_ms=%.3f src=%016" PRIx64 ":%" PRIu64 " mono_ns=%" PRIu64 "\n",
            calls, (double)sum->fence_calls / calls, (double)sum->kb_calls / calls,
            (double)sum->kb_ns / calls / 1e6, (double)sum->sync_ns / calls / 1e6,
-           (double)sum->wait_lock_ns / calls / 1e6, wait_prof_source_nonce, ordinal, mono_ns);
+           (double)sum->wait_lock_ns / calls / 1e6,
+           owns_totals ? wait_prof_source_nonce : 0, owns_totals ? ordinal : 0, mono_ns);
 }
 /* ---- M9: frame resources ---- */
 #define MALI_MAX_INFLIGHT 3u
