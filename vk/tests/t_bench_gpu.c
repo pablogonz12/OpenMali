@@ -292,7 +292,7 @@ make_target(Target *t)
 }
 
 static VkPipeline
-make_pipeline(VkRenderPass rp)
+make_pipeline(VkRenderPass rp, VkPipelineLayout *layout)
 {
    VkShaderModule vs = load_spv("bench_gpu.vert.spv");
    VkShaderModule fs = load_spv("bench_gpu.frag.spv");
@@ -323,8 +323,7 @@ make_pipeline(VkRenderPass rp)
    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                              .attachmentCount = 1, .pAttachments = &cba};
    VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-   VkPipelineLayout layout = VK_NULL_HANDLE;
-   VkResult r = CreatePipelineLayout(dev, &lci, NULL, &layout);
+   VkResult r = CreatePipelineLayout(dev, &lci, NULL, layout);
    if (r != VK_SUCCESS)
       die("vkCreatePipelineLayout", r);
    VkGraphicsPipelineCreateInfo gci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -335,7 +334,7 @@ make_pipeline(VkRenderPass rp)
                                        .pRasterizationState = &rs,
                                        .pMultisampleState = &ms,
                                        .pColorBlendState = &cb,
-                                       .layout = layout,
+                                       .layout = *layout,
                                        .renderPass = rp,
                                        .subpass = 0};
    VkPipeline pipe = VK_NULL_HANDLE;
@@ -344,8 +343,15 @@ make_pipeline(VkRenderPass rp)
       die("vkCreateGraphicsPipelines", r);
    DestroyShaderModule(dev, vs, NULL);
    DestroyShaderModule(dev, fs, NULL);
-   DestroyPipelineLayout(dev, layout, NULL);
    return pipe;
+}
+
+static void
+destroy_pipeline_and_layout(VkPipeline pipe, VkPipelineLayout layout)
+{
+   DestroyPipeline(dev, pipe, NULL);
+   /* Keep the layout alive for Vulkan devices without the maintenance4 lifetime guarantee. */
+   DestroyPipelineLayout(dev, layout, NULL);
 }
 
 static void
@@ -494,7 +500,8 @@ main(int argc, char **argv)
 
    Target t = {0};
    make_target(&t);
-   VkPipeline pipe = make_pipeline(t.rp);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipe = make_pipeline(t.rp, &layout);
 
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -593,7 +600,7 @@ main(int argc, char **argv)
    for (int i = 0; i < 2; i++)
       DestroyFence(dev, slots[i].fence, NULL);
    DestroyCommandPool(dev, pool, NULL);
-   DestroyPipeline(dev, pipe, NULL);
+   destroy_pipeline_and_layout(pipe, layout);
    DestroyFramebuffer(dev, t.fb, NULL);
    DestroyRenderPass(dev, t.rp, NULL);
    DestroyImageView(dev, t.color_view, NULL);
