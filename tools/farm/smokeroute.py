@@ -44,28 +44,44 @@ def selected_evidence_problem(only, route, records):
                    and type(r.get("pass_lines")) is int and r["pass_lines"] > 0)
         return f"only {done} of {len(tokens)} requested case completions" if done < len(tokens) else ""
 
-    # shellroute emits tagged logs before each invocation status. Match a single exact selector per
-    # status boundary. An earlier invocation or duplicate unrelated selector may not satisfy it.
+    done = Counter()
+    for (_, case), count in shell_smoke_completions(records).items():
+        if case:
+            done[case] += count
+    missing = wanted - done
+    return "missing terminal completion for " + ", ".join(sorted(missing.elements())) if missing else ""
+
+
+def shell_smoke_completions(records):
+    # shellroute emits tagged logs before each invocation status. Match a single exact route tag per
+    # status boundary. An untagged suite invocation is distinct from a selected companion invocation.
     pending, done = {}, Counter()
     for r in records:
         if "rc" in r:
-            case_logs = [(c, line) for (n, c), line in pending.items() if n == r.get("test")]
-            if len(case_logs) == 1:
+            binary = r.get("test")
+            case_logs = [(c, line) for (n, c), line in pending.items() if n == binary]
+            if len(case_logs) == 1 and r.get("rc") == 0:
                 case, line = case_logs[0]
                 try:
                     final = json.loads(line)
                 except (TypeError, ValueError):
                     final = None
                 if isinstance(final, dict) and set(final) == {"pass"} and final["pass"] is True:
-                    done[case] += 1
+                    done[binary, case] += 1
             pending.clear()
         elif isinstance(r.get("log"), str) and isinstance(r.get("line"), str) and r["line"].strip():
             binary, sep, case = r["log"].partition(":")
-            if sep and case and binary in SMOKE_BINARIES:
+            if binary in SMOKE_BINARIES and (not sep or case):
                 pending[binary, case] = r["line"]
-    missing = wanted - done
-    return "missing terminal completion for " + ", ".join(sorted(missing.elements())) if missing else ""
+    return done
 
+
+def full_shell_draw_evidence_problem(records):
+    """Both the ordinary draw suite and shell-specific explicit stress companion must have run."""
+    done = shell_smoke_completions(records)
+    needs = (("", "ordinary draw suite"), ("many_draws", "many_draws"))
+    missing = [label for case, label in needs if not done["t_vk_draw", case]]
+    return "missing terminal completion for " + ", ".join(missing) if missing else ""
 
 def header(route, serial, sha, reason="", skipped=SKIPPED):
     """first line of the kept job log: which route produced the results, on which phone, with which driver build"""

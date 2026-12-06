@@ -909,11 +909,16 @@ class Farm:
             return {"verdict": "error", "counts": counts, "new_failures": failed, "newly_passing": [],
                     "notes": "incomplete smoke evidence: " + (", ".join(missing) if missing else "no test records")}
         ok = rc == 0 and summ.get("ok") is True and not failed
-        if ok and job.get("only"):
-            problem = smokeroute.selected_evidence_problem(job["only"], route, recs)
+        if ok:
+            problem, scope = "", "selected smoke"
+            if job.get("only"):
+                problem = smokeroute.selected_evidence_problem(job["only"], route, recs)
+            elif route != "guest":
+                scope = "full shell smoke"
+                problem = smokeroute.full_shell_draw_evidence_problem(recs)
             if problem:
                 return {"verdict": "error", "counts": counts, "new_failures": [], "newly_passing": [],
-                        "notes": "incomplete selected smoke evidence: " + problem}
+                        "notes": f"incomplete {scope} evidence: {problem}"}
         note = "" if route == "guest" else f"route={route}" + (f" ({why})" if why else "") + (" skipped: " + "; ".join(smokeroute.SKIPPED) if route == "shell-fallback" else "")
         if ok and route == "guest" and job.get("only"):
             # Preserve the diagnostic pass; it is not proof of the identity of each selected case.
