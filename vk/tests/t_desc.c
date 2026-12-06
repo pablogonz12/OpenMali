@@ -388,6 +388,91 @@ test_write_copy(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+/* A tightly packed template entry is an ordinary descriptor array. Check it
+ * against one ordinary write across consecutive bindings, then repeat with a
+ * padded and a zero user stride. Whole-set comparisons include untouched slots
+ * and the separate dynamic-buffer table. Inline blocks have their own test. */
+static void
+test_template_arrays(unsigned arch)
+{
+   printf("template arrays and stride controls, v%u\n", arch);
+   for (VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLER; type <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; type++) {
+      const bool image = type <= VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+      const bool texel = type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+      const size_t elem_size = image ? sizeof(VkDescriptorImageInfo) : texel ? sizeof(VkBufferView) : sizeof(VkDescriptorBufferInfo);
+      const VkShaderStageFlags stages = type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_ALL;
+      VkDescriptorSetLayoutBinding bindings[] = {
+         { .binding = 0, .descriptorType = type, .descriptorCount = 2, .stageFlags = stages },
+         { .binding = 1, .descriptorType = type, .descriptorCount = 3, .stageFlags = stages },
+         { .binding = 2, .descriptorType = type, .descriptorCount = 4, .stageFlags = stages },
+      };
+      struct mali_dsl *l = mk_layout(arch, 3, bindings);
+      if (!l) continue;
+      VkDescriptorPool pool = mk_pool(arch, 2, type, 32, 0);
+      VkDescriptorSet handles[2] = {0};
+      if (alloc_n(pool, 2, l, handles) != VK_SUCCESS) {
+         CHECK(false, "template array sets, type %u", type);
+         mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+         vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+         continue;
+      }
+      struct mali_dset *s = mali_dset_from_handle(handles[0]), *ref = mali_dset_from_handle(handles[1]);
+      struct vk_descriptor_update_template *tp = calloc(1, sizeof *tp + sizeof(struct vk_descriptor_template_entry));
+      if (!tp) {
+         CHECK(false, "template array allocation");
+         mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+         vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+         continue;
+      }
+      tp->entry_count = 1;
+      struct fview views[6];
+      for (unsigned i = 0; i < 6; i++) views[i] = (struct fview){ 4 + i, 8 + i, 0x1000ull * (i + 1) };
+      const uint32_t counts[] = { 0, 1, 6 };
+      const size_t strides[] = { elem_size, elem_size + 16, 0 };
+      for (unsigned mode = 0; mode < 3; mode++) for (unsigned n = 0; n < 3; n++) {
+         const uint32_t count = counts[n];
+         const size_t stride = strides[mode], offset = 24;
+         union { uint64_t align; uint8_t bytes[512]; } input;
+         union { VkDescriptorImageInfo ii[6]; VkDescriptorBufferInfo bi[6]; VkBufferView bv[6]; } ordinary;
+         memset(&input, 0xa5, sizeof input);
+         memset(&ordinary, 0, sizeof ordinary);
+         for (unsigned i = 0; i < (stride ? 6u : 1u); i++) {
+            void *p = input.bytes + offset + i * stride;
+            if (image) {
+               VkDescriptorImageInfo v = { .sampler = (VkSampler)(uintptr_t)7,
+                  .imageView = i == 2 ? VK_NULL_HANDLE : (VkImageView)(uintptr_t)&views[i], .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+               memcpy(p, &v, sizeof v);
+            } else if (texel) {
+               VkBufferView v = i == 2 ? VK_NULL_HANDLE : (VkBufferView)(uintptr_t)(i + 1);
+               memcpy(p, &v, sizeof v);
+            } else {
+               VkDescriptorBufferInfo v = { .buffer = i == 2 ? VK_NULL_HANDLE : (VkBuffer)(uintptr_t)1,
+                  .offset = 64u * (i + 1), .range = i == 4 ? VK_WHOLE_SIZE : 32u * (i + 1) };
+               memcpy(p, &v, sizeof v);
+            }
+         }
+         for (unsigned i = 0; i < count; i++)
+            memcpy((uint8_t *)&ordinary + i * elem_size, input.bytes + offset + i * stride, elem_size);
+         if (s->bytes) { memset(s->cpu, 0x5a, s->bytes); memset(ref->cpu, 0x5a, ref->bytes); }
+         if (l->dyn_count) { memset(s->dyn, 0x5a, l->dyn_count * sizeof *s->dyn); memset(ref->dyn, 0x5a, l->dyn_count * sizeof *ref->dyn); }
+         VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0,
+            .dstArrayElement = 1, .descriptorCount = count, .descriptorType = type };
+         if (image) w.pImageInfo = ordinary.ii;
+         else if (texel) w.pTexelBufferView = ordinary.bv;
+         else w.pBufferInfo = ordinary.bi;
+         mali_dset_write(ref, &w);
+         tp->entries[0] = (struct vk_descriptor_template_entry){ type, 0, 1, count, offset, stride };
+         mali_dset_update_template(s, tp, input.bytes);
+         CHECK(!s->bytes || !memcmp(s->cpu, ref->cpu, s->bytes), "template descriptor bytes: type %u count %u stride %zu", type, count, stride);
+         CHECK(!l->dyn_count || !memcmp(s->dyn, ref->dyn, l->dyn_count * sizeof *s->dyn),
+               "template dynamic bytes: type %u count %u stride %zu", type, count, stride);
+      }
+      free(tp);
+      mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+      vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+   }
+}
+
 static void
 test_inline_template_imm(unsigned arch)
 {
@@ -662,6 +747,9 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
+   const unsigned template_arches[] = { 10, 11, 13 };
+   for (unsigned i = 0; i < sizeof template_arches / sizeof template_arches[0]; i++)
+      test_template_arrays(template_arches[i]);
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
       test_write_copy(a);
