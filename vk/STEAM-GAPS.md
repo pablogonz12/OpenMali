@@ -2,13 +2,20 @@
 
 # Steam-menu gap table (ours vs gamescope + Steam CEF/ANGLE + DXVK), 2026-11-18
 
-Goal: the Steam menu inside the MediaDeck guest on our driver (today only the Mali bridge does this). Source of truth for what we advertise:
+> **Historical snapshot (2026-11-18).** The bridge flags below describe that setup,
+> not current stock DroidDeck defaults. See the [Steam shelf measurements](../docs/steam-shelf-2026-11-30.md)
+> for later stock evidence and [#450](https://github.com/pablogonz12/OpenMali/issues/450)
+> for the open forced ANGLE Vulkan issue. Requesting Vulkan or seeing a Vulkan
+> renderer does not by itself establish hardware GPU compositing.
+
+Goal at the time: render the Steam menu inside the MediaDeck guest on our driver;
+only the Mali bridge had rendered it in that setup. Source of truth for what we advertise:
 `t_steam_caps` (this item list, gated by `STEAM_MISSING` in check.sh), `t_dxvk_caps`, `mali_physical_device.c`, `mali_instance.c`.
 Effort: S < 1 day, M 1-3 days, L > 3 days. "HW" = Mali can do it (PanVK is the oracle).
 
 ## What the session runs
 - gamescope (Wayland backend in the guest). It does not use a Vulkan swapchain for output; it creates its own device, imports client images, composites with compute shaders.
-- Steam CEF/ANGLE: `+Vulkan +VulkanFromANGLE +DefaultANGLEVulkan`. ANGLE needs Vulkan 1.1 and a graphics queue; extensions and features are optional and used when present.
+- Historical Steam CEF/ANGLE request: `+Vulkan +VulkanFromANGLE +DefaultANGLEVulkan`. ANGLE needs Vulkan 1.1 and a graphics queue; extensions and features are optional and used when present.
 - Steam X11 clients go through gamescope's WSI layer (`VkLayer_FROG_gamescope_wsi`), which forces `VK_KHR_wayland_surface`, `VK_KHR_xcb_surface` onto the instance and `VK_EXT_swapchain_maintenance1` onto the device, then uses the driver's own Wayland WSI (Mesa wsi_common).
 - DXVK is for games, not for the menu; its gaps stay in `DXVK-GAP.md`.
 
@@ -159,7 +166,7 @@ Caveat of (a): wsi_common's `sw` flag is global, so software mode also moves the
 
 **Tests** (smoke set, host, fake backend, `check.sh` `x11 wsi host v10/v13`): `t_vk_xcb` (xcb window, `VK_KHR_xcb_surface`, support/capabilities/formats/present modes, FIFO swapchain, 3 x acquire/clear/present, teardown) and `glxinfo -B` with zink on our ICD under `gamescope --backend headless` (its Xwayland has DRI3, Present, MIT-SHM; the host has no Xvfb): **OpenGL 2.1 via zink**, renderer `zink Vulkan 1.3(Mali-G610 MC6 (mali-own, fake backend))`, no `could not create swapchain`. Negative check: `MALI_WSI=dmabuf` fails in `CreateSwapchainKHR` (the fake backend's BO fds are not dma-bufs and X rejects them), so the test does depend on the software path. Pixels: only the hardware variant `tests/x11guest.sh` (`t_vk_xcb --pixels` reads the window back with `xcb_get_image`; the fake backend executes nothing). Skips by itself when the ICD has no `xcb_surface` (Mesa tree without x11), without gamescope, or in the bionic build (no libxcb).
 
-**The web helper (`+Vulkan` on the bridge) and the GL 3.0 blockers:** the web helper's arguments are `-cef-force-gpu -cef-use-gl=angle -cef-use-angle=vulkan` (`droiddeck-session`, with `BL_VKBRIDGE_CEF_VULKAN=0` by default): ANGLE **on Vulkan directly, not GL through zink**. So the zink GL 3.0 blockers (`EXT_transform_feedback`, `EXT_vertex_attribute_divisor`) do **not** apply to it; ANGLE emulates transform feedback with SSBOs and the instance divisor in its own translation (from memory, not verified here). What it does need on our driver is the surface/swapchain path (X11 through the layer to Wayland, or `xcb_surface` without the layer). The historical blockers applied to zink-GL clients: Steam's own GL (GLX, kopper) and Xwayland's glamor if one is ever present.
+**Historical bridge web-helper experiment and the GL 3.0 blockers:** the recorded `droiddeck-session` flags were `-cef-force-gpu -cef-use-gl=angle -cef-use-angle=vulkan`, with `BL_VKBRIDGE_CEF_VULKAN=0` recorded as that script's default. The Vulkan flags requested ANGLE **on Vulkan directly, not GL through zink**; they did not verify the selected renderer or compositor. On a verified direct ANGLE/Vulkan path, the zink GL 3.0 blockers (`EXT_transform_feedback`, `EXT_vertex_attribute_divisor`) would not apply. That path still needs a working surface and swapchain (X11 through the layer to Wayland, or `xcb_surface` without the layer). The historical blockers applied to zink-GL clients: Steam's own GL (GLX, kopper) and Xwayland's glamor if one is ever present.
 
 ## Round 7: VK_EXT/KHR_vertex_attribute_divisor (historical: written when it was not yet advertised; it is now advertised, including divisors greater than 1)
 Needed by zink for GL 3.3 / ES 3.0 (`ARB_instanced_arrays`). Divisors 0 and 1 already worked (stride-0 trick); > 1 was rejected in `mali_pipeline.c`.
