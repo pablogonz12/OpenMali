@@ -274,6 +274,7 @@ static void run_ref(const struct mali_bc_list *jl)
  * golden is independent of mesa_dec; replace the same block/shadow for A'. */
 static void t_bc1_rgb_endpoints(void)
 {
+   const int checks_before = g_checks, failures_before = g_fail;
    static const uint8_t blocks[][8] = {
       {0x00, 0xf8, 0x1f, 0x00, 0x54, 0x01, 0x10, 0x44}, /* A */
       {0x1f, 0x00, 0x00, 0xf8, 0x01, 0x54, 0x45, 0x11}, /* B: swap endpoints and codes */
@@ -326,6 +327,8 @@ static void t_bc1_rgb_endpoints(void)
             CHECK(changed == (arm == 2 ? 1u : 0u), "BC1 RGB endpoints %s: changed texels 0x%04x", names[arm], changed);
       }
    }
+   if (g_checks - checks_before == 8 && g_fail == failures_before)
+      puts("t_bc: BC1_RGB_ENDPOINTS_PASS checks=8 overwrite_mask=0x0001");
    mali_bc_list_free(&jobs);
    free(mem);
 }
