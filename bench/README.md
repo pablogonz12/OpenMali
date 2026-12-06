@@ -85,6 +85,12 @@ selected by mdbench. A `mailbox` variant can fall back to FIFO, so do not treat 
 Headless rows show `none(headless)`; older receipts without a recorded mode show `unknown`.
 Test: `python3 -I tools/test_frametime.py`.
 
+For an opt-in fixed-frame offscreen run, use `mdbench --wsi headless --frames N --completed-headless`.
+Its additional `completed_headless` object records completed frames, wall seconds and throughput.
+The clock starts after warmup work finishes and stops after the last measured submit completes,
+before final diagnostic readback. Existing `fps` and `measured_duration_s` remain submission-interval
+fields. The new object is absent for ordinary runs, time-limited runs, presentation, or auto-scale.
+
 Benchmark regression checks (no phone): `bash bench/mdbench/tests/check.sh` covers render-pass selection,
 particle-pipeline failure propagation, timestamp arithmetic and readback host visibility. It uses the pinned Mesa Vulkan headers by default;
 set `VULKAN_HEADERS` to another Vulkan-Headers `include` directory if needed. After building a native benchmark,

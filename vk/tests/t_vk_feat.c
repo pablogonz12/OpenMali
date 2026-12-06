@@ -352,6 +352,101 @@ near(const uint8_t *p, int r, int g, int b, int a, int tol)
    return abs(p[0] - r) <= tol && abs(p[1] - g) <= tol && abs(p[2] - b) <= tol && abs(p[3] - a) <= tol;
 }
 
+/* Record #375's repeated, partial color LOAD/STORE descriptor shape only.
+ * The fake backend does not execute the draws or prove pixel preservation. */
+static int
+test_partial_load_trace(int each_copy)
+{
+   const char *gpu = getenv("MALI_FAKE_GPU");
+   CHECK(g_fake && gpu && !strcmp(gpu, "v13") && strstr(g_props.deviceName, "fake backend"),
+         "partial LOAD trace requires fake v13; hardware runs are not part of this test");
+   struct tgt t;
+   if (!tgt_create(&t))
+      return 0;
+   VkPipelineLayout lay;
+   VkPipeline pipe;
+   if (!make_pipe(&t, "quad.vert.spv", "solid.frag.spv", VK_NULL_HANDLE, 16, &lay, &pipe))
+      return 0;
+   struct hbuf readback = {0};
+   if (!hbuf_create(&readback, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+      return 0;
+   VkAttachmentDescription ad = {.format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                 .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
+   VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              .colorAttachmentCount = 1, .pColorAttachments = &ref};
+   VkRenderPassCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                               .attachmentCount = 1, .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sub};
+   VkRenderPass load_rp;
+   CHECK(CreateRenderPass(dev, &ri, NULL, &load_rp) == VK_SUCCESS, "partial LOAD render pass");
+   /* The framebuffer and pipeline created for t.rp are compatible: same
+    * attachment format/sample count and subpass, only the load/layout differ. */
+   VkCommandBuffer cb = cb_begin(&t);
+   CHECK(cb, "initial clear command buffer");
+   begin_pass(cb, &t, pipe);
+   CmdEndRenderPass(cb);
+   if (!cb_submit(&t, cb))
+      return 0;
+   const VkViewport vp = {0, 0, W, H, 0.0f, 1.0f};
+   const float pc[4] = {1, 1, 0, 0};
+   VkImageMemoryBarrier img = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                               .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = t.img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   unsigned copies = 0;
+   for (unsigned i = 0; i < 16; ++i) {
+      cb = cb_begin(&t);
+      CHECK(cb, "partial LOAD command buffer %u", i);
+      /* Explicit dependency across each submit; both color and copy use GENERAL. */
+      img.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+      img.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &img);
+      const VkRect2D bounds = {{(int32_t)((i % 4) * 64 + 8), (int32_t)((i / 4) * 64 + 8)}, {16, 16}};
+      VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                  .renderPass = load_rp, .framebuffer = t.fb, .renderArea = bounds};
+      CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      CmdSetViewport(cb, 0, 1, &vp);
+      CmdSetScissor(cb, 0, 1, &bounds);
+      CmdPushConstants(cb, lay, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+      CmdDraw(cb, 6, 1, 0, 0);
+      CmdEndRenderPass(cb);
+      if (each_copy || i == 15) {
+         img.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+         img.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+         CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &img);
+         if (copies != 0) {
+            VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          .buffer = readback.b, .size = VK_WHOLE_SIZE};
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, 0, NULL, 1, &reuse, 0, NULL);
+         }
+         const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                         .imageExtent = {W, H, 1}};
+         CmdCopyImageToBuffer(cb, t.img, VK_IMAGE_LAYOUT_GENERAL, readback.b, 1, &copy);
+         ++copies;
+      }
+      if (!cb_submit(&t, cb))
+         return 0;
+   }
+   CHECK(copies == (each_copy ? 16u : 1u), "partial LOAD copy count");
+   printf("{\"test\":\"partial_load_trace\",\"load_passes\":16,\"copies_recorded\":%u,"
+          "\"skipped\":\"pixels: fake backend\",\"ok\":true}\n", copies);
+   UnmapMemory(dev, readback.m);
+   hbuf_destroy(&readback);
+   DestroyRenderPass(dev, load_rp, NULL);
+   DestroyPipeline(dev, pipe, NULL);
+   DestroyPipelineLayout(dev, lay, NULL);
+   tgt_destroy(&t);
+   return 1;
+}
+
 /* ---------------------------------------------------------------- imageless framebuffer + renderpass2 (zink 26.0.8 requires both extension names) */
 /* A clear-only pass built with vkCreateRenderPass2, an imageless framebuffer (attachment image info only) and the view supplied at
  * vkCmdBeginRenderPass2 through VkRenderPassAttachmentBeginInfo. The clear colour must land in the image (hardware only). */
@@ -4220,6 +4315,8 @@ main(int argc, char **argv)
    if (ok && CASE_ON("wide")) ok &= test_wide();
    if (ok && CASE_ON("linerast")) ok &= test_linerast();
    if (ok && g_only && CASE_ON("gs_limits")) ok &= test_gs_limits();
+   if (ok && g_only && CASE_ON("partial_load_trace_each")) ok &= test_partial_load_trace(1);
+   if (ok && g_only && CASE_ON("partial_load_trace_last")) ok &= test_partial_load_trace(0);
    if (ok && g_only && CASE_ON("tf_reject")) ok &= test_tf_reject();   /* explicit only: keeps the golden BO/address sequence */
    if (ok && g_only && CASE_ON("tf_record")) ok &= test_tf_record();
    if (ok && g_only && CASE_ON("tf_write")) ok &= test_tf_write();   /* stage 4: the data must land in the bound buffers */   /* stage 2: the commands record; the draw still refuses */
