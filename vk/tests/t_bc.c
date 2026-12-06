@@ -431,20 +431,37 @@ static void t_ref(void)
          mali_bc_list_free(&jl);
          free(im.mem);
       }
-      /* sub-region: blocks (1..3, 1..2) of level 1, layer 1 only; everything else must keep the 0xaa pattern */
+      /* Only the two target blocks of level 1, layer 1 may change. */
       {
          struct img im = mk_img(f, VK_IMAGE_TYPE_2D, (VkExtent3D){ 32, 24, 1 }, 2, 2, 300 + i);
          struct mali_bc_list jl = { 0 };
          struct mali_bc_layout *l = &im.lay;
-         /* level 1 is 16x12: region x 4..12, y 4..8 */
-         CHECK(mali_bc_plan_decode(&jl, l, (uint64_t)(uintptr_t)im.mem, 1, 1, 1, (VkOffset3D){ 4, 4, 0 }, (VkExtent3D){ 8, 4, 1 }) == 0, "%s region plan", l->fmt->name);
-         unsigned sh_before = count_pattern(&im, l->shadow.base, l->size);
+         const struct mali_bc_level *s1 = &l->shadow.lv[1];
+         const uint64_t o1 = l->shadow.base + l->shadow.array_stride + s1->off;
+         /* Use the requested rectangle, not the planner's pushed offsets, as
+          * the write allowlist. Level 1 is 16x12: x [4,12), y [4,8). */
+         const uint64_t row_bytes = 8u * l->fmt->shadow_bpt;
+         const uint64_t first_row = o1 + 4ull * s1->row + 4u * l->fmt->shadow_bpt;
+         uint8_t *before = NULL;
+         if (!row_bytes || s1->row < row_bytes || first_row > l->size ||
+             3ull * s1->row + row_bytes > l->size - first_row) {
+            CHECK(0, "%s invalid expected footprint", l->fmt->name);
+            goto done;
+         }
+         before = malloc(l->size);
+         if (!before) {
+            CHECK(0, "%s region snapshot allocation", l->fmt->name);
+            goto done;
+         }
+         memcpy(before, im.mem, l->size);
+         int plan = mali_bc_plan_decode(&jl, l, (uint64_t)(uintptr_t)im.mem, 1, 1, 1,
+                                        (VkOffset3D){ 4, 4, 0 }, (VkExtent3D){ 8, 4, 1 });
+         CHECK(plan == 0, "%s region plan", l->fmt->name);
+         if (plan) goto done;
          run_ref(&jl);
          unsigned bad = verify(&im, 4, 4, 12, 8, 1, 1, 1);
          CHECK(bad == 0, "%s region: %u mismatches", l->fmt->name, bad);
-         /* texels outside: layer 0, level 0, and the rest of level 1 of layer 1 are untouched */
-         const struct mali_bc_level *s1 = &l->shadow.lv[1];
-         uint64_t o1 = l->shadow.base + l->shadow.array_stride + s1->off;
+         /* Keep coordinate-specific diagnostics for the target subresource. */
          for (uint32_t y = 0; y < s1->h; y++)
             for (uint32_t x = 0; x < s1->w; x++) {
                if (x >= 4 && x < 12 && y >= 4 && y < 8) continue;
@@ -454,13 +471,23 @@ static void t_ref(void)
                CHECK(ok, "%s region leaked to (%u,%u)", l->fmt->name, x, y);
                if (!ok) goto done;
             }
-         /* exactly 2x1 blocks... = 8x4 texels * bpt bytes changed in shadow (a 0xaa texel byte in decoded data is possible: count with slack) */
-         {
-            unsigned after = count_pattern(&im, l->shadow.base, l->size);
-            unsigned expect_changed = 8 * 4 * l->fmt->shadow_bpt;
-            CHECK(sh_before - after <= expect_changed && sh_before - after + expect_changed / 4 + 8 >= expect_changed, "%s changed bytes %u (expected ~%u)", l->fmt->name, sh_before - after, expect_changed);
+         /* Compare every gap between the four allowed spans. This checks
+          * compressed data, other subresources, row padding, and allocation
+          * gaps too; a decoded 0xaa byte inside a span is not an error. */
+         uint64_t start = 0, changed = l->size;
+         for (unsigned row = 0; row <= 4; ++row) {
+            const uint64_t end = row < 4 ? first_row + (uint64_t)row * s1->row : l->size;
+            if (memcmp(before + start, im.mem + start, end - start)) {
+               while (start < end && before[start] == im.mem[start]) ++start;
+               changed = start;
+               break;
+            }
+            if (row < 4) start = end + row_bytes;
          }
+         CHECK(changed == l->size, "%s changed byte outside region at %llu",
+               l->fmt->name, (unsigned long long)changed);
       done:
+         free(before);
          mali_bc_list_free(&jl);
          free(im.mem);
       }
