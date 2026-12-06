@@ -2151,15 +2151,35 @@ class StaleLockUnit(unittest.TestCase):
             child.kill(); child.wait()
 
     def test_python_children_do_not_inherit_the_lock(self):
-        import farmlib as FL, tempfile, subprocess, fcntl
-        d = tempfile.mkdtemp()
-        lk = FL.PhoneLock({"alias": "y", "lock": "y"}); lk.path = d + "/l.lock"
-        self.assertTrue(lk.acquire())
-        r = subprocess.run(["ls", "/proc/self/fd"], capture_output=True, text=True)
-        self.assertFalse(any(os.path.realpath(f"/proc/self/fd/{x}") == lk.path for x in []))
-        p = subprocess.run(["sh", "-c", "ls -l /proc/self/fd"], capture_output=True, text=True).stdout
-        self.assertNotIn("l.lock", p)
-        lk.release()
+        import fcntl
+        with tempfile.TemporaryDirectory() as d:
+            lk = L.PhoneLock({"alias": "test", "lock": "test"})
+            lk.path = os.path.join(d, "phone.lock")
+            self.assertTrue(lk.acquire())
+            # Bypass subprocess' own descriptor hygiene to exercise the
+            # lock fd's close-on-exec flag. The child never runs ADB.
+            try:
+                with subprocess.Popen([sys.executable, "-I", "-B", "-c", "input()"],
+                                      stdin=subprocess.PIPE, close_fds=False) as child:
+                    try:
+                        with open(lk.path, "a") as contender:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            self.assertIsNone(child.poll())
+
+                            # Simulate the owner exiting: close its reference
+                            # without LOCK_UN, which would mask a leaked fd.
+                            lk.fd.close()
+                            lk.fd = None
+                            try:
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                self.fail("child kept the phone lock after its owner closed the fd")
+                            self.assertIsNone(child.poll())
+                    finally:
+                        child.communicate(b"\n", timeout=5)
+            finally:
+                lk.release()
 
 
 class PublishUnit(unittest.TestCase):
