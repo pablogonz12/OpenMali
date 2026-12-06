@@ -1241,7 +1241,7 @@ check_clear_words(int fmt, const float c[4], uint32_t w0, uint32_t w1, uint32_t 
    CHECK(w[0] == w0 && w[1] == w1 && w[2] == w2 && w[3] == w3, "clear words %s: %08x %08x %08x %08x want %08x %08x %08x %08x", what, w[0], w[1], w[2], w[3], w0, w1, w2, w3);
 }
 
-static void
+static bool
 test_clear_words(void)
 {
    const float one[4] = { 1.0f, 0.0f, 0.0f, 1.0f }, neg[4] = { -1.0f, 1.0f, 0.0f, 1.0f };
@@ -1274,9 +1274,11 @@ test_clear_words(void)
 
    /* Low sRGB red rounds from 0.001 * 12.92 * 255 to 3; linear alpha rounds to 0. */
    const float srgb_low[4] = { 0.001f, 0.0f, 1.0f, 0.001f };
+   int before_srgb = g_fail;
    check_clear_words(VK_FORMAT_R8G8B8A8_SRGB, srgb_low,
                      0x00ff0003, 0x00ff0003, 0x00ff0003, 0x00ff0003,
                      "RGBA8 sRGB low red and linear alpha");
+   return g_fail == before_srgb;
 }
 
 /* fillModeNonSolid triangle assembly (mali_poly_assemble): per assembled triangle, no incomplete primitives, restart markers removed. */
@@ -1751,6 +1753,22 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
 
 int main(int argc, char **argv)
 {
+   for (int i = 1; i < argc; i++) {
+      if (strcmp(argv[i], "--clear-words-only"))
+         continue;
+      if (argc != 2) {
+         fputs("--clear-words-only must be used alone\n", stderr);
+         return 2;
+      }
+      /* CPU packing only: return before Vulkan instance or fake-kbase setup. */
+      bool srgb = test_clear_words();
+      bool pass = srgb && g_fail == 0;
+      printf("{\"test\":\"t_cmd_clear_words_only\",\"arch\":%d,\"backend\":\"cpu-packing\","
+             "\"rgba8_srgb_low_linear_alpha\":%s,\"pass\":%s}\n",
+             ARCH, srgb ? "true" : "false", pass ? "true" : "false");
+      return pass ? 0 : 1;
+   }
+
    struct mali_cmd_profile pp = {0};
    struct mali_frame pf = {.has_colour = true, .pf_cand = true, .ndraws = 2, .samples = 1};
    pf.colour.va = pf.pf_src_va = 42;

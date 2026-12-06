@@ -5,11 +5,20 @@
 #      entrypoints; libkbase's backend_fake.c dumps the CS ring + BOs at every kick ($KB_FAKE_DUMP).
 #   2. libkbase t_uniform / t_uniform_v13 (the hand-built reference, proven on the phones) are built and dumped the same way.
 #   3. tests/cmp_cmd.py diffs both dumps field by field (VAs allowlisted) and runs decode_stream.py's static rules on ours.
-# Usage: build-t_cmd.sh [-v]. Whole run is <5 s once the objects are built.
+# Usage: build-t_cmd.sh [-v | --clear-words-only]. Full comparison keeps its own 5 s budget.
 set -euo pipefail
+clear_words_only=0
+for arg in "$@"; do
+   if [ "$arg" = --clear-words-only ]; then
+      [ "$#" -eq 1 ] || { echo '--clear-words-only must be used alone' >&2; exit 2; }
+      clear_words_only=1
+   fi
+done
 D=$(cd "$(dirname "$0")/../.." && pwd); V=$D/vk; KB=$D/libkbase
 MESA=${MESA_SRC:-$D/third_party/mesa}
-B=${MESA_BUILD:-$D/third_party/build-vk}; OUT=$V/out/native/tcmd; GEN=$OUT/gen; mkdir -p "$OUT" "$GEN"
+B=${MESA_BUILD:-$D/third_party/build-vk}; OUT=$V/out/native/tcmd
+if [ "$clear_words_only" -eq 1 ]; then OUT=$V/out/native/tcmd-clear-words; fi
+GEN=$OUT/gen; mkdir -p "$OUT" "$GEN"
 export PATH=$D/third_party/venv/bin:$PATH
 PY=$D/third_party/venv/bin/python
 # Regenerate whenever the generator arguments (stamp), the generator or the registry change; a bare "-f" test kept a table
@@ -44,8 +53,10 @@ for f in ctx bo queue sync wait_worker heap fb draw draw_v13 backend_fake; do
 done
 if newer "$OUT/mali_entrypoints.o" "$GEN/mali_entrypoints.c"; then eval "$CC -D_GNU_SOURCE $W -o $OUT/mali_entrypoints.o -c $GEN/mali_entrypoints.c" & pids+=($!); fi
 eval "$CC $W -DARCH=11 -o $OUT/t_cmd11.o -c $V/tests/t_cmd.c" & pids+=($!)
-eval "$CC $W -DARCH=13 -o $OUT/t_cmd13.o -c $V/tests/t_cmd.c" & pids+=($!)
-eval "$CC $W -DARCH=10 -o $OUT/t_cmd10.o -c $V/tests/t_cmd.c" & pids+=($!)
+if [ "$clear_words_only" -eq 0 ]; then
+   eval "$CC $W -DARCH=13 -o $OUT/t_cmd13.o -c $V/tests/t_cmd.c" & pids+=($!)
+   eval "$CC $W -DARCH=10 -o $OUT/t_cmd10.o -c $V/tests/t_cmd.c" & pids+=($!)
+fi
 for p in "${pids[@]}"; do wait "$p"; done
 
 WHOLE="src/vulkan/runtime/libvulkan_lite_runtime.a src/vulkan/runtime/libvulkan_runtime.a
@@ -65,12 +76,21 @@ for l in src/util/libmesa_util_clflush.a src/util/libmesa_util_clflushopt.a; do 
 OBJS=""; for f in $ICD $M8; do OBJS="$OBJS $OUT/$f.o"; done
 for f in ctx bo queue sync wait_worker heap fb draw draw_v13 backend_fake; do OBJS="$OBJS $OUT/kb_$f.o"; done
 for a in 10 11 13; do
+   if [ "$clear_words_only" -eq 1 ] && [ "$a" -ne 11 ]; then continue; fi
    if [ -x "$OUT/t_cmd$a" ] && [ -z "$(find "$OUT" -maxdepth 1 -name '*.o' -newer "$OUT/t_cmd$a" -print -quit)" ]; then continue; fi
    # shellcheck disable=SC2086
    $CXX -o "$OUT/t_cmd$a" "$OUT/t_cmd$a.o" "$OUT/mali_entrypoints.o" $OBJS -Wl,--start-group -Wl,--whole-archive $WHOLE \
       -Wl,--no-whole-archive $LIBS -Wl,--end-group $LDSYS -lm &
+   if [ "$clear_words_only" -eq 1 ]; then wait "$!"; fi
 done
 wait
+
+if [ "$clear_words_only" -eq 1 ]; then
+   exec timeout -k 2 10 env -i PATH=/usr/bin:/bin LC_ALL=C \
+      MALI_BACKEND=fake MALI_FAKE_GPU=v11 KB_FAKE_ARCH=11 \
+      VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null \
+      "$OUT/t_cmd11" --clear-words-only
+fi
 
 # Hand-built libkbase references (same compile as libkbase/check.sh); rebuilt only when a libkbase file is newer.
 KSRC="$KB/src/ctx.c $KB/src/bo.c $KB/src/queue.c $KB/src/sync.c $KB/src/wait_worker.c $KB/src/fb.c $KB/src/heap.c $KB/src/draw.c $KB/src/backend_fake.c"
