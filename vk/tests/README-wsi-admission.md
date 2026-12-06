@@ -11,8 +11,8 @@ the default branch. The v2 feature gate source is
 The draft assumes upstream distribution packaged llvmpipe, never the
 candidate OpenMali ICD. No hosted run is claimed.
 
-Ubuntu Noble amd64 pins: [Mesa Lavapipe version and file list](https://packages.ubuntu.com/noble-updates/mesa-vulkan-drivers)
-`25.2.8-0ubuntu0.24.04.4`, [Vulkan development headers](https://packages.ubuntu.com/noble/libvulkan-dev)
+Ubuntu Noble amd64 pins: [Mesa Lavapipe Noble Updates archive index](https://azure.archive.ubuntu.com/ubuntu/dists/noble-updates/main/binary-amd64/Packages.xz)
+`25.2.8-0ubuntu0.24.04.5`, [Vulkan development headers](https://packages.ubuntu.com/noble/libvulkan-dev)
 `1.3.275.0-1build1`. The job verifies installed versions and the absolute,
 package-owned ICD before use. If the archive drops either version, setup
 fails until deliberate repinning; archive errors are not an UNSUPPORTED
