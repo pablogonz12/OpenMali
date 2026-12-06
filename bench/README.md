@@ -4,7 +4,14 @@ Only two benchmarks, both run INSIDE the guest (Linux arm64 / glibc a64 build un
 `reaper SteamLaunch AppId=769`, Wayland WSI through gamescope). Never native Android binaries.
 
     tools/bench2 <alias|class> [--driver ours|bridge|both] [--bench triangle|cube|all] [--sweep] [--reps 5] [--secs 8] [--wait N]
-    tools/bench2 --report        # regenerate RESULTS.md from results.jsonl
+    tools/bench2 --report
+    tools/bench2 --report --out /path/to/scratch-report
+
+Report mode does not start a benchmark or discover phones. It reads `results.jsonl`,
+`pending.json`, and `menu.jsonl` if present and writes `RESULTS.md`. The default
+directory is `bench/`. With `--out DIR`, all four paths are under `DIR`. For
+a scratch regeneration, place your intended inputs there first; missing files
+are not read from `bench/`.
 
 Flow per phone: `--sweep` (one short run per settings combination, writes `best.json` + `sweeps.jsonl`), then the final run (default,
 5 interleaved reps of the stored best presented + offscreen config per driver) which appends rows to `results.jsonl` and rewrites
