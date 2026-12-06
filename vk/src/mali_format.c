@@ -357,6 +357,16 @@ pdev_arch(VkPhysicalDevice h)
    return pdev->gpu.arch_major;
 }
 
+/* Formatless storage writes follow the same image path for linear, optimal,
+ * and explicit LINEAR modifier images. Do not lose the 64-bit feature on
+ * modifier queries that omit VkFormatProperties3 from the output chain. */
+static VkFormatFeatureFlags2
+image_features2(VkFormatFeatureFlags flags)
+{
+   return (VkFormatFeatureFlags2)flags |
+      ((flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT : 0);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat format, VkFormatProperties2 *p)
 {
@@ -365,14 +375,12 @@ mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat format, Vk
    p->formatProperties = (VkFormatProperties){ ok ? f.linear : 0, ok ? f.optimal : 0, ok ? f.buffer : 0 };
    VkFormatProperties3 *p3 = vk_find_struct(p->pNext, FORMAT_PROPERTIES_3);
    if (p3) {
-      p3->linearTilingFeatures = ok ? f.linear : 0;
-      p3->optimalTilingFeatures = ok ? f.optimal : 0;
+      p3->linearTilingFeatures = ok ? image_features2(f.linear) : 0;
+      p3->optimalTilingFeatures = ok ? image_features2(f.optimal) : 0;
       p3->bufferFeatures = ok ? f.buffer : 0;
       /* 1.3 *_WITHOUT_FORMAT bits: the storage path is format-agnostic for all _I formats. */
-      const uint64_t nf = 0x100000000ull;   /* STORAGE_WRITE_WITHOUT_FORMAT only: shaderStorageImageReadWithoutFormat is not advertised (mali_physical_device.c) */
-      if (ok && (f.optimal & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) p3->optimalTilingFeatures |= nf;
-      if (ok && (f.linear & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) p3->linearTilingFeatures |= nf;
-      if (ok && (f.buffer & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) p3->bufferFeatures |= nf;
+      if (ok && (f.buffer & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT))
+         p3->bufferFeatures |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
       /* 1.3: sampled depth formats report SAMPLED_IMAGE_DEPTH_COMPARISON (the sampler has compareOp, mali_sampler.c) */
       if (ok && f.has_depth && (f.optimal & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) p3->optimalTilingFeatures |= 0x200000000ull;
    }
@@ -383,7 +391,7 @@ mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat format, Vk
     * NV12/P010 linear are two-plane layouts, everything else is one plane. */
    const bool mod_ok = ok && (f.linear & f.optimal) != 0;
    const uint32_t mod_planes = f.ycbcr ? 2 : 1;
-   const uint64_t mf = mod_ok ? (uint64_t)(f.linear & f.optimal) : 0;
+   const VkFormatFeatureFlags2 mf = mod_ok ? image_features2(f.linear & f.optimal) : 0;
    vk_foreach_struct(st, e, p->pNext) {
       if (st == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT) {
          VkDrmFormatModifierPropertiesListEXT *l = e;
