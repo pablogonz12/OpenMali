@@ -1,10 +1,12 @@
 # Measuring the driver: the uncapped protocol
 
-Every performance number this repo publishes is a **render_fps** number from a workload that
-has no vsync, no frame limiter and no panel pacing. A capped run measures the screen (or the
-compositor's pacing), not the chip: once the producer is faster than the panel, a capped
-number sits at `panel_hz` and cannot say how much headroom is left. So a capped sample is
-not a slower sample, it is a different quantity and never counts as a result.
+The uncapped driver benchmark suite reports **render_fps** from workloads with
+no vsync, frame limiter or panel pacing. A presented workload can be limited by its
+frame limiter or compositor; that rate does not establish uncapped driver headroom.
+
+The [Steam shelf diagnostics](steam-shelf-2026-11-30.md) separately report
+recorder packet rates and SurfaceFlinger sample coverage, not uncapped driver
+throughput.
 
 Two tests carry the two halves of the load, plus one app-shaped workload:
 
