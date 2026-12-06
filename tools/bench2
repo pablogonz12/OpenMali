@@ -207,6 +207,11 @@ class Phone:
             s = s.get("text", s) if isinstance(s, dict) else s
         except Exception:
             s = o
+        else:
+            if "exitCode" in d:
+                guest_exit = d["exitCode"]
+                if type(guest_exit) is not int or guest_exit != 0:
+                    return None, "guest shell exitCode is not integer zero"
         lines = [line for line in str(s).splitlines() if line.strip()]
         completion = [line for line in lines if line.lstrip().startswith("__rc=")]
         if len(completion) != 1 or lines[-1] != completion[0]:
