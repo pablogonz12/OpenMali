@@ -30,6 +30,15 @@ The harness normalized the soft-compositing variable. Offline Steam and
 bridge-off preferences were checked. Shelf screenshots showed art, text and
 controls, but do not rule out temporal or localized defects.
 
+The `restored=true` field reports the harness's teardown result; it is not an
+independent observation of the phone's post-run state. For future runs,
+verify restoration separately by comparing the before and after state:
+the test session has ended, the original driver and bridge settings match,
+no run-specific overrides remain queued, and any tracked temporary changes
+are accounted for. If the receipt is not literal `true`, or that check is
+missing or disagrees, record restoration as unverified. This distinction
+does not change the recorded images or packet counts.
+
 The integration build identifies as `013bb1c1e4`; its tree equals public
 main commit `fd2d156e` at measurement time. Binary SHA-256:
 `39e8e3d0345951344b164fb6d3dc35577426d64092d8e24970f9980565c45370`.
