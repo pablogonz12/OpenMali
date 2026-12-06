@@ -271,6 +271,49 @@ jobs:
       - name: v13 mutable-format clear and draw conversion against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_vfmt_genxml.sh
 
+      - name: RGBA clear-word packing (advisory, CPU-only)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          CLEAR_WORDS_HEAD: ${{ github.event.pull_request.head.sha }}
+          CLEAR_WORDS_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CLEAR_WORDS_HEAD" =~ ^[0-9a-f]{40}$ && "$CLEAR_WORDS_BASE" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$CLEAR_WORDS_HEAD" HEAD
+          if git diff --quiet --no-ext-diff "$CLEAR_WORDS_BASE...$CLEAR_WORDS_HEAD" -- \
+             vk/tests/t_cmd.c vk/tests/build-t_cmd.sh vk/src/mali_render.c vk/src/mali_rtfmt_tab.h; then
+            echo "NOT_RUN: clear-word sources unchanged"
+            exit 0
+          else
+            test "$?" -eq 1
+          fi
+          for node in /dev/mali* /dev/dri/card* /dev/dri/renderD* /dev/dma_heap/* /dev/bus/usb/*/*; do
+            if [[ -c "$node" || -b "$node" ]]; then
+              echo "REFUSED: a GPU or USB device is exposed to the runner" >&2
+              exit 1
+            fi
+          done
+          umask 077
+          stage=$(mktemp -d "$RUNNER_TEMP/clear-words.XXXXXXXX")
+          source="$stage/source"
+          git worktree add --quiet --detach "$source" "$CLEAR_WORDS_HEAD"
+          test "$(git -C "$source" rev-parse HEAD)" = "$CLEAR_WORDS_HEAD"
+          test ! -e "$source/vk/out/native/tcmd-clear-words"
+          test -f "$GITHUB_WORKSPACE/third_party/build-vk/build.ninja"
+          test -x "$GITHUB_WORKSPACE/third_party/venv/bin/python"
+          mkdir "$source/third_party"
+          ln -s "$GITHUB_WORKSPACE/third_party/mesa" "$source/third_party/mesa"
+          ln -s "$GITHUB_WORKSPACE/third_party/venv" "$source/third_party/venv"
+          echo "clear_words_source=$CLEAR_WORDS_HEAD mesa=$MESA_COMMIT"
+          MESA_BUILD="$GITHUB_WORKSPACE/third_party/build-vk" \
+            timeout --kill-after=5s 240s bash "$source/vk/tests/build-t_cmd.sh" --clear-words-only 2>&1 | tee "$stage/result.log"
+          want='{"test":"t_cmd_clear_words_only","arch":11,"backend":"cpu-packing","rgba8_srgb_low_linear_alpha":true,"pass":true}'
+          test "$(tail -n1 -- "$stage/result.log")" = "$want"
+          test "$(grep -Fc '"test":"t_cmd_clear_words_only"' "$stage/result.log")" -eq 1
+
   # Job C: refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
   progress:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
