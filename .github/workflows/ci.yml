@@ -127,6 +127,8 @@ jobs:
 
       - name: Offscreen 4x D24S8 LOAD reference (lavapipe software, no device)
         run: bash vk/tests/check-d24s8-lavapipe.sh
+      - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)
+        run: bash vk/tests/check-color-partial-lavapipe.sh
 
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
@@ -139,6 +141,9 @@ jobs:
 
       - name: Benchmark window provenance (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_window.py
+
+      - name: Megabonk advisory pacing receipts (mocked, no device)
+        run: timeout -k 5s 45s python3 -I -B tools/megabonk/test_megabonk.py Stats
 
       # Mesa tree (sources + build tree, about 0.4 GB) is cached. Only main writes the cache; PRs restore it read-only.
       - name: Restore Mesa cache
