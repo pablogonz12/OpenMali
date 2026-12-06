@@ -136,6 +136,9 @@ jobs:
       - name: Benchmark window provenance (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_window.py
 
+      - name: Megabonk advisory pacing receipts (mocked, no device)
+        run: timeout -k 5s 45s python3 -I -B tools/megabonk/test_megabonk.py Stats
+
       # Mesa tree (sources + build tree, about 0.4 GB) is cached. Only main writes the cache; PRs restore it read-only.
       - name: Restore Mesa cache
         id: mesa-cache
