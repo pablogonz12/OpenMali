@@ -2,7 +2,7 @@
 /* M12/M13 test: meta copies/blits/clears/resolve, events, timestamps through the ICD. Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_compute --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts]
+ *   t_vk_meta --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts|interleave|interleave_d24s8] [--destroy-a-first]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -16,6 +16,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,8 @@
 
 static int g_fail, g_fake, g_loop = 1, g_ms4 = 1;   /* g_ms4: 4x colour samples advertised (MALI_EXPERIMENTAL_MSAA gate) */
 static const char *g_only;
+static bool g_interleave_zs, g_stencil_off;
+#define ZS_H 48
 
 
 #define CASE_ON(n) (!g_only || !strcmp(g_only, n))
@@ -126,15 +129,20 @@ begin_cb(void)
 }
 
 static int
-submit_wait(VkCommandBuffer cb)
+submit_recorded(VkCommandBuffer cb)
 {
-   if (EndCommandBuffer(cb) != VK_SUCCESS) return 0;
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    ResetFences(dev, 1, &fence);
    if (QueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return 0;
    if (WaitForFences(dev, 1, &fence, VK_TRUE, 20ull * 1000000000ull) != VK_SUCCESS) return 0;
    FreeCommandBuffers(dev, pool, 1, &cb);
    return 1;
+}
+
+static int
+submit_wait(VkCommandBuffer cb)
+{
+   return EndCommandBuffer(cb) == VK_SUCCESS && submit_recorded(cb);
 }
 
 static void
@@ -201,6 +209,206 @@ static void
 report(const char *name, const char *skip)
 {
    printf("{\"test\":\"%s\",\"n\":%d,\"ok\":true%s%s%s}\n", name, g_loop, skip ? ",\"skipped\":\"" : "", skip ? skip : "", skip ? "\"" : "");
+}
+
+struct dev_ctx { VkDevice d; VkQueue q; VkCommandPool p; VkFence f; };
+
+static void
+use_ctx(const struct dev_ctx *c)
+{
+   dev = c->d; queue = c->q; pool = c->p; fence = c->f;
+}
+
+struct pass_objs {
+   struct img at;
+   VkImageView view;
+   VkRenderPass rp, clear_rp;
+   VkFramebuffer fb;
+   struct buf b;
+};
+
+static int
+mk_zs_pass(struct pass_objs *o)
+{
+   const VkFormat format = VK_FORMAT_D24_UNORM_S8_UINT;
+   const VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+   TRY(mkimg(&o->at, format, W, ZS_H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_SAMPLE_COUNT_4_BIT));
+   VkImageViewCreateInfo v = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->at.i,
+                              .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                              .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}};
+   CHECK(CreateImageView(dev, &v, NULL, &o->view) == VK_SUCCESS, "combined D24S8 view");
+   VkAttachmentDescription ad = {.format = format, .samples = VK_SAMPLE_COUNT_4_BIT,
+                                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .stencilLoadOp = g_stencil_off ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                 .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .initialLayout = layout, .finalLayout = layout};
+   VkAttachmentReference ar = {0, layout};
+   VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .pDepthStencilAttachment = &ar};
+   VkRenderPassCreateInfo r = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+                               .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sp};
+   CHECK(CreateRenderPass(dev, &r, NULL, &o->rp) == VK_SUCCESS, "combined D24S8 LOAD pass");
+   ad.loadOp = ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   ad.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   CHECK(CreateRenderPass(dev, &r, NULL, &o->clear_rp) == VK_SUCCESS, "combined D24S8 clear pass");
+   VkFramebufferCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = o->rp,
+                                    .attachmentCount = 1, .pAttachments = &o->view, .width = W, .height = ZS_H, .layers = 1};
+   CHECK(CreateFramebuffer(dev, &f, NULL, &o->fb) == VK_SUCCESS, "combined D24S8 framebuffer");
+   TRY(mkbuf(&o->b, 1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+   return 1;
+}
+
+static int
+mk_pass(struct pass_objs *o)
+{
+   if (g_interleave_zs)
+      return mk_zs_pass(o);
+   TRY(mkimg(&o->at, VK_FORMAT_R8G8B8A8_UNORM, W, H,
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+             VK_SAMPLE_COUNT_1_BIT));
+   VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->at.i,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   CHECK(CreateImageView(dev, &vci, NULL, &o->view) == VK_SUCCESS, "attachment view");
+   VkAttachmentDescription ad = {.format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                 .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                 .initialLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL};
+   VkAttachmentReference ar = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
+                              .pColorAttachments = &ar};
+   VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+                                  .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sp};
+   CHECK(CreateRenderPass(dev, &rpci, NULL, &o->rp) == VK_SUCCESS, "render pass");
+   VkFramebufferCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = o->rp,
+                                  .attachmentCount = 1, .pAttachments = &o->view, .width = W, .height = H, .layers = 1};
+   CHECK(CreateFramebuffer(dev, &fci, NULL, &o->fb) == VK_SUCCESS, "framebuffer");
+   TRY(mkbuf(&o->b, 1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+   return 1;
+}
+
+static void
+rm_pass(struct pass_objs *o)
+{
+   if (o->fb) DestroyFramebuffer(dev, o->fb, NULL);
+   if (o->clear_rp) DestroyRenderPass(dev, o->clear_rp, NULL);
+   if (o->rp) DestroyRenderPass(dev, o->rp, NULL);
+   if (o->view) DestroyImageView(dev, o->view, NULL);
+   rmimg(&o->at);
+   rmbuf(&o->b);
+}
+
+/* Record a LOAD pass (preload draw) and a compute meta fill. */
+static VkCommandBuffer
+rec_pass(struct pass_objs *o, const char *label, uint32_t fill)
+{
+   VkCommandBuffer cb = begin_cb();
+   if (!cb)
+      return NULL;
+   fprintf(stderr, "interleave: setup %s\n", label);
+   VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = o->rp, .framebuffer = o->fb,
+                               .renderArea = {{0, 0}, {W, g_interleave_zs ? ZS_H : H}}};
+   if (g_interleave_zs) {
+      VkClearValue z = {.depthStencil = {0.25f, 0x5a}};
+      VkRenderPassBeginInfo clear = rb;
+      clear.renderPass = o->clear_rp;
+      clear.clearValueCount = 1;
+      clear.pClearValues = &z;
+      CmdBeginRenderPass(cb, &clear, VK_SUBPASS_CONTENTS_INLINE);
+      CmdEndRenderPass(cb);
+      VkMemoryBarrier dep = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+      const VkPipelineStageFlags tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+      CmdPipelineBarrier(cb, tests, tests, 0, 1, &dep, 0, NULL, 0, NULL);
+   } else {
+      VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      layout_tr(cb, o->at.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+      VkClearColorValue colour = {.float32 = {0.25f, 0.5f, 0.75f, 1}};
+      CmdClearColorImage(cb, o->at.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
+      barrier_all(cb);
+   }
+   fprintf(stderr, "interleave: record %s preload\n", label);
+   CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+   CmdEndRenderPass(cb);
+   fprintf(stderr, "interleave: record %s fill\n", label);
+   CmdFillBuffer(cb, o->b.b, 0, 256, fill);
+   if (EndCommandBuffer(cb) != VK_SUCCESS) return NULL;
+   return cb;
+}
+
+/* Keep both devices live throughout. Record A with B already created, then
+ * record B, submit B, and submit A. Waiting between submits makes backend
+ * ownership observable without relying on scheduling of the queue workers. */
+static int
+case_interleave(const struct dev_ctx *a, const struct dev_ctx *b)
+{
+   struct pass_objs pa = {0}, pb = {0};
+   use_ctx(a);
+   TRY(mk_pass(&pa));
+   use_ctx(b);
+   TRY(mk_pass(&pb));
+
+   use_ctx(a);
+   VkCommandBuffer ca = rec_pass(&pa, "A", 0xa0a0a0a0u);
+   CHECK(ca, "record A");
+   use_ctx(b);
+   VkCommandBuffer cb = rec_pass(&pb, "B", 0xb0b0b0b0u);
+   CHECK(cb, "record B");
+
+   fprintf(stderr, "interleave: submit B\n");
+   TRY(submit_recorded(cb));
+   rm_pass(&pb);
+   use_ctx(a);
+   fprintf(stderr, "interleave: submit A\n");
+   TRY(submit_recorded(ca));
+   rm_pass(&pa);
+   fprintf(stderr, "interleave: warmup done\n");
+   return 1;
+}
+
+static VkResult
+destroy_ctx(const struct dev_ctx *ctx)
+{
+   use_ctx(ctx);
+   VkResult idle = DeviceWaitIdle(dev);
+   DestroyFence(dev, fence, NULL);
+   DestroyCommandPool(dev, pool, NULL);
+   DestroyDevice(dev, NULL);
+   return idle;
+}
+
+/* Keep a recorded command and its image/buffer live throughout peer
+ * teardown. The peer must not release any of these allocations. */
+static int
+case_survivor(const struct dev_ctx *survivor, const struct dev_ctx *peer, char peer_label)
+{
+   struct pass_objs pass = {0};
+   use_ctx(survivor);
+   fprintf(stderr, "interleave: setup survivor objects\n");
+   VkCommandBuffer cb = mk_pass(&pass) ? rec_pass(&pass, "survivor", 0xc0c0c0c0u) : VK_NULL_HANDLE;
+
+   fprintf(stderr, "interleave: destroy peer %c\n", peer_label);
+   VkResult idle = destroy_ctx(peer);
+   fprintf(stderr, "interleave: peer destroyed\n");
+   use_ctx(survivor);
+   if (!cb || idle != VK_SUCCESS) {
+      if (cb)
+         FreeCommandBuffers(dev, pool, 1, &cb);
+      rm_pass(&pass);
+      CHECK(idle == VK_SUCCESS, "peer wait idle: %d", idle);
+      CHECK(cb, "record survivor");
+   }
+
+   fprintf(stderr, "interleave: submit survivor\n");
+   TRY(submit_recorded(cb));
+   rm_pass(&pass);
+   fprintf(stderr, "interleave: done\n");
+   report(g_interleave_zs ? "interleave_d24s8" : "interleave", "pixels: fake backend");
+   return 1;
 }
 
 static int
@@ -1108,11 +1316,14 @@ int
 main(int argc, char **argv)
 {
    const char *icd = NULL;
+   bool destroy_a_first = false;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
       else if (!strcmp(argv[i], "--loop") && i + 1 < argc) g_loop = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--destroy-a-first")) destroy_a_first = true;
+      else if (!strcmp(argv[i], "--stencil-load-off")) g_stencil_off = true;
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
-      else { fprintf(stderr, "usage: t_vk_meta --direct icd.so [--loop N] [--only case]\n"); return 2; }
+      else { fprintf(stderr, "usage: t_vk_meta --direct icd.so [--loop N] [--only case] [--destroy-a-first]\n"); return 2; }
    }
    if (!icd) { fprintf(stderr, "--direct required\n"); return 2; }
    const char *be = getenv("MALI_BACKEND");
@@ -1154,7 +1365,27 @@ main(int argc, char **argv)
    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio};
    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
    if (CreateDevice(pd, &di, NULL, &dev) != VK_SUCCESS) { printf("{\"fail\":\"CreateDevice\"}\n"); return 1; }
-#define LOAD(n) n = (PFN_vk##n)GDPA(dev, "vk" #n); if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
+   /* Instance trampolines dispatch through the handle for the two-device case. */
+   g_interleave_zs = g_only && !strcmp(g_only, "interleave_d24s8");
+   if (g_stencil_off && !g_interleave_zs) {
+      fprintf(stderr, "--stencil-load-off requires interleave_d24s8\n");
+      return 2;
+   }
+   if (g_interleave_zs) {
+      PFN_vkGetPhysicalDeviceImageFormatProperties GIFP =
+         (PFN_vkGetPhysicalDeviceImageFormatProperties)gipa(inst, "vkGetPhysicalDeviceImageFormatProperties");
+      VkImageFormatProperties f = {0};
+      if (!g_fake || !GIFP ||
+          GIFP(pd, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0, &f) != VK_SUCCESS ||
+          !(f.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+         fprintf(stderr, "interleave_d24s8 requires fake 4x D24S8 support\n");
+         return 1;
+      }
+   }
+   const bool interleave = g_interleave_zs || (g_only && !strcmp(g_only, "interleave"));
+#define LOAD(n) n = (PFN_vk##n)(interleave ? gipa(inst, "vk" #n) : GDPA(dev, "vk" #n)); \
+   if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
    DEV_FNS(LOAD)
    GetDeviceQueue(dev, 0, 0, &queue);
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1165,6 +1396,28 @@ main(int argc, char **argv)
    }
 
    int ok = 1;
+   if (interleave) {
+      struct dev_ctx a = {dev, queue, pool, fence}, b = {0};
+      if (!g_fake || CreateDevice(pd, &di, NULL, &b.d) != VK_SUCCESS) {
+         printf("{\"fail\":\"interleave requires two fake devices\"}\n");
+         return 1;
+      }
+      GetDeviceQueue(b.d, 0, 0, &b.q);
+      if (CreateCommandPool(b.d, &pci, NULL, &b.p) != VK_SUCCESS ||
+          CreateFence(b.d, &fci, NULL, &b.f) != VK_SUCCESS) {
+         printf("{\"fail\":\"pool/fence B\"}\n");
+         return 1;
+      }
+      const struct dev_ctx *peer = destroy_a_first ? &a : &b;
+      const struct dev_ctx *survivor = destroy_a_first ? &b : &a;
+      ok = case_interleave(&a, &b);
+      if (ok) {
+         ok = case_survivor(survivor, peer, destroy_a_first ? 'A' : 'B');
+      } else {
+         destroy_ctx(peer);
+         use_ctx(survivor);
+      }
+   }
    if (CASE_ON("buf")) ok &= case_buf();
    if (ok && CASE_ON("fill")) ok &= case_fill();
    if (ok && CASE_ON("img")) ok &= case_img(0);

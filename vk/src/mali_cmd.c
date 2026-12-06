@@ -31,8 +31,6 @@
 #include "vk_format.h"
 
 static struct mali_cmd_res_ops g_res;
-static struct mali_hw g_hw;
-static bool g_hw_set;
 _Thread_local struct mali_cmd_profile *mali_cmd_profile;
 static double cmd_prof_now(void)
 {
@@ -50,14 +48,6 @@ mali_cmd_set_res(const struct mali_cmd_res_ops *ops)
       g_res = *ops;
    else
       memset(&g_res, 0, sizeof g_res);
-}
-
-void
-mali_cmd_set_hw(const struct mali_hw *hw)
-{
-   g_hw_set = hw != NULL;
-   if (hw)
-      g_hw = *hw;
 }
 
 #define CMD(h) struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk_command_buffer_from_handle(h))
@@ -195,7 +185,7 @@ reset_state(struct mali_cmd_buffer *cmd)
    cmd->ndef = cmd->capdef = 0;
    cmd->nwrote = 0;
    cmd->wrote_full = false;
-   mali_meta_cmd_forget(cmd);
+   mali_meta_mem_release(&cmd->meta_mem);
 }
 
 /* ---- vk_command_buffer_ops ---- */
@@ -856,7 +846,8 @@ record_indirect(VkCommandBuffer h, bool indexed, VkBuffer b, VkDeviceSize off, V
    const char *ind_cpu_env = getenv("MALI_IND_CPU");
    const bool force_cpu = ind_cpu_env && *ind_cpu_env && strcmp(ind_cpu_env, "0") != 0;
    const bool cpu_drain = force_cpu && !strcmp(ind_cpu_env, "drain");
-   const bool cpu_args = cb || g_hw.soft || cmd->tf.active || cmd->gfx.poly_mode || dyn_poly || n > MALI_IND_UNROLL_MAX || force_cpu;
+   const struct mali_hw *hw = mali_device_hw(container_of(cmd->vk.base.device, struct mali_device, vk));
+   const bool cpu_args = cb || (hw && hw->soft) || cmd->tf.active || cmd->gfx.poly_mode || dyn_poly || n > MALI_IND_UNROLL_MAX || force_cpu;
    const uint8_t *p = NULL;
    const uint32_t *cp = NULL;
    uint64_t va = 0;
@@ -1325,7 +1316,8 @@ mali_CmdBeginRendering(VkCommandBuffer h, const VkRenderingInfo *ri)
     * to a1_63 and 64 edge pixels at 0. */
    psrc.bytes[0] = t.row_stride * t.height * (t.samples > 1 ? t.samples : 1);
    f->colour.va = t.va;
-   if (g_hw.soft)
+   const struct mali_hw *hw = mali_device_hw(container_of(cmd->vk.base.device, struct mali_device, vk));
+   if (hw && hw->soft)
       mali_crc_kill(t.crc_state, CRC_DEAD_SOFT);
    if (ri->colorAttachmentCount == 1) {
       f->colour.crc_va = t.crc_va;
@@ -1914,22 +1906,23 @@ mali_cmd_submit(struct vk_command_buffer *vk)
 {
    double pt = PROF_START();
    struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk);
-   if (!g_hw_set)
+   const struct mali_hw *hw = mali_device_hw(container_of(vk->base.device, struct mali_device, vk));
+   if (!hw)
       return VK_ERROR_FEATURE_NOT_PRESENT;
    uint64_t *all = NULL;
    unsigned nall = 0, capall = 0, counted = 0;
    VkResult res = VK_SUCCESS;
-   if (g_hw.job_begin)
-      g_hw.job_begin(g_hw.user);   /* once per command buffer: all its frames form one submission */
+   if (hw->job_begin)
+      hw->job_begin(hw->user);   /* once per command buffer: all its frames form one submission */
    PROF_END(setup, pt);
    pt = PROF_START();
    /* M15: hand the GPU-write marks to the backend before the submission that performs them, so the fence wait
     * for it CSYNCs exactly these BOs. An unplaced write (wrote_full) asks for one full sweep. */
-   if (g_hw.bo_wrote) {
+   if (hw->bo_wrote) {
       for (unsigned i = 0; i < cmd->nwrote; i++)
-         g_hw.bo_wrote(g_hw.user, &cmd->wrote[i]->bo);
+         hw->bo_wrote(hw->user, &cmd->wrote[i]->bo);
       if (cmd->wrote_full)
-         g_hw.bo_wrote(g_hw.user, NULL);
+         hw->bo_wrote(hw->user, NULL);
    }
    if (mali_cmd_profile) {
       mali_cmd_profile->gpu_write_bos += cmd->nwrote;
@@ -1948,24 +1941,24 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       }
       /* any_ind / any_ind_cpu / poly_cpu are accumulated at record time (mali_frame_note_rec): no second pass over the frame's records */
       bool ind = fr.any_ind, ind_cpu = fr.any_ind_cpu, poly_cpu = fr.poly_cpu;
-      if ((ind_cpu || poly_cpu) && g_hw.drain) {
+      if ((ind_cpu || poly_cpu) && hw->drain) {
          /* CPU-read indirect args and polygon-mode index contents: every earlier frame (also those of this command buffer) must have retired.
           * A GPU-read indirect draw is NOT in this set: the command stream loads it after the producing job, so a drain here would serialize
           * exactly the GPU-driven case this exists for. */
          if (nall) {
             kb_wmb();
-            if (g_hw.submit_multi(g_hw.user, all, nall, counted)) {
+            if (hw->submit_multi(hw->user, all, nall, counted)) {
                if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: indirect drain submit_multi failed\n");
                res = VK_ERROR_DEVICE_LOST;
                break;
             }
             nall = counted = 0;
          }
-         g_hw.drain(g_hw.user);
+         hw->drain(hw->user);
          if (getenv("MALI_PIPE_DBG"))
             fprintf(stderr, "mali_vk: drained before frame %u/%u (CPU-read indirect arguments)\n", i, cmd->nframes);
       }
-      if (ind && g_hw.soft) {
+      if (ind && hw->soft) {
          /* MALI_SOFT=1: the rasteriser rejects an indirect draw on the frame record, and expansion below would
           * erase that origin before it ever sees it. Reject here, while the record still says "indirect". */
          res = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1981,7 +1974,7 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       uint64_t *cs = NULL;
       unsigned n = 0;
       pt = PROF_START();
-      int rc = mali_frame_build(&g_hw, &fr, &cs, &n);
+      int rc = mali_frame_build(hw, &fr, &cs, &n);
       if (fr.nops) { PROF_END(ops, pt); }
       else if (fr.compute) { PROF_END(compute, pt); }
       else { PROF_END(graphics, pt); }
@@ -2052,7 +2045,7 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    pt = PROF_START();
    if (res == VK_SUCCESS && nall) {
       kb_wmb();
-      int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
+      int rc = hw->submit_multi(hw->user, all, nall, counted);
       if (rc) {
          if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: final submit_multi failed: %d\n", rc);
          res = VK_ERROR_DEVICE_LOST;

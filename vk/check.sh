@@ -288,6 +288,14 @@ for g in v11 v13; do
    run "vk_feat provoking $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only provoking
 done
 
+# Keep the sanitizer runtime out of Python and its timeout wrapper.
+ownership_preload=()
+if [ "$SAN" = 1 ]; then ownership_preload=(--ld-preload "$LD_PRELOAD"); fi
+for g in v10 v11 v13; do
+   LD_PRELOAD= run "two-device ownership $g" 0 python3 "$V/tests/check_two_device_ownership.py" \
+      "$OUT/t_vk_meta" "$OUT/libvulkan_mali.so" "${ownership_preload[@]}" --include-d24s8 "$g"
+done
+
 # M11: compute through the ICD (fake backend: compile, CS build and submit; results only on hardware).
 # At the advertised 1D limit, prove API completion and require the fake-readback marker.
 for g in v10 v11 v13; do
