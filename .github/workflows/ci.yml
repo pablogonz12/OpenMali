@@ -44,6 +44,7 @@ jobs:
           python3 tools/farm/test_farm.py ValguestEvidence ShellRoute SmokeRoute
           T.test_valrun_never_reads_another_runs_result
           StaleLockUnit.test_python_children_do_not_inherit_the_lock
+          MenuUnit.test_owner_in_use_detection MenuUnit.test_foreground_launch_opt_in
       - name: Smoke release coverage with operator case exclusions (synthetic, no device)
         run: python3 tools/farm/test_farm.py ReadyTests.test_smoke_draw_skip_mask_is_not_full_gate
       # On main the "progress" job refreshes a stale diagram instead of failing the run.

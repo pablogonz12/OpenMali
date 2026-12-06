@@ -177,8 +177,8 @@ def owner_in_use(power_out, activity_out, pkg=PKG_DEFAULT, launch=False):
     if fg == pkg:
         return False, "MediaDeck in the foreground"
     if launch and is_launcher(fg):
-        return False, f"{LAUNCHER_ONLY} ({fg})"
-    return True, f"screen on, foreground {fg}"
+        return False, LAUNCHER_ONLY
+    return True, "screen on, another app in the foreground"
 
 
 # ---------- triggers
