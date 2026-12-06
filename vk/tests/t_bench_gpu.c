@@ -347,6 +347,14 @@ make_pipeline(VkRenderPass rp, VkPipelineLayout *layout)
 }
 
 static void
+destroy_pipeline_and_layout(VkPipeline pipe, VkPipelineLayout layout)
+{
+   DestroyPipeline(dev, pipe, NULL);
+   /* Keep the layout alive for Vulkan devices without the maintenance4 lifetime guarantee. */
+   DestroyPipelineLayout(dev, layout, NULL);
+}
+
+static void
 usage(void)
 {
    printf("usage: t_bench_gpu [--seconds N] [--width W] [--height H] [--samples 1|2|4|8]\n"
@@ -592,9 +600,7 @@ main(int argc, char **argv)
    for (int i = 0; i < 2; i++)
       DestroyFence(dev, slots[i].fence, NULL);
    DestroyCommandPool(dev, pool, NULL);
-   DestroyPipeline(dev, pipe, NULL);
-   /* Keep the layout alive for Vulkan devices without the maintenance4 lifetime guarantee. */
-   DestroyPipelineLayout(dev, layout, NULL);
+   destroy_pipeline_and_layout(pipe, layout);
    DestroyFramebuffer(dev, t.fb, NULL);
    DestroyRenderPass(dev, t.rp, NULL);
    DestroyImageView(dev, t.color_view, NULL);
