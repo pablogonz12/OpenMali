@@ -918,6 +918,7 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       if (left < 0)
          left = 0;
       int slice = left > 20 ? 20 : (int)left;
+      uint64_t lock_start = memprof_enabled ? memprof_now() : 0;
       pthread_mutex_lock(&k->wait_lock);
       uint64_t start = memprof_enabled ? memprof_now() : 0;
       int r = kb_fence_wait_observe(k->ctx, fence_fd, slice, crc_observe_event, NULL);
@@ -932,6 +933,7 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
       if (memprof_enabled) {
          mali_wait_prof.kb_calls++;
          mali_wait_prof.kb_ns += memprof_now() - start;
+         mali_wait_prof.wait_lock_ns += start - lock_start;
       }
       pthread_mutex_unlock(&k->wait_lock);
       if (r == 0) {

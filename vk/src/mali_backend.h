@@ -31,7 +31,7 @@ struct mali_gpu_info {
 struct mali_kdev;
 
 struct mali_wait_prof {
-   uint64_t fence_calls, kb_calls, kb_ns, sync_ns;
+   uint64_t fence_calls, kb_calls, kb_ns, sync_ns, wait_lock_ns;
 };
 extern _Thread_local struct mali_wait_prof mali_wait_prof;
 

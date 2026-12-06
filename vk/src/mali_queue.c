@@ -775,10 +775,13 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          sum.kb_calls += mali_wait_prof.kb_calls - before.kb_calls;
          sum.kb_ns += mali_wait_prof.kb_ns - before.kb_ns;
          sum.sync_ns += mali_wait_prof.sync_ns - before.sync_ns;
+         sum.wait_lock_ns += mali_wait_prof.wait_lock_ns - before.wait_lock_ns;
+         /* Both buckets are wall time per submit-dependency wait; kb_ms includes poll and event handling. */
          if (++calls % 200 == 0)
-            fprintf(stderr, "PROF/submit_wait calls=%u kbase_fence_wait=%.2f kb_fence_wait=%.2f kb_ms=%.3f memsync_ms=%.3f\n",
+            fprintf(stderr, "PROF/submit_wait calls=%u kbase_fence_wait=%.2f kb_fence_wait=%.2f kb_ms=%.3f memsync_ms=%.3f wait_lock_ms=%.3f\n",
                     calls, (double)sum.fence_calls / calls, (double)sum.kb_calls / calls,
-                    (double)sum.kb_ns / calls / 1e6, (double)sum.sync_ns / calls / 1e6);
+                    (double)sum.kb_ns / calls / 1e6, (double)sum.sync_ns / calls / 1e6,
+                    (double)sum.wait_lock_ns / calls / 1e6);
       }
       if (r != VK_SUCCESS) {
          if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue dependency wait failed: %d\n", r);
