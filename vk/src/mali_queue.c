@@ -6,13 +6,25 @@
 #include "mali_fprof.h"
 #include "mali_pixel_hist.h"
 #include "mali_cs_emit.h"
+#include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <sys/random.h>
 #include <time.h>
+#include <unistd.h>
 static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static double prof_acc[6]; static unsigned prof_n;
 static pthread_once_t queue_prof_once = PTHREAD_ONCE_INIT;
 static bool queue_prof;
-static void queue_prof_init(void) { queue_prof = getenv("MALI_PROF") != NULL; }
+static pid_t queue_prof_owner;
+static void
+queue_prof_init(void)
+{
+   queue_prof = getenv("MALI_PROF") != NULL;
+   if (queue_prof)
+      queue_prof_owner = getpid();
+}
+
 /* Process-wide, rather than thread-local: different submit threads belong to
  * one process and must contribute to the same pixel budget. */
 static pthread_mutex_t pixels_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -30,7 +42,6 @@ static struct {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "kbase_cs.h"
 #include "kbase_draw.h"
@@ -41,6 +52,41 @@ static struct {
 #include "mali_soft.h"
 #include "vk_command_buffer.h"
 
+/* An opaque tag for this profiling stream, not a process or OS thread ID.
+ * Seed it only at the first opt-in emission, without waiting for entropy. A
+ * zero nonce means attribution is unavailable; the timing fields still print. */
+static pthread_once_t wait_prof_source_once = PTHREAD_ONCE_INIT;
+static uint64_t wait_prof_source_nonce;
+static atomic_uint_fast64_t wait_prof_next_thread;
+
+static void
+wait_prof_source_init(void)
+{
+   uint64_t nonce;
+   if (getrandom(&nonce, sizeof(nonce), GRND_NONBLOCK) == (ssize_t)sizeof(nonce))
+      wait_prof_source_nonce = nonce;
+}
+
+static void
+wait_prof_print(const struct mali_wait_prof *sum, unsigned calls)
+{
+   static _Thread_local uint64_t ordinal;
+   /* A fork without exec can inherit both the source and TLS totals, even
+    * before a first sample. Never attribute those totals to either process. */
+   const bool owns_totals = getpid() == queue_prof_owner;
+   if (owns_totals && !ordinal) {
+      pthread_once(&wait_prof_source_once, wait_prof_source_init);
+      ordinal = atomic_fetch_add_explicit(&wait_prof_next_thread, 1, memory_order_relaxed) + 1;
+   }
+   struct timespec t;
+   uint64_t mono_ns = clock_gettime(CLOCK_MONOTONIC, &t) == 0 ?
+                      (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec : 0;
+   fprintf(stderr, "PROF/submit_wait calls=%u kbase_fence_wait=%.2f kb_fence_wait=%.2f kb_ms=%.3f memsync_ms=%.3f wait_lock_ms=%.3f src=%016" PRIx64 ":%" PRIu64 " mono_ns=%" PRIu64 "\n",
+           calls, (double)sum->fence_calls / calls, (double)sum->kb_calls / calls,
+           (double)sum->kb_ns / calls / 1e6, (double)sum->sync_ns / calls / 1e6,
+           (double)sum->wait_lock_ns / calls / 1e6,
+           owns_totals ? wait_prof_source_nonce : 0, owns_totals ? ordinal : 0, mono_ns);
+}
 /* ---- M9: frame resources ---- */
 #define MALI_MAX_INFLIGHT 3u
 #define MALI_MAX_OVF 64u
@@ -778,10 +824,7 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          sum.wait_lock_ns += mali_wait_prof.wait_lock_ns - before.wait_lock_ns;
          /* Both buckets are wall time per submit-dependency wait; kb_ms includes poll and event handling. */
          if (++calls % 200 == 0)
-            fprintf(stderr, "PROF/submit_wait calls=%u kbase_fence_wait=%.2f kb_fence_wait=%.2f kb_ms=%.3f memsync_ms=%.3f wait_lock_ms=%.3f\n",
-                    calls, (double)sum.fence_calls / calls, (double)sum.kb_calls / calls,
-                    (double)sum.kb_ns / calls / 1e6, (double)sum.sync_ns / calls / 1e6,
-                    (double)sum.wait_lock_ns / calls / 1e6);
+            wait_prof_print(&sum, calls);
       }
       if (r != VK_SUCCESS) {
          if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue dependency wait failed: %d\n", r);
