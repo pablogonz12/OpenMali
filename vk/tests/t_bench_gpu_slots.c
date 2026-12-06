@@ -3,14 +3,18 @@
 #include <assert.h>
 #include <setjmp.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static _Noreturn void capture_exit(int status);
+static FILE *open_shader_fixture(const char *path, const char *mode);
 
 #define _Exit capture_exit
+#define fopen open_shader_fixture
 #define main unused_bench_gpu_program
 #include "t_bench_gpu.c"
 #undef main
 #undef _Exit
+#undef fopen
 
 static jmp_buf jump_into_test;
 static int expecting_exit;
@@ -103,6 +107,89 @@ must_exit(void (*call)(void))
    assert(received_exit == EXIT_FAILURE);
 }
 
+/* The benchmark's shader reader sees only this marker; the fake callback never builds a shader. */
+static const uint32_t shader_word = 0x11223344u;
+static const VkPipelineLayout layout_handle = (VkPipelineLayout)(uintptr_t)11;
+static const VkPipeline pipeline_handle = (VkPipeline)(uintptr_t)12;
+static unsigned layout_stage;
+
+static FILE *
+open_shader_fixture(const char *path, const char *mode)
+{
+   const char *name = strrchr(path, '/');
+   assert(name && (!strcmp(name, "/bench_gpu.vert.spv") || !strcmp(name, "/bench_gpu.frag.spv")));
+   assert(!strcmp(mode, "rb"));
+   FILE *f = tmpfile();
+   if (!f || fwrite(&shader_word, sizeof shader_word, 1, f) != 1)
+      abort();
+   rewind(f);
+   return f;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+stub_module(VkDevice device, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *alloc, VkShaderModule *out)
+{
+   assert(ci->codeSize == sizeof shader_word && *ci->pCode == shader_word);
+   *out = (VkShaderModule)(uintptr_t)13;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_destroy_module(VkDevice device, VkShaderModule module, const VkAllocationCallbacks *alloc)
+{
+   assert(layout_stage == 2);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+stub_layout(VkDevice device, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *alloc, VkPipelineLayout *out)
+{
+   assert(layout_stage == 0);
+   *out = layout_handle;
+   layout_stage = 1;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+stub_pipeline(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo *ci,
+              const VkAllocationCallbacks *alloc, VkPipeline *out)
+{
+   assert(layout_stage == 1 && count == 1 && ci->layout == layout_handle);
+   *out = pipeline_handle;
+   layout_stage = 2;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_destroy_pipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *alloc)
+{
+   assert(layout_stage == 2 && pipeline == pipeline_handle);
+   layout_stage = 3;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_destroy_layout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks *alloc)
+{
+   assert(layout_stage == 3 && layout == layout_handle);
+   layout_stage = 4;
+}
+
+static void
+test_pipeline_layout_lifetime(void)
+{
+   CreateShaderModule = stub_module;
+   DestroyShaderModule = stub_destroy_module;
+   CreatePipelineLayout = stub_layout;
+   CreateGraphicsPipelines = stub_pipeline;
+   DestroyPipeline = stub_destroy_pipeline;
+   DestroyPipelineLayout = stub_destroy_layout;
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = make_pipeline((VkRenderPass)(uintptr_t)14, &layout);
+   assert(layout_stage == 2 && layout == layout_handle && pipeline == pipeline_handle);
+   destroy_pipeline_and_layout(pipeline, layout);
+   assert(layout_stage == 4);
+   puts("GPU benchmark pipeline layout lifetime stubs: OK");
+}
+
 int main(void)
 {
    WaitForFences = stub_wait;
@@ -150,5 +237,6 @@ int main(void)
    assert(waits == 2 && resets == 0 && !completed_drain);
    assert(!test_slots[0].submitted && test_slots[1].submitted);
    puts("GPU benchmark fence ownership and failure-accounting stubs: OK");
+   test_pipeline_layout_lifetime();
    return 0;
 }
