@@ -147,7 +147,7 @@ mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayou
          }
          b->type = MALI_DT_UNIFORM_BUFFER;
          b->inline_bytes = src->descriptorCount;
-         b->count = 1;
+         b->count = src->descriptorCount ? 1 : 0;
          b->stride = 1 + inline_slots(src->descriptorCount);
       }
       b->imm_off = MALI_NO_IMM_SAMPLER;
@@ -488,6 +488,38 @@ write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, VkDe
    }
 }
 
+/* Inline descriptor counts and array elements are bytes. Consecutive updates
+ * skip zero-count bindings, including binding numbers absent from the layout.
+ * Each nonempty block has its own buffer header and padded data allocation. */
+static const struct mali_lbinding *
+inline_binding(const struct mali_dsl *l, uint32_t *binding, uint32_t *offset)
+{
+   while (*binding < l->nbindings) {
+      const struct mali_lbinding *b = &l->b[*binding];
+      if (b->count) {
+         if (!b->inline_bytes) return NULL;
+         if (*offset < b->inline_bytes) return b;
+         *offset -= b->inline_bytes;
+      }
+      (*binding)++;
+   }
+   return NULL;
+}
+
+/* Retain the old no-write behavior for a range that leaves the inline bindings. */
+static bool
+inline_range_valid(const struct mali_dsl *l, uint32_t binding, uint32_t offset, uint32_t bytes)
+{
+   while (bytes) {
+      const struct mali_lbinding *b = inline_binding(l, &binding, &offset);
+      if (!b) return false;
+      uint32_t n = MIN2(bytes, b->inline_bytes - offset);
+      bytes -= n;
+      offset += n;
+   }
+   return true;
+}
+
 void
 mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
 {
@@ -495,10 +527,15 @@ mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
    uint32_t binding = w->dstBinding, elem = w->dstArrayElement;
    if (w->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
       const VkWriteDescriptorSetInlineUniformBlock *ib = vk_find_struct_const(w->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
-      if (!ib || binding >= l->nbindings || !l->b[binding].inline_bytes) return;
-      const struct mali_lbinding *b = &l->b[binding];
-      if (elem > b->inline_bytes || w->descriptorCount > b->inline_bytes - elem) return;
-      memcpy(s->cpu + (size_t)(b->slot + 1) * MALI_DESC_SLOT_SIZE + elem, ib->pData, w->descriptorCount);
+      if (!ib || !inline_range_valid(l, binding, elem, w->descriptorCount)) return;
+      uint32_t copied = 0;
+      while (copied < w->descriptorCount) {
+         const struct mali_lbinding *b = inline_binding(l, &binding, &elem);
+         uint32_t n = MIN2(w->descriptorCount - copied, b->inline_bytes - elem);
+         memcpy(s->cpu + (size_t)(b->slot + 1) * MALI_DESC_SLOT_SIZE + elem, (const uint8_t *)ib->pData + copied, n);
+         copied += n;
+         elem += n;
+      }
       return;
    }
    for (uint32_t i = 0; i < w->descriptorCount; i++) {
@@ -527,11 +564,21 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
       dst->wrote_full = true;
    const struct mali_lbinding *sb = &src->layout->b[c->srcBinding], *db = &dst->layout->b[c->dstBinding];
    if (sb->inline_bytes || db->inline_bytes) {   /* inline block: dstArrayElement/srcArrayElement are byte offsets, descriptorCount bytes */
-      if (!sb->inline_bytes || !db->inline_bytes || c->srcArrayElement > sb->inline_bytes || c->dstArrayElement > db->inline_bytes ||
-          c->descriptorCount > sb->inline_bytes - c->srcArrayElement || c->descriptorCount > db->inline_bytes - c->dstArrayElement)
+      if (!inline_range_valid(src->layout, c->srcBinding, c->srcArrayElement, c->descriptorCount) ||
+          !inline_range_valid(dst->layout, c->dstBinding, c->dstArrayElement, c->descriptorCount))
          return;
-      memmove(dst->cpu + (size_t)(db->slot + 1) * MALI_DESC_SLOT_SIZE + c->dstArrayElement,
-              src->cpu + (size_t)(sb->slot + 1) * MALI_DESC_SLOT_SIZE + c->srcArrayElement, c->descriptorCount);
+      uint32_t sbi = c->srcBinding, dbi = c->dstBinding, se = c->srcArrayElement, de = c->dstArrayElement;
+      uint32_t left = c->descriptorCount;
+      while (left) {
+         sb = inline_binding(src->layout, &sbi, &se);
+         db = inline_binding(dst->layout, &dbi, &de);
+         uint32_t n = MIN3(left, sb->inline_bytes - se, db->inline_bytes - de);
+         memmove(dst->cpu + (size_t)(db->slot + 1) * MALI_DESC_SLOT_SIZE + de,
+                 src->cpu + (size_t)(sb->slot + 1) * MALI_DESC_SLOT_SIZE + se, n);
+         left -= n;
+         se += n;
+         de += n;
+      }
       return;
    }
    /* spec: a copy that runs past the end of a binding continues into the next consecutive binding, on both sides */
