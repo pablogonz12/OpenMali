@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fixture test: bench2 metrics()/agg() carry 1% low, >25 ms and >50 ms, and report() prints them for offscreen runs too."""
-import importlib.machinery, importlib.util, json, os, tempfile, unittest
+import importlib.machinery, importlib.util, json, os, sys, tempfile, unittest
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ld = importlib.machinery.SourceFileLoader("bench2mod", os.path.join(HERE, "bench2"))
@@ -68,6 +70,40 @@ class T(unittest.TestCase):
                 self.assertIn(f"| {offscreen_fps} | 123.4 | 11 | 22 | 0.50 | 1.00 |", metric_row)
                 self.assertEqual(metric_row.count("|"), 19)
 
+
+    def test_report_only_binds_all_paths_before_device_discovery(self):
+        names = ("results.jsonl", "menu.jsonl", "pending.json", "RESULTS.md")
+        for explicit_output in (False, True):
+            with self.subTest(explicit_output=explicit_output), tempfile.TemporaryDirectory() as d:
+                default, out = Path(d, "bench"), Path(d, "out")
+                selected, other = (out, default) if explicit_output else (default, out)
+                contents = ("", "", "{}", "original report\n")
+                for folder in (default, out):
+                    folder.mkdir()
+                    for name, value in zip(names, contents):
+                        (folder / name).write_text(value, encoding="utf-8")
+                cli = ["bench2", "--report"] + (["--out", str(out)] if explicit_output else [])
+                original_report = B.report
+                defaults = dict(zip(("JSONL", "MENU", "PENDING", "MD"),
+                                    (str(default / name) for name in names)))
+
+                def check_report():
+                    self.assertEqual((B.JSONL, B.MENU, B.PENDING, B.MD),
+                                     tuple(str(selected / name) for name in names))
+                    return original_report()
+
+                denied = AssertionError("report-only must not touch devices")
+                with mock.patch.object(sys, "argv", cli), \
+                     mock.patch.multiple(B, **defaults, RAW=str(default / "raw"),
+                                         WAIT=[0], COMMIT=[None], REF=[None]), \
+                     mock.patch.object(B, "report", side_effect=check_report) as report, \
+                     mock.patch.object(B.L, "load_devices", side_effect=denied), \
+                     mock.patch.object(B.L, "load_config", side_effect=denied), \
+                     mock.patch.object(B, "Phone", side_effect=denied):
+                    B.main()
+                    report.assert_called_once_with()
+                self.assertNotEqual((selected / "RESULTS.md").read_text(encoding="utf-8"), contents[-1])
+                self.assertEqual((other / "RESULTS.md").read_text(encoding="utf-8"), contents[-1])
 
     def test_report_distinguishes_complete_partial_and_unknown_repeats(self):
         inputs = (
