@@ -1271,6 +1271,12 @@ test_clear_words(void)
    u[0] = 7; u[1] = 0; u[2] = 0; u[3] = 0;
    memcpy(f, u, sizeof f);
    check_clear_words(VK_FORMAT_A8B8G8R8_UINT_PACK32, f, 0x00000007, 0x00000007, 0x00000007, 0x00000007, "A8B8G8R8_UINT");
+
+   /* Low sRGB red rounds from 0.001 * 12.92 * 255 to 3; linear alpha rounds to 0. */
+   const float srgb_low[4] = { 0.001f, 0.0f, 1.0f, 0.001f };
+   check_clear_words(VK_FORMAT_R8G8B8A8_SRGB, srgb_low,
+                     0x00ff0003, 0x00ff0003, 0x00ff0003, 0x00ff0003,
+                     "RGBA8 sRGB low red and linear alpha");
 }
 
 /* fillModeNonSolid triangle assembly (mali_poly_assemble): per assembled triangle, no incomplete primitives, restart markers removed. */
