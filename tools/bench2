@@ -555,7 +555,7 @@ def main():
     ap.add_argument("--tri-n", type=int, default=0, help="override the triangle draw count (default 20000)")
     ap.add_argument("--budget", type=int, default=230, help="seconds per call before it stops and asks to be rerun (resumes from bench/raw; rule: chunks <= 4 min)")
     ap.add_argument("--wait", type=int, default=0, help="wait up to N s for the phone lock (one blocking flock, like qsafe); default: busy = pending")
-    ap.add_argument("--out", help="write results.jsonl/pending.json/raw/ under DIR instead of bench/ (the farm bench suite; no RESULTS.md regeneration)")
+    ap.add_argument("--out", help="use DIR instead of bench/; benchmarks write receipts without regenerating RESULTS.md, while --report reads and writes only in DIR")
     ap.add_argument("--best", help="best-settings file (default bench/best.json; the farm keeps its own)")
     ap.add_argument("--mdb", help="mdbench-aarch64 binary (default bench/mdbench/out/mdbench-aarch64)")
     ap.add_argument("--commit", help="commit label recorded in the rows (default: HEAD of this checkout)")
@@ -568,7 +568,7 @@ def main():
     WAIT[0] = a.wait
     if a.cpus:
         PIN[0] = f"taskset -c {a.cpus} "
-    global JSONL, MD, RAW, MDB, PENDING
+    global JSONL, MD, MENU, RAW, MDB, PENDING
     if a.out:
         os.makedirs(a.out, exist_ok=True)
         JSONL, RAW, PENDING = os.path.join(a.out, "results.jsonl"), os.path.join(a.out, "raw"), os.path.join(a.out, "pending.json")
@@ -582,6 +582,8 @@ def main():
     if a.ours_env is not None:
         OVR["env"] = a.ours_env.split()
     if a.report:
+        if a.out:
+            MD, MENU = os.path.join(a.out, "RESULTS.md"), os.path.join(a.out, "menu.jsonl")
         return report()
     if a.list:
         for k, v in WORK.items():

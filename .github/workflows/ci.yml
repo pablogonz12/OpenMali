@@ -68,7 +68,7 @@ jobs:
         run: |
           [[ -f tools/bench2 && ! -L tools/bench2 ]]
           [[ -f tools/test_bench2_report.py && ! -L tools/test_bench2_report.py ]]
-          timeout --kill-after=2s 20s python3 -I -B tools/test_bench2_report.py -v T.test_report_has_offscreen_columns T.test_report_distinguishes_complete_partial_and_unknown_repeats
+          timeout --kill-after=2s 20s python3 -I -B tools/test_bench2_report.py -v T.test_report_has_offscreen_columns T.test_report_distinguishes_complete_partial_and_unknown_repeats T.test_report_only_binds_all_paths_before_device_discovery
 
   # Job B: build the ICD for the host against a pinned Mesa and run vk/check.sh on the fake backend.
   # Covered: the whole vk/check.sh (loader and direct dlopen on fake v11/v13, caps, queue, fault injection, resources,
