@@ -212,6 +212,17 @@ immediately before any driver-mode measurement.
 
 ## Measuring
 
+| Evidence | What a pass establishes | What it does not establish |
+|---|---|---|
+| Mocked pacing tests ([#500 CI](https://github.com/pablogonz12/OpenMali/actions/runs/47591440627)) | The reporting code handles the supplied timing samples as expected. | No device or game ran in these tests. |
+| Software Vulkan ([#504 check](https://github.com/pablogonz12/OpenMali/actions/runs/47592727202/job/145902581109#step:14:1)) | The offscreen RGBA8 test preserved the expected pixels across partial draws on llvmpipe. | Not a Mali GPU, Steam scene, or presentation test. |
+| Stock DroidDeck phone run | Captures establish what rendered in that scene on the verified backend. | Intact screenshots alone do not measure motion or rule out artifacts in other scenes. |
+
+For a Steam or gameplay FPS claim, record the source commit, loaded binary SHA-256,
+backend, scene, resolution, refresh, environment and restore result. Require three
+matched 30-second samples with artifact-free captures. If the timing source cannot
+distinguish unique frames, report its own metric and mark **unique FPS not measured**.
+
 - Label the point of measurement: producer submits, recorder packets, Android layer timing and physical display updates are different metrics. Gamescope refresh and an on-screen HUD do not by themselves count distinct frames shown.
 - Identify the target layer and verify capture coverage before treating SurfaceFlinger timestamps as layer cadence. Validate any physical-display claim independently.
 - 3 reps of 30 s, median, and every point keeps its rep count and `panel_hz`.
