@@ -35,12 +35,15 @@ class T(unittest.TestCase):
         off = dict(fps=600.0, low1=123.4, over25=11, over50=22, cpu_ms=0.5, gpu_ms=1.0)
         row = {"date": "2026-11-19", "phone": "px", "class": "v13", "driver": "ours", "version": "abc", "commit": "abc", "variant": "triangle-3k",
                "bench": "triangle", "presented": pres, "offscreen": off, "best_settings": "s"}
+        cube = dict(row, phone="cube-complete", variant="cube-720p", bench="cube",
+                    presented=dict(pres, fps=420.0), offscreen=dict(off, fps=840.0))
         with tempfile.TemporaryDirectory() as d:
             jl, md = os.path.join(d, "r.jsonl"), os.path.join(d, "R.md")
-            open(jl, "w").write(json.dumps(row) + "\n")
+            with open(jl, "w") as out:
+                out.writelines(json.dumps(receipt) + "\n" for receipt in (row, cube))
             pending = os.path.join(d, "pending.json")
             with open(pending, "w") as out:
-                json.dump({"pending-fixture": "needs a focus recheck"}, out)
+                json.dump({"pending-fixture": "needs a focus recheck", "px": "a later receipt is pending"}, out)
             old = (B.JSONL, B.MD, B.MENU, B.PENDING)
             B.JSONL, B.MD, B.MENU, B.PENDING = jl, md, os.path.join(d, "none.jsonl"), pending
             try:
@@ -53,11 +56,17 @@ class T(unittest.TestCase):
         self.assertEqual(t.count("## Pending by phone"), 1)
         self.assertIn("Workload, variant, and driver scope are not recorded.", t)
         self.assertEqual(t.count("- pending-fixture: needs a focus recheck"), 1)
+        self.assertEqual(t.count("- px: a later receipt is pending"), 1)
         self.assertNotIn("| pending-fixture |", t)
-        self.assertIn("| 600.0 | 123.4 | 11 | 22 | 0.50 | 1.00 |", t)
-        for l in t.splitlines():                                    # every table row has the header's column count
-            if l.startswith("| px"):
-                self.assertEqual(l.count("|"), 19)
+        for alias, variant, presented_fps, offscreen_fps in (
+            ("px", "triangle-3k", "300.0", "600.0"),
+            ("cube-complete", "cube-720p", "420.0", "840.0"),
+        ):
+            with self.subTest(alias=alias):
+                metric_row, = [line for line in t.splitlines() if line.startswith(f"| {alias} |")]
+                self.assertIn(f"| {variant} | {presented_fps} |", metric_row)
+                self.assertIn(f"| {offscreen_fps} | 123.4 | 11 | 22 | 0.50 | 1.00 |", metric_row)
+                self.assertEqual(metric_row.count("|"), 19)
 
 
     def test_report_distinguishes_complete_partial_and_unknown_repeats(self):
