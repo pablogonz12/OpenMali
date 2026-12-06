@@ -46,6 +46,7 @@ class T(unittest.TestCase):
                 B.JSONL, B.MD, B.MENU, B.PENDING = old
             t = open(md).read()
         self.assertIn("off 1% low | off >25 ms | off >50 ms", t)
+        self.assertIn("FPS is benchmark throughput, not displayed frame cadence.", t)
         self.assertIn("| 600.0 | 123.4 | 11 | 22 | 0.50 | 1.00 |", t)
         for l in t.splitlines():                                    # every table row has the header's column count
             if l.startswith("| px"):
