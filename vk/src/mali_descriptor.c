@@ -583,6 +583,39 @@ mali_dset_update_template(struct mali_dset *s, const struct vk_descriptor_update
       }
       VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = en->binding,
                                  .dstArrayElement = en->array_element, .descriptorCount = 1, .descriptorType = en->type };
+      /* Batch tightly packed Vulkan arrays in one write. That write keeps its
+       * binding cursor when it spills, instead of rescanning from the first
+       * binding for every element. A single element also needs no stride loop;
+       * custom and zero strides on arrays keep the old path. */
+      if (en->array_count && (en->array_count == 1 || en->stride)) {
+         size_t packed_stride;
+         const char *p = (const char *)data + en->offset;
+         switch (en->type) {
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            packed_stride = sizeof(VkDescriptorImageInfo);
+            w.pImageInfo = (const void *)p;
+            break;
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            packed_stride = sizeof(VkBufferView);
+            w.pTexelBufferView = (const void *)p;
+            break;
+         default:
+            packed_stride = sizeof(VkDescriptorBufferInfo);
+            w.pBufferInfo = (const void *)p;
+            break;
+         }
+         if (en->array_count == 1 || en->stride == packed_stride) {
+            w.descriptorCount = en->array_count;
+            mali_dset_write(s, &w);
+            continue;
+         }
+         w.pImageInfo = NULL; w.pTexelBufferView = NULL; w.pBufferInfo = NULL;
+      }
       for (uint32_t i = 0; i < en->array_count; i++) {
          const char *p = (const char *)data + en->offset + i * en->stride;
          /* one element at a time: the user stride may differ from the Vulkan struct size */
