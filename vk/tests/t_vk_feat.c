@@ -2,7 +2,7 @@
 /* R4-B2: behaviour tests for the DXVK-required core features, one test per feature (the honesty rule: a feature is advertised only
  * with a passing test here or in t_vk_draw). Loader-free like t_vk_draw. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
+ *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|storfmt_ext|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
  *
  * A case whose feature is not advertised prints "skipped" (so it can be run against the driver before the bit is flipped:
  * the flip is made, the test run, and reverted if it fails). Pixels are checked only on hardware (fake backend renders nothing).
@@ -28,6 +28,7 @@ static int g_ycbcr, g_imageless;
 static int g_tf;   /* VK_EXT_transform_feedback advertised (default on; MALI_EXPERIMENTAL_TF=0 opts out) */
 static const VkSpecializationInfo *g_spec_fs;   /* make_pipe: specialization info of the fragment stage (test spec) */
 static VkPhysicalDevice g_pd;
+static PFN_vkGetPhysicalDeviceImageFormatProperties2 g_ifp2;
 static PFN_vkGetPhysicalDeviceProperties2 g_gp2;   /* properties2, resolved in main: used by imgmax too */
 static VkPhysicalDeviceFeatures g_feat;
 static VkPhysicalDeviceProperties g_props;
@@ -1697,6 +1698,11 @@ storfmt_one(struct tgt *t, const struct sfmt *f, int nf)
       ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
       ii.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
       ii.pNext = &list;
+      VkPhysicalDeviceImageFormatInfo2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = ii.pNext,
+         .format = ii.format, .type = ii.imageType, .tiling = ii.tiling, .usage = ii.usage, .flags = ii.flags};
+      VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+      CHECK(g_ifp2 && g_ifp2(g_pd, &query, &props) == VK_SUCCESS && (props.imageFormatProperties.sampleCounts & ii.samples),
+            "packed image with R32_UINT storage view must be supported");
    }
    VkImage img;
    VkDeviceMemory mem;
@@ -1811,7 +1817,6 @@ static const struct sfmt sfmts_core[] = {
    {"rgba8", 37, 4, 8, 'U'}, {"rgba8_snorm", 38, 4, 8, 'S'}, {"rgba8ui", 41, 4, 8, 'u'}, {"rgba8i", 42, 4, 8, 'i'},
    {"r32ui", 98, 1, 32, 'u'}, {"r32i", 99, 1, 32, 'i'}, {"r32f", 100, 1, 32, 'F'},
    {"rgba32ui", 107, 4, 32, 'u'}, {"rgba32i", 108, 4, 32, 'i'}, {"rgba32f", 109, 4, 32, 'F'},
-   {"r32ui_view_on_packed_sint", VK_FORMAT_R32_UINT, 1, 32, 'u', VK_FORMAT_A2B10G10R10_SINT_PACK32},
 };
 
 static int
@@ -1828,10 +1833,25 @@ test_storfmt_nf(void)
    return pass == n;
 }
 
+static int
+test_storfmt_ext(void)
+{
+   CHECK(g_feat.shaderStorageImageWriteWithoutFormat, "extended storage view requires unformatted writes");
+   const struct sfmt f = {"r32ui_view_on_packed_sint", VK_FORMAT_R32_UINT, 1, 32, 'u', VK_FORMAT_A2B10G10R10_SINT_PACK32};
+   struct tgt t;
+   if (!tgt_create(&t)) return 0;
+   int ok = storfmt_one(&t, &f, 1);
+   tgt_destroy(&t);
+   if (ok) {
+      if (g_fake) puts("{\"test\":\"storfmt_ext\",\"submitted\":true,\"skipped\":\"texel readback: fake backend\",\"ok\":true}");
+      else puts("{\"test\":\"storfmt_ext\",\"submitted\":true,\"verified_texels\":16,\"ok\":true}");
+   }
+   return ok;
+}
+
 /* samplerYcbcrConversion: NV12 (G8_B8R8_2PLANE_420) sampled through an immutable ycbcr sampler; the driver samples luma (R8) and chroma (R8G8)
  * as two textures and converts in the shader. Chroma is constant so the (linear, siting-shifted) chroma reconstruction does not change the result;
  * luma is a gradient. Three conversions: 709 narrow, 601 full, 709 full with cosited-even siting. Pixels are checked on hardware only. */
-static PFN_vkGetPhysicalDeviceImageFormatProperties2 g_ifp2;
 static PFN_vkGetPhysicalDeviceFormatProperties2 g_fp2;
 
 static void
@@ -4341,6 +4361,7 @@ main(int argc, char **argv)
    if (ok && CASE_ON("tf_default")) ok &= test_tf_default();   /* default-on: the extension must be there with no env */
    if (ok && CASE_ON("storfmt")) ok &= test_storfmt();
    if (ok && CASE_ON("storfmt_nf")) ok &= test_storfmt_nf();
+   if (ok && g_only && CASE_ON("storfmt_ext")) ok &= test_storfmt_ext();
    if (ok && CASE_ON("ycbcr")) ok &= test_ycbcr();
    if (ok && CASE_ON("spec")) ok &= test_spec();
    if (ok && CASE_ON("maint5")) ok &= test_maint5();

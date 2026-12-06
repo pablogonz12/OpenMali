@@ -288,6 +288,18 @@ for g in v11 v13; do
    run "vk_feat provoking $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only provoking
 done
 
+# Submit the mutable R32_UINT storage view separately from the default vk_feat command-stream golden.
+for g in v10 v11 v13; do
+   run "vk_feat storfmt_ext $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU="$g" bash -ceu '
+      status=0
+      receipt=$("$@") || status=$?
+      printf "%s\n" "$receipt"
+      [ "$status" -eq 0 ] || exit "$status"
+      grep -Fxq "{\"test\":\"storfmt_ext\",\"submitted\":true,\"skipped\":\"texel readback: fake backend\",\"ok\":true}" <<<"$receipt"
+      grep -Fxq "{\"pass\":true}" <<<"$receipt"
+   ' storfmt_ext "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only storfmt_ext
+done
+
 # M11: compute through the ICD (fake backend: compile, CS build and submit; results only on hardware).
 # At the advertised 1D limit, prove API completion and require the fake-readback marker.
 for g in v10 v11 v13; do
