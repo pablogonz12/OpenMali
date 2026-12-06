@@ -38,8 +38,11 @@ class T(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             jl, md = os.path.join(d, "r.jsonl"), os.path.join(d, "R.md")
             open(jl, "w").write(json.dumps(row) + "\n")
+            pending = os.path.join(d, "pending.json")
+            with open(pending, "w") as out:
+                json.dump({"pending-fixture": "needs a focus recheck"}, out)
             old = (B.JSONL, B.MD, B.MENU, B.PENDING)
-            B.JSONL, B.MD, B.MENU, B.PENDING = jl, md, os.path.join(d, "none.jsonl"), os.path.join(d, "none.json")
+            B.JSONL, B.MD, B.MENU, B.PENDING = jl, md, os.path.join(d, "none.jsonl"), pending
             try:
                 B.report()
             finally:
@@ -47,6 +50,10 @@ class T(unittest.TestCase):
             t = open(md).read()
         self.assertIn("off 1% low | off >25 ms | off >50 ms", t)
         self.assertIn("FPS is benchmark throughput, not displayed frame cadence.", t)
+        self.assertEqual(t.count("## Pending by phone"), 1)
+        self.assertIn("Workload, variant, and driver scope are not recorded.", t)
+        self.assertEqual(t.count("- pending-fixture: needs a focus recheck"), 1)
+        self.assertNotIn("| pending-fixture |", t)
         self.assertIn("| 600.0 | 123.4 | 11 | 22 | 0.50 | 1.00 |", t)
         for l in t.splitlines():                                    # every table row has the header's column count
             if l.startswith("| px"):

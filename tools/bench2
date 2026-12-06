@@ -528,11 +528,10 @@ def report():
                 out.append(f"| {r['phone']} | {r['class']} | {r['driver']} | {r['version']} | {r['variant']} | {f(p['fps'])} | {f(p['low1'])} | {f(p['over50'], 0)} | {f(p['cpu_ms'], 2)} | {f(p['gpu_ms'], 2)} | "
                            f"{f(o['fps'])} | {f(o.get('low1'))} | {f(o.get('over25'), 0)} | {f(o.get('over50'), 0)} | {f(o['cpu_ms'], 2)} | {f(o['gpu_ms'], 2)} | {r['best_settings']} ({repeat_coverage(r)}) | {r['date']} |")
             out.append("")
-        if pend:
-            out += ["| phone | class | driver | version | variant | pres fps | pres 1% low | pres >50 ms | pres CPU ms | pres GPU ms | off fps | off 1% low | off >25 ms | off >50 ms | off CPU ms (rec+sub) | off GPU ms | best settings | date |",
-                    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
-        for ph, why in sorted(pend.items()):
-            out.append(f"| {ph} | | ours + bridge | | all | pending | | | | | | | | | | | {why} | |")
+        out.append("")
+    if pend:
+        out += ["## Pending by phone", "", "Workload, variant, and driver scope are not recorded.", ""]
+        out.extend(f"- {ph}: {why}" for ph, why in sorted(pend.items()))
         out.append("")
     out += ML.report_lines([r for r in ML.load_rows(MENU) if ML.publishable(r)])
     out += ["Settings swept (rows record the winner): present mode mailbox/fifo/immediate x swapchain images 2/3/4 x frames in flight 1/2/3; ours additionally env sets "
