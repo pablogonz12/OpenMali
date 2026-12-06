@@ -9,6 +9,7 @@
 #include "pan_format.h"
 #include "util/format/u_format.h"
 #include "vk_format.h"
+#include "vk_format_info.h"
 #include "vk_util.h"
 
 #include <string.h>
@@ -268,9 +269,55 @@ mali_format_attr_word0(const struct mali_fmt *f)
 static unsigned
 log2_floor(unsigned v) { unsigned n = 0; while (v >>= 1) n++; return n; }
 
+/* Storage descriptors use the view's format. Keep the image's existing limits on other usages, and
+ * intersect them with the formats that can actually be viewed when the application supplies a list. */
+static VkFormatFeatureFlags
+extended_storage_features(unsigned arch, VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage,
+                          VkImageCreateFlags flags, const VkImageFormatListCreateInfo *list, VkFormatFeatureFlags native)
+{
+   const bool mutable_format = flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   const bool listed = list && list->viewFormatCount;
+   const bool attachment = usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+   const VkImageUsageFlags supported = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   if (!(native & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && (usage & ~supported)) return 0;
+   if (attachment) {
+      /* target_of() resolves the base render target before res_image_view() applies the view format. */
+      bool renderable;
+      mali_rtfmt_find(format, &renderable);
+      if (!renderable || !(native & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+   }
+   if (!listed && (!mutable_format || (native & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))) return native;
+
+   const struct vk_format_class_info *cls = vk_format_get_class_info(format);
+   const VkFormat *formats = listed ? list->pViewFormats : cls->formats;
+   uint32_t count = listed ? list->viewFormatCount : cls->format_count;
+   VkFormatFeatureFlags features = listed ? 0 : native;
+   const VkFormatFeatureFlags limit = native | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+   for (uint32_t i = 0; i < count; i++) {
+      if (formats[i] == format) {
+         features |= native;
+      } else {
+         struct mali_fmt view;
+         if (!mutable_format || !mali_format_get(arch, formats[i], &view) ||
+             (listed && vk_format_get_class_info(formats[i]) != cls)) continue;
+         VkFormatFeatureFlags vf = tiling == VK_IMAGE_TILING_LINEAR ? view.linear : view.optimal;
+         if (attachment && (vf & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            bool renderable;
+            mali_rtfmt_find(formats[i], &renderable);
+            if (!renderable) vf &= ~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+         }
+         features |= vf;
+      }
+      if ((features & limit) == limit) break;
+   }
+   if (attachment && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+   return features & limit;
+}
+
 VkResult
 mali_image_format_properties(unsigned arch, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
-                             VkImageCreateFlags flags, VkImageFormatProperties *out)
+                             VkImageCreateFlags flags, const VkImageFormatListCreateInfo *list, VkImageFormatProperties *out)
 {
    memset(out, 0, sizeof *out);
    struct mali_fmt f;
@@ -288,9 +335,13 @@ mali_image_format_properties(unsigned arch, VkFormat format, VkImageType type, V
                 VK_IMAGE_CREATE_PROTECTED_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   const VkFormatFeatureFlags feat = tiling == VK_IMAGE_TILING_LINEAR ? f.linear : f.optimal;
-   if (!feat) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   const VkFormatFeatureFlags native = tiling == VK_IMAGE_TILING_LINEAR ? f.linear : f.optimal;
+   if (!native) return VK_ERROR_FORMAT_NOT_SUPPORTED;
    const bool ds = f.has_depth || f.has_stencil;
+   VkFormatFeatureFlags feat = native;
+   if ((flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) && (usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+       !ds && !f.compressed && !f.ycbcr)
+      feat = extended_storage_features(arch, format, tiling, usage, flags, list, native);
 
    if ((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && !(feat & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && !(feat & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -341,7 +392,7 @@ mali_image_format_properties(unsigned arch, VkFormat format, VkImageType type, V
       out->maxMipLevels = 1;
       out->maxArrayLayers = 1;
    } else if (type == VK_IMAGE_TYPE_2D && !(flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && !f.compressed &&
-              !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && (feat & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+              !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && (native & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
       if (mali_experimental_msaa())
          out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;   /* Mali: 1 and 4 (16x is not wired); gated like 4x pipelines */
    }
@@ -435,7 +486,8 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysic
       if (!mi || mi->drmFormatModifier != mali_wsi_modifier) return VK_ERROR_FORMAT_NOT_SUPPORTED;
       tiling = VK_IMAGE_TILING_LINEAR;
    }
-   VkResult r = mali_image_format_properties(pdev_arch(pd), info->format, info->type, tiling, info->usage, info->flags,
+   const VkImageFormatListCreateInfo *list = vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   VkResult r = mali_image_format_properties(pdev_arch(pd), info->format, info->type, tiling, info->usage, info->flags, list,
                                              &p->imageFormatProperties);
    if (r != VK_SUCCESS) return r;
    /* gamescope sizes its descriptor pool from this: NV12 through a conversion is a 3-slot element (luma view, chroma view, sampler) where

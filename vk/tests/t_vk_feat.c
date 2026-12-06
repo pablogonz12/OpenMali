@@ -1647,7 +1647,8 @@ test_wide(void)
 }
 
 /* shaderStorageImageExtendedFormats: write a known texel through imageStore into every spec-listed extended format, copy out, compare bytes. */
-struct sfmt { const char *q; VkFormat f; int n, bits; char kind; };  /* kind: U unorm, S snorm, u uint, i sint, F float; special: n=0 packed */
+/* kind: U unorm, S snorm, u uint, i sint, F float; special: n=0 packed. image_format optionally selects a different base for a mutable view. */
+struct sfmt { const char *q; VkFormat f; int n, bits; char kind; VkFormat image_format; };
 static const struct sfmt sfmts[] = {
    {"r8", 9, 1, 8, 'U'}, {"r8_snorm", 10, 1, 8, 'S'}, {"r8ui", 13, 1, 8, 'u'}, {"r8i", 14, 1, 8, 'i'},
    {"rg8", 16, 2, 8, 'U'}, {"rg8_snorm", 17, 2, 8, 'S'}, {"rg8ui", 20, 2, 8, 'u'}, {"rg8i", 21, 2, 8, 'i'},
@@ -1689,6 +1690,14 @@ storfmt_one(struct tgt *t, const struct sfmt *f, int nf)
    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f->f, .extent = {4, 4, 1},
                            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+   VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = 2, .pViewFormats = (VkFormat[]){f->image_format, f->f}};
+   if (f->image_format) {
+      ii.format = f->image_format;
+      ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      ii.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      ii.pNext = &list;
+   }
    VkImage img;
    VkDeviceMemory mem;
    VkMemoryRequirements mr;
@@ -1699,6 +1708,8 @@ storfmt_one(struct tgt *t, const struct sfmt *f, int nf)
    CHECK(BindImageMemory(dev, img, mem, 0) == VK_SUCCESS, "bind");
    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f->f,
                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   VkImageViewUsageCreateInfo view_usage = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_STORAGE_BIT};
+   if (f->image_format) vi.pNext = &view_usage;
    VkImageView view;
    CHECK(CreateImageView(dev, &vi, NULL, &view) == VK_SUCCESS, "view");
    VkDescriptorSetLayoutBinding b = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
@@ -1800,6 +1811,7 @@ static const struct sfmt sfmts_core[] = {
    {"rgba8", 37, 4, 8, 'U'}, {"rgba8_snorm", 38, 4, 8, 'S'}, {"rgba8ui", 41, 4, 8, 'u'}, {"rgba8i", 42, 4, 8, 'i'},
    {"r32ui", 98, 1, 32, 'u'}, {"r32i", 99, 1, 32, 'i'}, {"r32f", 100, 1, 32, 'F'},
    {"rgba32ui", 107, 4, 32, 'u'}, {"rgba32i", 108, 4, 32, 'i'}, {"rgba32f", 109, 4, 32, 'F'},
+   {"r32ui_view_on_packed_sint", VK_FORMAT_R32_UINT, 1, 32, 'u', VK_FORMAT_A2B10G10R10_SINT_PACK32},
 };
 
 static int
