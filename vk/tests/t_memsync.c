@@ -34,6 +34,34 @@ extern unsigned kb_fake_memsync_count(uint64_t va);
  * type 2 (device->CPU) copies it back, so a skipped sync is observable as stale data. */
 extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t len);
 
+/* Only the focused test thread uses a synthetic clock or injects synthetic lock time. */
+#define WAIT_LOCK_PROFILE_TICK_NS 17u
+#define WAIT_LOCK_PROFILE_DELAY_NS 250000u
+static _Thread_local bool profile_clock_enabled, profile_capture_next_lock;
+static _Thread_local uint64_t profile_clock_ns, profile_lock_entry_ns, profile_next_lock_delay_ns;
+
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
+{
+   if (!profile_clock_enabled || clock != CLOCK_MONOTONIC)
+      return __real_clock_gettime(clock, ts);
+   profile_clock_ns += WAIT_LOCK_PROFILE_TICK_NS;
+   ts->tv_sec = profile_clock_ns / 1000000000u;
+   ts->tv_nsec = profile_clock_ns % 1000000000u;
+   return 0;
+}
+
+int __real_pthread_mutex_lock(pthread_mutex_t *);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex)
+{
+   if (profile_clock_enabled && profile_capture_next_lock) {
+      profile_lock_entry_ns = profile_clock_ns;
+      profile_clock_ns += profile_next_lock_delay_ns;
+      profile_capture_next_lock = false;
+   }
+   return __real_pthread_mutex_lock(mutex);
+}
+
 static struct kb_ctx *injected_ctx;
 int __real_kb_fence_wait_observe(struct kb_ctx *, int, int, void (*)(const struct kb_event *, void *), void *);
 int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
@@ -78,8 +106,61 @@ race_waiter(void *arg)
    return NULL;
 }
 
-int main(void)
+static int test_profile_wait_lock(void)
 {
+   const struct mali_backend_ops *b = &mali_backend_kbase;
+   struct mali_gpu_info gi = {.arch_major = 11, .uapi_major = 1, .uapi_minor = 21, .core_count = 2};
+   struct mali_kdev *k;
+   if (b->device_create(&gi, &k)) { printf("FAIL  wait-lock profile device_create\n"); return 1; }
+   int event = eventfd(0, EFD_CLOEXEC);
+   if (event < 0) { b->device_destroy(k); return 1; }
+
+   const bool profile = getenv("MALI_PROF") != NULL;
+   struct mali_wait_prof before = mali_wait_prof;
+   profile_clock_enabled = true;
+   int result = b->fence_wait(k, event, 0);
+   profile_clock_enabled = false;
+   EXPECT(result == -ETIMEDOUT && profile_clock_ns == 0 &&
+          mali_wait_prof.wait_lock_ns == before.wait_lock_ns &&
+          mali_wait_prof.kb_calls == before.kb_calls,
+          "pending timeout-zero poll never enters the timed lock or backend wait");
+
+   uint64_t ready = 1, backend_ns = 0;
+   if (write(event, &ready, sizeof ready) != sizeof ready) {
+      close(event);
+      b->device_destroy(k);
+      return 1;
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      before = mali_wait_prof;
+      uint64_t delay = i ? WAIT_LOCK_PROFILE_DELAY_NS : 0;
+      profile_clock_ns = 0;
+      profile_next_lock_delay_ns = delay;
+      profile_capture_next_lock = profile_clock_enabled = true;
+      result = b->fence_wait(k, event, 10);
+      profile_clock_enabled = false;
+      uint64_t backend_delta = mali_wait_prof.kb_ns - before.kb_ns;
+      EXPECT(result == 0 && !profile_capture_next_lock &&
+             mali_wait_prof.fence_calls - before.fence_calls == profile &&
+             mali_wait_prof.kb_calls - before.kb_calls == profile,
+             "blocking wait preserves return and profile count (profile=%d, simulated=%u)", profile, i);
+      EXPECT(profile_lock_entry_ns == (profile ? 3u : 2u) * WAIT_LOCK_PROFILE_TICK_NS,
+             "only enabled profiling reads the additional clock before the lock (profile=%d)", profile);
+      EXPECT(mali_wait_prof.wait_lock_ns - before.wait_lock_ns ==
+             (profile ? WAIT_LOCK_PROFILE_TICK_NS + delay : 0) &&
+             (profile ? backend_delta > 0 && (!i || backend_delta == backend_ns) : backend_delta == 0),
+             "mutex elapsed is separate from backend wait (profile=%d, simulated=%u)", profile, i);
+      backend_ns = backend_delta;
+   }
+   close(event);
+   b->device_destroy(k);
+   return fails != 0;
+}
+
+int main(int argc, char **argv)
+{
+   if (argc == 2 && !strcmp(argv[1], "--profile-wait-lock"))
+      return test_profile_wait_lock();
    const struct mali_backend_ops *b = &mali_backend_kbase;
    struct mali_gpu_info gi = {.arch_major = 11, .uapi_major = 1, .uapi_minor = 21, .core_count = 2};
    struct mali_kdev *k;
