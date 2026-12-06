@@ -15,6 +15,8 @@ enum { WIDTH = 1088, HEIGHT = 64, MAX_IMAGES = 32, MAX_PROBES = 16 };
 static const uint64_t WAIT = 1000000000;
 static const VkImageUsageFlags USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
+#include "wsi_history_oracle.h"
+
 static bool digits(const char *s)
 {
     if (!s || *s++ != ':' || !*s) return false;
@@ -44,7 +46,10 @@ int main(int argc, char **argv)
 {
     const char *display = getenv("DISPLAY");
     const char *icd = getenv("VK_DRIVER_FILES"), *legacy = getenv("VK_ICD_FILENAMES");
-    if (argc != 3 || strcmp(argv[1], "--private-display") || !digits(display) ||
+    const bool pixels = argc == 4 && (!strcmp(argv[3], "--history-pixels") ||
+                                      !strcmp(argv[3], "--history-negative"));
+    const bool negative = pixels && !strcmp(argv[3], "--history-negative");
+    if ((!pixels && argc != 3) || strcmp(argv[1], "--private-display") || !digits(display) ||
         strcmp(argv[2], display))
         return status("REFUSED", "EXPLICIT_PRIVATE_XCB_REQUIRED", 2);
     if (!icd || *icd != '/' || strchr(icd, ':') || !legacy || strcmp(icd, legacy))
@@ -59,6 +64,10 @@ int main(int argc, char **argv)
     bool visit_incomplete = false;
     VkSemaphore done_sem[MAX_IMAGES] = {0};
     VkImage image[MAX_IMAGES] = {0};
+    struct HistoryIo history = {0};
+    int image_scene[MAX_IMAGES], scene = 0;
+    for (uint32_t i = 0; i < MAX_IMAGES; ++i) image_scene[i] = -1;
+    const VkImageUsageFlags use = USAGE | (pixels ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     bool initialized[MAX_IMAGES] = {0};
     uint32_t last_present[MAX_IMAGES] = {0};
     xcb_connection_t *xc = NULL;
@@ -142,8 +151,9 @@ int main(int argc, char **argv)
     VkSurfaceCapabilitiesKHR caps;
     VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps));
     printf("supportedUsageFlags=0x%x requiredUsageFlags=0x%x minImages=%u maxImages=%u\n",
-           caps.supportedUsageFlags, USAGE, caps.minImageCount, caps.maxImageCount);
+           caps.supportedUsageFlags, use, caps.minImageCount, caps.maxImageCount);
     if ((caps.supportedUsageFlags & USAGE) != USAGE) UNSUP("COLOR_ATTACHMENT_OR_TRANSFER_SRC");
+    if (pixels && (caps.supportedUsageFlags & use) != use) UNSUP("HISTORY_TRANSFER_DST_USAGE");
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) extent = (VkExtent2D){WIDTH, HEIGHT};
     if (extent.width != WIDTH || extent.height != HEIGHT ||
@@ -162,7 +172,8 @@ int main(int argc, char **argv)
         if (f != VK_FORMAT_B8G8R8A8_UNORM && f != VK_FORMAT_R8G8B8A8_UNORM) continue;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(gpu, f, &fp);
-        VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                     (pixels ? VK_FORMAT_FEATURE_TRANSFER_DST_BIT : 0);
         if ((fp.optimalTilingFeatures & needed) == needed) { format = formats[i]; break; }
     }
     if (format.format == VK_FORMAT_UNDEFINED) UNSUP("RGBA8_TRANSFER_FORMAT");
@@ -181,7 +192,7 @@ int main(int argc, char **argv)
     if (request < 2) UNSUP("MULTI_IMAGE_COUNT");
     VkSwapchainCreateInfoKHR ci = {.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface=surface, .minImageCount=request, .imageFormat=format.format, .imageColorSpace=format.colorSpace,
-        .imageExtent=extent, .imageArrayLayers=1, .imageUsage=USAGE, .imageSharingMode=VK_SHARING_MODE_EXCLUSIVE,
+        .imageExtent=extent, .imageArrayLayers=1, .imageUsage=use, .imageSharingMode=VK_SHARING_MODE_EXCLUSIVE,
         .preTransform=caps.currentTransform, .compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode=VK_PRESENT_MODE_FIFO_KHR, .clipped=VK_TRUE};
     VK(vkCreateSwapchainKHR(dev, &ci, NULL, &chain));
@@ -189,6 +200,11 @@ int main(int argc, char **argv)
     if (n < request || n > MAX_IMAGES) FAIL("ACTUAL_IMAGE_COUNT");
     VK(vkGetSwapchainImagesKHR(dev, chain, &n, image));
     printf("actual_images=%u\n", n);
+    if (pixels) {
+        VkResult hr = history_io_init(gpu, dev, &history);
+        if (hr == VK_ERROR_FEATURE_NOT_PRESENT) UNSUP("HISTORY_COHERENT_READBACK");
+        if (hr != VK_SUCCESS) FAIL("HISTORY_READBACK_ALLOCATION");
+    }
 
     VkSemaphoreCreateInfo si2 = {.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < n; ++i) VK(vkCreateSemaphore(dev, &si2, NULL, &done_sem[i]));
@@ -217,7 +233,18 @@ int main(int argc, char **argv)
         VkCommandBufferBeginInfo begin = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VK(vkBeginCommandBuffer(cb, &begin));
-        if (!initialized[i]) {
+        int next_scene = scene;
+        bool decisive = false;
+        if (pixels) {
+            /* A then any distinct B; only prior A scene 0 can prove repair.
+             * Other index orders keep probing without assuming reuse. */
+            if (scene == 0 && prev != UINT32_MAX && prev != i) next_scene = 1;
+            else if (scene == 1 && prev != i && image_scene[i] == 0) {
+                next_scene = 2;
+                decisive = true;
+            }
+            history_record(cb, image[i], history.buf, image_scene[i], next_scene, negative && decisive);
+        } else if (!initialized[i]) {
             /* The initial content is intentionally undefined; this is not a pixel test. */
             VkImageMemoryBarrier bar = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED, .newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -230,6 +257,16 @@ int main(int argc, char **argv)
         VkSubmitInfo sub = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&cb,
             .signalSemaphoreCount=1, .pSignalSemaphores=&done_sem[i]};
         VK(vkQueueSubmit(q, 1, &sub, submitted));
+        if (pixels) {
+            VK(vkWaitForFences(dev, 1, &submitted, VK_TRUE, WAIT));
+            if (decisive) {
+                printf("history_reacquired_scene0 seq=%u image=%u previous_use_seq=%u previous_image=%u checked_bytes=%u\n",
+                       seq, i, last_present[i], prev, (unsigned)HISTORY_BYTES);
+            }
+            if (!history_check(&history, next_scene)) FAIL("HISTORY_PRE_PRESENT_BYTES");
+            /* Negative control must fail on scene 2; never present it. */
+            if (negative && decisive) FAIL("HISTORY_NEGATIVE_UNEXPECTED_MATCH");
+        }
         VkResult each = VK_NOT_READY;
         VkSwapchainPresentFenceInfoEXT present_fence = {
             .sType=VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, .swapchainCount=1, .pFences=&released};
@@ -238,17 +275,25 @@ int main(int argc, char **argv)
             .pSwapchains=&chain, .pImageIndices=&i, .pResults=&each};
         VK(vkQueuePresentKHR(q, &p));
         if (each != VK_SUCCESS) FAIL("PRESENT_GENERATION_CHANGED");
-        VK(vkWaitForFences(dev, 1, &submitted, VK_TRUE, WAIT));
+        if (!pixels) VK(vkWaitForFences(dev, 1, &submitted, VK_TRUE, WAIT));
         VK(vkWaitForFences(dev, 1, &released, VK_TRUE, WAIT));
         VK(vkResetFences(dev, 1, &submitted));
         VK(vkResetFences(dev, 1, &released));
         visit_incomplete = false;
         printf("present_queued_seq=%u image=%u previous_use_seq=%u\n", seq, i, last_present[i]);
-        if (last_present[i] && prev != i) reuse = seq;
+        if (pixels) {
+            if (decisive) {
+                printf("history_repaired_image=%u scene=%d checked_bytes=%u\n",
+                       i, next_scene, (unsigned)HISTORY_BYTES);
+                reuse = seq;
+            }
+            scene = image_scene[i] = next_scene;
+        } else if (last_present[i] && prev != i) reuse = seq;
         initialized[i] = true;
         last_present[i] = seq;
         prev = i;
     }
+    if (!reuse && pixels) UNSUP("NO_REACQUIRED_OLDER_HISTORY_IMAGE");
     if (!reuse) UNSUP("NO_DISTINCT_INTERVENING_PRESENT_BEFORE_REACQUIRE");
     rc = 0;
 
@@ -262,6 +307,7 @@ done:
         _Exit(1);
     }
     if (dev) {
+        history_io_finish(dev, &history);
         if (released) vkDestroyFence(dev, released, NULL);
         for (uint32_t i = 0; i < MAX_IMAGES; ++i) if (done_sem[i]) vkDestroySemaphore(dev, done_sem[i], NULL);
         if (submitted) vkDestroyFence(dev, submitted, NULL);
@@ -273,5 +319,7 @@ done:
     if (surface) vkDestroySurfaceKHR(in, surface, NULL);
     if (in) vkDestroyInstance(in, NULL);
     if (xc) { if (window) xcb_destroy_window(xc, window); xcb_disconnect(xc); }
-    return rc ? rc : status("FEATURE_READY", "ACTUAL_REACQUIRE_ONLY_NO_PIXEL_EVIDENCE", 0);
+    if (rc) return rc;
+    if (pixels) return status("PRE_PRESENT_PIXELS_READY", "SOFTWARE_HISTORY_BYTES_ONLY", 0);
+    return status("FEATURE_READY", "ACTUAL_REACQUIRE_ONLY_NO_PIXEL_EVIDENCE", 0);
 }
