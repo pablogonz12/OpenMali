@@ -13,7 +13,7 @@ Flow per phone: `--sweep` (one short run per settings combination, writes `best.
 Phone access: qsafe lock (`/tmp/qsafe-<lock>.lock`, busy = pending, nothing is retried in a loop; `--wait N` = one blocking flock like
 qsafe), owner disable switch, battery 20/50 % and 43/38 C gate (`tools/farm/gate.py`), focus rule (launcher/settings only), farm adb routing.
 poco-x4 has no guest route (shell route only): it stays pending until it has one. Nothing is installed on a phone.
-A run where a foreground dialog (e.g. a permission prompt) covers the app prints `UI-BLOCKED`: bench2 dismisses permission dialogs, the run is INVALID (no rows) and the farm requeues it once.
+During the initial focus check before staging, Bench2 tries once to dismiss a recognized system permission prompt, then rechecks focus. If the prompt persists, this check reports `UI-BLOCKED` and records no benchmark rows for that phone; other disallowed foreground states remain pending.
 
 ## Workloads (`mdbench/`, one binary, a vendored copy of the mission repo's mdbench + `--draw-idx`)
 * **triangle** (CPU-heavy): `--scene drawcalls --n 3000 --draw-idx 3`: 3000 draws per frame, one triangle each, a dynamic-UBO descriptor
