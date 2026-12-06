@@ -52,5 +52,50 @@ class T(unittest.TestCase):
                 self.assertEqual(l.count("|"), 19)
 
 
+    def test_report_distinguishes_complete_partial_and_unknown_repeats(self):
+        inputs = (
+            ("full", 5, 5, 5, "complete repeats: presented 5/5, offscreen 5/5"),
+            ("presented-partial", 5, 1, 5, "partial repeats: presented 1/5, offscreen 5/5"),
+            ("offscreen-partial", 5, 5, 2, "partial repeats: presented 5/5, offscreen 2/5"),
+            ("known-short", 5, 0, None, "partial repeats: presented 0/5, offscreen ?/5"),
+            ("missing-arm", 5, 5, None, "unknown repeats: presented 5/5, offscreen ?/5"),
+            ("old-no-total", None, 1, 2, "unknown repeats: presented 1/?, offscreen 2/?"),
+            ("old-neither", None, None, None, "unknown repeats: presented ?/?, offscreen ?/?"),
+            ("invalid-count", 5, True, 6, "unknown repeats: presented ?/5, offscreen ?/5"),
+        )
+        def row(label, reps, presented, offscreen):
+            metrics = {"fps": 300.0, "low1": 70.0, "over25": 1, "over50": 0, "cpu_ms": 1.0, "gpu_ms": 2.0}
+            pres, off = dict(metrics), dict(metrics)
+            if presented is not None:
+                pres["n"] = presented
+            if offscreen is not None:
+                off["n"] = offscreen
+            data = {"date": "2026-11-19", "phone": "px", "class": "v13", "driver": "ours", "version": "abc",
+                    "commit": "abc", "variant": label, "bench": "triangle", "presented": pres,
+                    "offscreen": off, "best_settings": "s"}
+            if reps is not None:
+                data["reps"] = reps
+            return data
+
+        with tempfile.TemporaryDirectory() as d:
+            jl, md = os.path.join(d, "repeat-fixtures.jsonl"), os.path.join(d, "R.md")
+            with open(jl, "w") as out:
+                out.writelines(json.dumps(row(label, reps, presented, offscreen)) + "\n"
+                               for label, reps, presented, offscreen, _ in inputs)
+            old = (B.JSONL, B.MD, B.MENU, B.PENDING)
+            B.JSONL, B.MD, B.MENU, B.PENDING = jl, md, os.path.join(d, "none.jsonl"), os.path.join(d, "none.json")
+            try:
+                B.report()
+            finally:
+                B.JSONL, B.MD, B.MENU, B.PENDING = old
+            with open(md) as report:
+                text = report.read()
+        for label, _, _, _, expected in inputs:
+            with self.subTest(label=label):
+                line, = [v for v in text.splitlines() if v.startswith("| px") and f"| {label} |" in v]
+                self.assertIn(f"| s ({expected}) |", line)
+                self.assertEqual(line.count("|"), 19)
+
+
 if __name__ == "__main__":
     unittest.main()
