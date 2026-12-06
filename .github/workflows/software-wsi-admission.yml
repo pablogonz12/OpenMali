@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: MIT
+# Prospective optional diagnostic, not part of the repository's required CI.
+name: Software XCB WSI admission (advisory)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Software XCB probe to run
+        required: true
+        default: admission
+        type: choice
+        options:
+          - admission
+          - history
+
+permissions:
+  contents: read
+
+jobs:
+  optional-software-wsi-admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      # Explicit validated Ubuntu Noble amd64 package revisions. If the
+      # archive removes a pin, fail setup until a maintainer repins it.
+      MESA_WSI_PACKAGE_PIN: '25.2.8-0ubuntu0.24.04.5'
+      VULKAN_DEV_PACKAGE_PIN: '1.3.275.0-1build1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install only ephemeral runner test packages
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config python3 libxcb1-dev xvfb xauth \
+            "mesa-vulkan-drivers=${MESA_WSI_PACKAGE_PIN:?}" "libvulkan-dev=${VULKAN_DEV_PACKAGE_PIN:?}"
+          [[ "$(dpkg-query -W -f='${Version}' mesa-vulkan-drivers)" == "$MESA_WSI_PACKAGE_PIN" ]]
+          [[ "$(dpkg-query -W -f='${Version}' libvulkan-dev)" == "$VULKAN_DEV_PACKAGE_PIN" ]]
+
+      - name: Report software WSI feature readiness or confirmed unsupported
+        id: admission
+        shell: bash
+        env:
+          REQUESTED_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          case "${REQUESTED_MODE:-}" in
+            admission|history) ;;
+            *) echo "Invalid software WSI mode" >&2; exit 2 ;;
+          esac
+          umask 077
+          stage=$(mktemp -d "${RUNNER_TEMP:?}/software-wsi.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          repo=$PWD
+          mkdir "$stage/home"
+
+          cc -std=c17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only \
+            "$repo/vk/tests/wsi_admission.c" $(pkg-config --cflags vulkan xcb)
+          cc -std=c17 -O2 -Wall -Wextra -Wpedantic -Werror \
+            "$repo/vk/tests/wsi_admission.c" $(pkg-config --cflags --libs vulkan xcb) -o "$stage/probe"
+
+          # Rebuild a fresh absolute manifest from this runner's packaged
+          # llvmpipe ICD. Do not copy its relative library path.
+          python3 -I -B - "$stage/lavapipe.json" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          pkg = "mesa-vulkan-drivers"
+          members = set(subprocess.check_output(["dpkg-query", "-L", pkg], text=True).splitlines())
+
+          def single(paths, what):
+              if len(paths) != 1:
+                  raise SystemExit(f"package has no unique {what}")
+              return next(iter(paths))
+
+          manifest = single(
+              {Path(p) for p in members if re.fullmatch(r"/usr/share/vulkan/icd.d/lvp_icd(?:\.x86_64)?\.json", p)},
+              "lavapipe manifest",
+          )
+          library = single(
+              {Path(p) for p in members if re.fullmatch(r"/usr/lib/(?:x86_64-linux-gnu/)?libvulkan_lvp\.so", p)},
+              "lavapipe library",
+          )
+          canonical = library.resolve(strict=True)
+          if (str(canonical) not in members or not canonical.is_file()
+                  or not manifest.is_file() or manifest.is_symlink()):
+              raise SystemExit("manifest/library ownership or file type not proven")
+          incoming = json.loads(manifest.read_text())
+          entry = incoming["ICD"]
+          declared = Path(entry["library_path"])
+          if declared.name != "libvulkan_lvp.so":
+              raise SystemExit("manifest does not name Mesa lavapipe")
+          if declared.parent != Path(".") and (manifest.parent / declared).resolve(strict=True) != canonical:
+              raise SystemExit("manifest library does not match package member")
+          api = entry["api_version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", api):
+              raise SystemExit("manifest Vulkan API version is invalid")
+          doc = {"file_format_version": "1.0.0", "ICD": {"api_version": api, "library_path": str(canonical)}}
+          Path(sys.argv[1]).write_text(json.dumps(doc) + "\n")
+          with canonical.open("rb") as src:
+              print("lavapipe_library_sha256=" + hashlib.file_digest(src, "sha256").hexdigest())
+          print("lavapipe_package_version=" + subprocess.check_output(
+              ["dpkg-query", "-W", "-f=${Version}", pkg], text=True))
+          PY
+
+          # Enter only Xvfb's fresh explicit DISPLAY/XAUTHORITY, not a runner
+          # desktop session. Disable all layers and choose one absolute ICD.
+          cat >"$stage/private-exec" <<'BASH'
+          #!/usr/bin/bash
+          set -euo pipefail
+          [[ "${DISPLAY:-}" =~ ^:[0-9]{1,5}$ ]]
+          [[ -n "${XAUTHORITY:-}" && -f "$XAUTHORITY" ]]
+          extra=()
+          case "$2" in
+            admission) ;;
+            history-positive) extra=(--history-pixels) ;;
+            history-negative) extra=(--history-negative) ;;
+            *) exit 2 ;;
+          esac
+          exec env -i PATH=/usr/bin LC_ALL=C HOME="$1/home" \
+            DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+            VK_DRIVER_FILES="$1/lavapipe.json" VK_ICD_FILENAMES="$1/lavapipe.json" \
+            VK_LOADER_LAYERS_DISABLE='~all~' \
+            /usr/bin/timeout --kill-after=1s 17s "$1/probe" --private-display "$DISPLAY" "${extra[@]}"
+          BASH
+          chmod 700 "$stage/private-exec"
+          run_probe() {
+            env -i PATH=/usr/bin LC_ALL=C HOME="$stage/home" \
+              /usr/bin/timeout --kill-after=2s 22s \
+              /usr/bin/xvfb-run -a -e "$stage/xvfb-$1.log" \
+                -s '-screen 0 1088x64x24 -nolisten tcp -noreset' \
+                "$stage/private-exec" "$stage" "$1" >"$2" 2>&1
+          }
+
+          # History has an exact terminal contract separate from admission.
+          # A negative crash, wrong mismatch, or unrelated nonzero is not proof.
+          classify_receipt() {
+            local arm=$1 rc=$2 log=$3 terminal last reason seq
+            local -a matches
+            terminal=$(grep -cE '^(FEATURE_READY|PRE_PRESENT_PIXELS_READY|UNSUPPORTED|REFUSED|FAIL) ' "$log" || :)
+            last=$(tail -n 1 -- "$log")
+            reason='XCB_EXTENSIONS|PRESENT_FENCE_INSTANCE_EXTENSIONS|PRESENT_FENCE_DEVICE_EXTENSION|PRESENT_FENCE_FEATURE|VK12_DRIVER_ID_UNAVAILABLE|NO_VULKAN_DEVICE|GRAPHICS_PRESENT_QUEUE|SWAPCHAIN_EXTENSION|COLOR_ATTACHMENT_OR_TRANSFER_SRC|TEST_GEOMETRY|MULTI_IMAGE_COUNT|SURFACE_FORMATS|RGBA8_TRANSFER_FORMAT|NO_DISTINCT_INTERVENING_PRESENT_BEFORE_REACQUIRE'
+            if [[ "$arm" != admission ]]; then
+              reason+='|HISTORY_TRANSFER_DST_USAGE|HISTORY_COHERENT_READBACK|NO_REACQUIRED_OLDER_HISTORY_IMAGE'
+            fi
+            if [[ "$terminal" == 1 ]]; then
+              if [[ "$rc" == 77 && "$last" =~ ^UNSUPPORTED\ ($reason)$ ]]; then
+                printf '%s\n' UNSUPPORTED
+                return 0
+              fi
+              if [[ "$arm" == admission && "$rc" == 0 &&
+                    "$last" == 'FEATURE_READY ACTUAL_REACQUIRE_ONLY_NO_PIXEL_EVIDENCE' ]]; then
+                printf '%s\n' FEATURE_READY
+                return 0
+              fi
+              if [[ "$arm" == history-positive || "$arm" == history-negative ]]; then
+                mapfile -t matches < <(sed -En 's/^history_reacquired_scene0 seq=([0-9]+) image=[0-9]+ previous_use_seq=[0-9]+ previous_image=[0-9]+ checked_bytes=278528$/\1/p' "$log")
+                if [[ "${#matches[@]}" == 1 ]]; then
+                  seq=${matches[0]}
+                  if [[ "$arm" == history-positive && "$rc" == 0 &&
+                        "$last" == 'PRE_PRESENT_PIXELS_READY SOFTWARE_HISTORY_BYTES_ONLY' ]] &&
+                     grep -Eq "^present_queued_seq=$seq image=[0-9]+ previous_use_seq=[0-9]+$" "$log" &&
+                     grep -Eq '^history_repaired_image=[0-9]+ scene=2 checked_bytes=278528$' "$log"; then
+                    printf '%s\n' HISTORY_POSITIVE
+                    return 0
+                  fi
+                  if [[ "$arm" == history-negative && "$rc" == 1 &&
+                        "$last" == 'FAIL HISTORY_PRE_PRESENT_BYTES' ]] &&
+                     [[ "$(grep -c '^PIXEL_MISMATCH ' "$log" || :)" == 1 ]] &&
+                     grep -Fxq 'PIXEL_MISMATCH scene=2 x=1009 y=18 channel=0 expected=201 actual=15' "$log" &&
+                     ! grep -Eq "^present_queued_seq=$seq " "$log"; then
+                    printf '%s\n' HISTORY_NEGATIVE_REJECTED_BEFORE_PRESENT
+                    return 0
+                  fi
+                fi
+              fi
+            fi
+            printf '%s\n' HARNESS_FAILURE
+            return 1
+          }
+
+          run_arm() {
+            local arm=$1 log="$stage/$1.log" rc=0
+            run_probe "$arm" "$log" || rc=$?
+            cat "$log" >&2
+            if ! classify_receipt "$arm" "$rc" "$log"; then
+              if [[ -s "$stage/xvfb-$arm.log" ]]; then tail -n 20 "$stage/xvfb-$arm.log" >&2; fi
+              printf 'Arm %s failed with exit %s.\n' "$arm" "$rc" >&2
+              return 1
+            fi
+          }
+
+          if [[ "$REQUESTED_MODE" == admission ]]; then
+            outcome=$(run_arm admission) || outcome=HARNESS_FAILURE
+          else
+            outcome=$(run_arm history-positive) || outcome=HARNESS_FAILURE
+            if [[ "$outcome" == HISTORY_POSITIVE ]]; then
+              outcome=$(run_arm history-negative) || outcome=HARNESS_FAILURE
+              if [[ "$outcome" == HISTORY_NEGATIVE_REJECTED_BEFORE_PRESENT ]]; then
+                outcome=BYTE_HISTORY_READY
+              fi
+            fi
+          fi
+          printf 'outcome=%s\n' "$outcome" >>"$GITHUB_OUTPUT"
+          printf '### Software XCB WSI %s: %s\n' "$REQUESTED_MODE" "$outcome" >>"$GITHUB_STEP_SUMMARY"
+          case "$outcome" in
+            UNSUPPORTED)
+              printf 'Not run to admission. This diagnostic is advisory, not a hardware or pixel pass.\n' >>"$GITHUB_STEP_SUMMARY" ;;
+            FEATURE_READY)
+              printf 'Feature and real acquired-image reuse only. No pixel, timing, Mali, or phone pass.\n' >>"$GITHUB_STEP_SUMMARY" ;;
+            BYTE_HISTORY_READY)
+              printf 'Full pre-present software bytes and specific omitted-history negative only. No consumer, timing, Mali, or phone pass.\n' >>"$GITHUB_STEP_SUMMARY" ;;
+            *)
+              printf 'No runtime evidence admitted.\n' >>"$GITHUB_STEP_SUMMARY"
+              exit 1 ;;
+          esac

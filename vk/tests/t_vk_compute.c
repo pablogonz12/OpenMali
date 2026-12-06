@@ -3,7 +3,7 @@
  * render pass, framebuffer, command buffer, queue submit, fence, host readback). Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_compute --direct <icd.so> [--loop N] [--only saxpy|saxpy_ind|scan|atomic|atomic256|atomic_ind]
+ *   t_vk_compute --direct <icd.so> [--loop N] [--only saxpy|saxpy_ind|scan|scan128|atomic|atomic256|atomic_ind]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -239,9 +239,10 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
             unsigned bad = 0, first = 0;
             for (unsigned g = 0; g < groups; g++) {
                uint32_t acc = 0;
-               for (unsigned l = 0; l < 256; l++) {
-                  acc += s[g * 256 + l];
-                  if (d[g * 256 + l] != acc) { if (!bad) first = g * 256 + l; bad++; }
+               for (unsigned l = 0; l < local; l++) {
+                  unsigned i = g * local + l;
+                  acc += s[i];
+                  if (d[i] != acc) { if (!bad) first = i; bad++; }
                }
             }
             CHECK(bad == 0, "scan: %u of %u wrong, first at %u: got %u", bad, N, first, d[first]);
@@ -509,6 +510,24 @@ main(int argc, char **argv)
    if (ok && case_on("atomic256")) ok &= run_case("atomic256", K_ATOMIC, "atomic256.comp.spv", 256, 37, 0);
    if (ok && case_on("atomic_ind")) ok &= run_case("atomic_ind", K_ATOMIC, "atomic.comp.spv", 64, 100, 1);
    if (ok && case_on("scan")) ok &= run_case("scan", K_SCAN, "scan.comp.spv", 256, 64, 0);
+   if (ok && g_only && case_on("scan128")) {
+      /* Legal 1D limit sentinel: four 128-invocation groups, 512 bytes shared per group. */
+      const VkPhysicalDeviceLimits *limits = &pp.limits;
+      if ((g_groups && g_groups != 4) ||
+          limits->maxComputeWorkGroupInvocations < 128 ||
+          limits->maxComputeWorkGroupSize[0] < 128 ||
+          limits->maxComputeWorkGroupSize[1] < 1 ||
+          limits->maxComputeWorkGroupSize[2] < 1 ||
+          limits->maxComputeWorkGroupCount[0] < 4 ||
+          limits->maxComputeWorkGroupCount[1] < 1 ||
+          limits->maxComputeWorkGroupCount[2] < 1 ||
+          limits->maxComputeSharedMemorySize < 128 * sizeof(uint32_t)) {
+         puts("{\"fail\":\"scan128 requires four groups of 128x1x1 and 512 bytes shared\"}");
+         ok = 0;
+      } else {
+         ok = run_case("scan128", K_SCAN, "scan128.comp.spv", 128, 4, 0);
+      }
+   }
 
    DeviceWaitIdle(dev);
    DestroyDevice(dev, NULL);
