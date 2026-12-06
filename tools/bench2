@@ -199,20 +199,32 @@ class Phone:
         rc, o = self.ctl("guest", "--timeout", str(int(secs) + 70), "--", "sh", "-c", cmd, timeout=int(secs) + 110)
         if os.environ.get("BENCH2_DUMP"):
             open(os.environ["BENCH2_DUMP"], "a").write(f"== {tag}\n{o}\n")
+        if rc != 0:
+            return None, f"guest transport failed (exit {rc})"
         try:
             d, _ = json.JSONDecoder().raw_decode(o[o.index("{"):])
             s = d.get("stdout", {})
             s = s.get("text", s) if isinstance(s, dict) else s
         except Exception:
             s = o
-        js = [l for l in str(s).splitlines() if l.startswith('{"mdbench"')]
+        lines = [line for line in str(s).splitlines() if line.strip()]
+        completion = [line for line in lines if line.lstrip().startswith("__rc=")]
+        if len(completion) != 1 or lines[-1] != completion[0]:
+            return None, "missing, duplicate, or nonfinal producer completion"
+        if completion[0] != "__rc=0":
+            return None, "mdbench producer did not exit successfully"
+        js = [line for line in lines if line.startswith('{"mdbench"')]
         if not js:
             return None, "no result: " + re.sub(r"\s+", " ", str(s))[-160:]
         try:
             r = json.loads(js[-1])
         except ValueError:
             return None, "bad json"
-        return (r, "") if r.get("pass") else (None, "pass=false " + js[-1][:int(os.environ.get("BENCH2_NOTE", 260))])
+        if r.get("pass") is not True:
+            return None, "pass is not boolean true: " + js[-1][:int(os.environ.get("BENCH2_NOTE", 260))]
+        if not isinstance(r.get("mdbench"), dict):
+            return None, "invalid mdbench result object"
+        return r, ""
 
 
 def metrics(r, driver_kind):
