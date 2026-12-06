@@ -30,6 +30,7 @@
 #include "mali_descriptor.h"
 #include "vk_buffer.h"
 #include "vk_command_buffer.h"
+#include "vk_pipeline_layout.h"
 
 #include "kbase.h"
 #include "kbase_uapi.h"
@@ -1743,7 +1744,120 @@ ls_ui_frame(VkCommandPool pool, VkAttachmentLoadOp op, const char *tag)
    CHECK(r == VK_SUCCESS, "ui_like_%s: submit %d", tag, r);
 }
 
-int main(int argc, char **argv)
+static bool
+bindpoint_empty(const struct mali_cmd_descriptors *binding)
+{
+   const struct mali_cmd_descriptors zero = {0};
+   return binding->nsets == 0 && binding->ndyn == 0 &&
+          !memcmp(binding->set_va, zero.set_va, sizeof zero.set_va) &&
+          !memcmp(binding->set_bytes, zero.set_bytes, sizeof zero.set_bytes) &&
+          !memcmp(binding->dyn_desc, zero.dyn_desc, sizeof zero.dyn_desc);
+}
+
+static void
+test_bindpoint_draw(VkCommandBuffer cb)
+{
+   VkRenderingAttachmentInfo ca;
+   VkRenderingInfo ri = rendering_info(&ca, true);
+   mali_CmdBeginRendering(cb, &ri);
+   DFN(CmdBindPipeline);
+   DFN(CmdDraw);
+   CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)1);
+   CmdDraw(cb, 3, 1, 0, 0);
+   mali_CmdEndRendering(cb);
+}
+
+static void
+test_descriptor_bind_points(void)
+{
+   DFN(CreateCommandPool);
+   DFN(ResetCommandPool);
+   DFN(DestroyCommandPool);
+   DFN(BeginCommandBuffer);
+   DFN(EndCommandBuffer);
+   const VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+   VkCommandPool pool;
+   VkResult result = CreateCommandPool(dev, &pci, NULL, &pool);
+   CHECK(result == VK_SUCCESS, "bind points: create own pool %d", result);
+   if (result != VK_SUCCESS)
+      return;
+
+   VkCommandBuffer cb;
+   struct mali_cmd_buffer *m = mali_cmd_buffer_from_vk(new_cmd(pool, &cb));
+   struct mali_dsl layout = {.dyn_count = 1};
+   struct mali_dyn_buf a_dyn = {.va = 0x100000, .size = 1024}, b_dyn = {.va = 0x200000, .size = 1024};
+   struct mali_dset a = {.layout = &layout, .va = 0x300000, .bytes = 64, .dyn = &a_dyn, .arch = ARCH};
+   struct mali_dset b = {.layout = &layout, .va = 0x400000, .bytes = 96, .dyn = &b_dyn, .arch = ARCH};
+   a.base.type = b.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
+   struct vk_pipeline_layout pl = {.base = {.type = VK_OBJECT_TYPE_PIPELINE_LAYOUT}, .set_count = 1};
+   pl.set_layouts[0] = &layout.vk;
+   VkPipelineLayout pipeline_layout = vk_pipeline_layout_to_handle(&pl);
+   VkDescriptorSet as = mali_dset_to_handle(&a), bs = mali_dset_to_handle(&b);
+   uint32_t ao = 64, bo = 128;
+   struct mali_hw_desc ad, bd;
+   mali_dyn_buf_pack(ARCH, &ad, &a_dyn, ao);
+   mali_dyn_buf_pack(ARCH, &bd, &b_dyn, bo);
+   struct mali_compiled cs = {.bin_size = 4};
+
+   for (unsigned reverse = 0; reverse < 2; reverse++) {
+      if (reverse) {
+         result = ResetCommandPool(dev, pool, 0);
+         CHECK(result == VK_SUCCESS, "bind points: reset pool %d", result);
+         if (result != VK_SUCCESS)
+            break;
+         CHECK(bindpoint_empty(&m->descriptors[MALI_BIND_GRAPHICS]) &&
+               bindpoint_empty(&m->descriptors[MALI_BIND_COMPUTE]),
+               "reset must clear both bind points and their dynamic offsets");
+         const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+         result = BeginCommandBuffer(cb, &bi);
+         CHECK(result == VK_SUCCESS, "bind points: rerecord after reset %d", result);
+         if (result != VK_SUCCESS)
+            break;
+         m->vk.dynamic_graphics_state.rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+      }
+
+      m->cs = &cs;
+      if (!reverse) {
+         mali_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &as, 1, &ao);
+         mali_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &bs, 1, &bo);
+         mali_CmdDispatch(cb, 1, 1, 1);
+         test_bindpoint_draw(cb);
+      } else {
+         /* The maintenance6 stages must route to the same independent tables.
+          * Reverse both orderings so graphics cannot overwrite the compute bind. */
+         VkBindDescriptorSetsInfoKHR info = {.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .layout = pipeline_layout, .descriptorSetCount = 1,
+            .pDescriptorSets = &bs, .dynamicOffsetCount = 1, .pDynamicOffsets = &bo};
+         mali_CmdBindDescriptorSets2KHR(cb, &info);
+         info.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+         info.pDescriptorSets = &as;
+         info.pDynamicOffsets = &ao;
+         mali_CmdBindDescriptorSets2KHR(cb, &info);
+         test_bindpoint_draw(cb);
+         mali_CmdDispatch(cb, 1, 1, 1);
+      }
+      result = EndCommandBuffer(cb);
+      bool recorded = result == VK_SUCCESS && m->nframes == 2 &&
+                      m->frames[reverse].compute && m->frames[1 - reverse].ndraws == 1;
+      CHECK(recorded, "bind points: expected one dispatch and one draw (reverse=%u)", reverse);
+      if (!recorded)
+         continue;
+      const struct mali_frame *dispatch = &m->frames[reverse];
+      const struct mali_rec *draw = &m->frames[1 - reverse].draws[0];
+      CHECK(dispatch->disp.nsets == 1 && dispatch->disp.set_va[0] == b.va &&
+            dispatch->disp.set_bytes[0] == b.bytes && dispatch->disp.ndyn == 1 &&
+            !memcmp(dispatch->disp.dyn_desc[0], bd.w, sizeof bd.w),
+            "compute did not retain set B and its dynamic offset (reverse=%u)", reverse);
+      CHECK(draw->bind && draw->bind->nsets == 1 && draw->bind->set_va[0] == a.va &&
+            draw->bind->set_bytes[0] == a.bytes && draw->dyn && draw->dyn->n == 1 &&
+            !memcmp(draw->dyn->d[0], ad.w, sizeof ad.w),
+            "graphics did not retain set A and its dynamic offset (reverse=%u)", reverse);
+   }
+   DestroyCommandPool(dev, pool, NULL);
+}
+
+static void
+test_cmd_preamble(void)
 {
    struct mali_cmd_profile pp = {0};
    struct mali_frame pf = {.has_colour = true, .pf_cand = true, .ndraws = 2, .samples = 1};
@@ -1790,6 +1904,22 @@ int main(int argc, char **argv)
    cpu_read_frames[0].draws = &nodrain;
    cpu_read_frames[0].ndraws = 1;
    CHECK(mali_cmd_has_cpu_reads(&cpu_read_cmd), "diagnostic CPU indirect still needs foreign gate drain");
+}
+
+int main(int argc, char **argv)
+{
+   bool bind_points_only = false;
+   for (int i = 1; i < argc; i++) {
+      if (!strcmp(argv[i], "--bind-points")) {
+         if (argc != 2) {
+            fprintf(stderr, "--bind-points cannot be combined with another argument\n");
+            return 2;
+         }
+         bind_points_only = true;
+      }
+   }
+   if (!bind_points_only)
+      test_cmd_preamble();
    int scene = 1;
    bool extra = false, m13 = false, loadstore = false, ringwrap = false, gate_read = false;
    for (int i = 1; i < argc; i++) {
@@ -1802,14 +1932,16 @@ int main(int argc, char **argv)
    }
    setenv("MALI_BACKEND", "fake", 1);
    setenv("MALI_FAKE_GPU", ARCH == 13 ? "v13" : ARCH == 10 ? "v10" : "v11", 1);
-   test_numwg_stream();
-   test_large_wls();
-   test_clear_words();
-   test_poly_assemble();
-   test_store_op();
-   test_stencil_store_stride_baseline();
-   test_resolve_region();
-   test_resolve_view_formats();
+   if (!bind_points_only) {
+      test_numwg_stream();
+      test_large_wls();
+      test_clear_words();
+      test_poly_assemble();
+      test_store_op();
+      test_stencil_store_stride_baseline();
+      test_resolve_region();
+      test_resolve_view_formats();
+   }
    fill_compiled();
    if (setup_kb())
       return 1;
@@ -1849,6 +1981,14 @@ int main(int argc, char **argv)
    mali_cmd_set_hw(&hw);
    mali_cmd_set_res(&k_res);
 
+   if (bind_points_only) {
+      test_descriptor_bind_points();
+      kb_queue_destroy(&F.q);
+      printf("{\"test\":\"descriptor-bind-points\",\"arch\":%d,\"pass\":%s}\n",
+             ARCH, g_fail ? "false" : "true");
+      return g_fail ? 1 : 0;
+   }
+
    DFN(CreateCommandPool);
    DFN(EndCommandBuffer);
    DFN(DestroyCommandPool);
@@ -1877,6 +2017,7 @@ int main(int argc, char **argv)
       test_crc_default_stream(pool);
       test_resolve_mismatched_view(pool);
       test_stencil_store_recording(pool);
+      test_descriptor_bind_points();
    }
    if (extra) {
       /* Exercise real refusal sites with debugging disabled, including a
