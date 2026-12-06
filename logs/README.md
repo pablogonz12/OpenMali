@@ -8,7 +8,7 @@ Use `logs/<gpu>/YYYY-MM-DD-<scenario>.md`, with an extra run suffix if needed. N
 | --- | --- |
 | Mali-G610 | [2026-12-06 Steam Big Picture smoke](mali-g610/2026-12-06-steam-smoke.md) |
 | Mali-G615 | [2026-12-05 Steam Big Picture smoke](mali-g615/2026-12-05-steam-smoke.md) |
-| Mali-G925 | [2026-12-05 Steam Big Picture smoke](mali-g925/2026-12-05-steam-smoke.md) |
+| Mali-G925 | [2026-12-06 Steam Big Picture smoke](mali-g925/2026-12-06-steam-menu.md), [2026-12-05 Steam Big Picture smoke](mali-g925/2026-12-05-steam-smoke.md) |
 | Mali-G725 | No verified result in the reviewed runs. |
 
 This public directory records **reviewed summaries**, not raw device, Steam, Android, or desktop logs. Keep original evidence in the private workspace. Keep each public summary in a separate dated file so later runs don't overwrite evidence. Do not copy entire logs, log directories, or screenshot collections into this tree.
