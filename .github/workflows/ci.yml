@@ -43,12 +43,17 @@ jobs:
         run: >-
           python3 tools/farm/test_farm.py ValguestEvidence ShellRoute SmokeRoute
           T.test_valrun_never_reads_another_runs_result
+          StaleLockUnit.test_python_children_do_not_inherit_the_lock
       - name: Smoke release coverage with operator case exclusions (synthetic, no device)
         run: python3 tools/farm/test_farm.py ReadyTests.test_smoke_draw_skip_mask_is_not_full_gate
       # On main the "progress" job refreshes a stale diagram instead of failing the run.
       - name: progress diagram is current
         if: github.event_name == 'pull_request'
         run: python3 tools/progress.py --check
+      - name: Steam menu receipt comparability (synthetic, no device)
+        run: |
+          python3 -B tools/farm/test_menu_evidence.py -v
+          python3 -B tools/farm/test_farm.py MenuUnit.test_aggregate_medians_validity_and_since
 
   # Job B: build the ICD for the host against a pinned Mesa and run vk/check.sh on the fake backend.
   # Covered: the whole vk/check.sh (loader and direct dlopen on fake v11/v13, caps, queue, fault injection, resources,
@@ -123,6 +128,8 @@ jobs:
 
       - name: Offscreen 4x D24S8 LOAD reference (lavapipe software, no device)
         run: bash vk/tests/check-d24s8-lavapipe.sh
+      - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)
+        run: bash vk/tests/check-color-partial-lavapipe.sh
 
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
@@ -135,6 +142,9 @@ jobs:
 
       - name: Benchmark window provenance (synthetic mdbench, no device)
         run: python3 tools/bench/test_suite_window.py
+
+      - name: Megabonk advisory pacing receipts (mocked, no device)
+        run: timeout -k 5s 45s python3 -I -B tools/megabonk/test_megabonk.py Stats
 
       # Mesa tree (sources + build tree, about 0.4 GB) is cached. Only main writes the cache; PRs restore it read-only.
       - name: Restore Mesa cache
@@ -180,6 +190,53 @@ jobs:
             third_party/mesa
             third_party/build-vk
           key: ${{ steps.mesa-cache.outputs.cache-primary-key }}
+
+      - name: BC CPU reference and shader compilation (no GPU)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BC_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+          BC_TARGET_COMMIT: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BC_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BC_TARGET_COMMIT" =~ ^[0-9a-f]{40}$ && "$MESA_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          source_root="$GITHUB_WORKSPACE"
+          test -f "$source_root/third_party/build-vk/build.ninja"
+          test -x "$source_root/third_party/venv/bin/ninja"
+          git -C "$source_root" cat-file -e "$BC_SOURCE_COMMIT^{commit}"
+          git -C "$source_root" merge-base --is-ancestor "$BC_SOURCE_COMMIT" HEAD
+          git -C "$source_root" cat-file -e "$BC_TARGET_COMMIT^{commit}"
+          if git -C "$source_root" diff --quiet --no-ext-diff "$BC_TARGET_COMMIT...$BC_SOURCE_COMMIT" -- \
+            .github/workflows/ci.yml vk/tests/build-t_bc.sh 'vk/tests/t_bc*' \
+            'vk/shader/bc*' 'vk/shader/gen-bc-*' vk/shader/golden_bc.h \
+            'vk/src/mali_bc*' 'vk/src/mali_meta*'; then
+            echo "BC CPU reference unchanged in this pull request"
+            exit 0
+          else
+            test "$?" -eq 1
+          fi
+          area=$(mktemp -d "$RUNNER_TEMP/openmali-bc-cpu.XXXXXXXX")
+          start="$area/source"
+          git -C "$source_root" worktree add --quiet --detach "$start" "$BC_SOURCE_COMMIT"
+          test "$(git -C "$start" rev-parse HEAD)" = "$BC_SOURCE_COMMIT"
+          test ! -e "$start/vk/out/native"
+          mkdir "$start/third_party"
+          ln -s "$source_root/third_party/mesa" "$start/third_party/mesa"
+          ln -s "$source_root/third_party/venv" "$start/third_party/venv"
+          echo "BC CPU source=$BC_SOURCE_COMMIT mesa=$MESA_COMMIT event=$GITHUB_EVENT_NAME"
+          VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null \
+            MESA_BUILD="$source_root/third_party/build-vk" \
+            timeout --kill-after=10s 240s bash "$start/vk/tests/build-t_bc.sh" --no-gpu 2>&1 | tee "$area/result.log"
+          grep -Fqx 't_bc: reference vs Mesa decoders' "$area/result.log"
+          awk '
+            /^t_bc: [0-9]+ checks, / {
+              total++
+              if ($0 ~ /^t_bc: [1-9][0-9]* checks, 0 failures \(GPU shader execution NOT run\)$/) good++
+            }
+            /^t_bc: shaders on the host GPU$/ { gpu++ }
+            END { exit !(total == 1 && good == 1 && gpu == 0) }
+          ' "$area/result.log"
 
       - name: Depth-LOAD framebuffer layout against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_fbd_genxml.sh

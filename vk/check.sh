@@ -288,6 +288,15 @@ for g in v11 v13; do
 done
 
 # M11: compute through the ICD (fake backend: compile, CS build and submit; results only on hardware).
+# At the advertised 1D limit, prove API completion and require the fake-readback marker.
+for g in v10 v11 v13; do
+   run "vk_compute 128-wide cross-lane scan (fake only) $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU="$g" bash -ceu '
+      receipt=$("$@")
+      printf "%s\n" "$receipt"
+      grep -Fxq "{\"test\":\"scan128\",\"groups\":4,\"n\":1,\"ok\":true,\"skipped\":\"results: fake backend\"}" <<<"$receipt"
+      grep -Fxq "{\"pass\":true}" <<<"$receipt"
+   ' scan128 "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only scan128
+done
 for g in v11 v13; do
    run "vk_compute $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --loop 200
    run "vk_compute shared32 $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only shared32
