@@ -137,7 +137,7 @@ struct mali_fixed {
 };
 
 /* Mali fixed-function blend equation (word 1 bits 0..23) for the factors/ops in f; also reports the constant channel mask used
- * (bit 0..2 colour, 3 alpha). 0 = ok, -1 = not expressible in fixed function (min/max, SRC_ALPHA_SATURATE, dual source, odd pairs). */
+ * (bit 0..2 colour, 3 alpha). 0 = ok, -1 = not expressible in fixed function (min/max, RGB SRC_ALPHA_SATURATE, dual source, odd pairs). */
 int mali_blend_equation(const struct mali_fixed *f, uint32_t *eq, unsigned *const_mask);
 
 /* Record-time dirty mask of a draw: the state groups that changed since the previous draw of the frame (a frame's first draw: all).

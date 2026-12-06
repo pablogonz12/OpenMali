@@ -138,13 +138,49 @@ eval12(unsigned e, const int s[4], const int d[4], int ch)
    return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
+/* SRC_ALPHA_SATURATE has a color-dependent RGB factor, but its alpha
+ * factor is one (VkBlendFactor, Table "Blend Factors").  Exercise the real
+ * packer with independent color and alpha equations, including constants. */
+static int
+check_saturate_alpha(void)
+{
+   for (unsigned op = 0; op < 3; op++) {
+      for (unsigned other = 0; other <= 14; other++) {
+         for (unsigned side = 0; side < 2; side++) {
+            struct mali_blend_eq_in sat = {.en = true, .src_c = 6, .dst_c = 7,
+                                           .src_a = side ? other : 14,
+                                           .dst_a = side ? 14 : other, .op_a = op};
+            struct mali_blend_eq_in ref = sat;
+            ref.src_a = ref.src_a == 14 ? 1 : ref.src_a;
+            ref.dst_a = ref.dst_a == 14 ? 1 : ref.dst_a;
+            unsigned sm, rm;
+            uint32_t se, re;
+            if (mali_blend_eq(&ref, &re, &rm) || mali_blend_eq(&sat, &se, &sm) ||
+                se != re || sm != rm)
+               return 1;
+         }
+      }
+   }
+   for (unsigned side = 0; side < 2; side++) {
+      struct mali_blend_eq_in rgb = {.en = true, .src_c = side ? 1 : 14,
+                                     .dst_c = side ? 14 : 0, .src_a = 1};
+      unsigned m;
+      uint32_t e;
+      if (!mali_blend_eq(&rgb, &e, &m))
+         return 1;   /* RGB saturate still requires a shader. */
+   }
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
    int verbose = 0;
    if (argc > 1 && !strcmp(argv[1], "-v"))
       verbose = 1;
-   int fail = 0, packed = 0, declined = 0;
+   int fail = check_saturate_alpha(), packed = 0, declined = 0;
+   if (fail)
+      puts("FAIL alpha SRC_ALPHA_SATURATE packing or RGB fallback");
    /* CONSTANT_COLOR in the alpha equation consumes only constant alpha.
     * Multiple RGB constants instead require a blend shader, even if their
     * current values happen to be equal (blend constants may be dynamic). */

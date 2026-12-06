@@ -304,7 +304,7 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
       p->gfx.logic_inert = st.cb->logic_op_enable && logic_inert;
       if (logic)
          has_blend = true;
-      /* equations fixed function cannot express (MIN/MAX, SRC_ALPHA_SATURATE, unsupported factor pairs) also go through the blend shader */
+      /* equations fixed function cannot express (MIN/MAX, RGB SRC_ALPHA_SATURATE, unsupported factor pairs) also go through the blend shader */
       if (!has_blend && a->blend_enable) {
          struct mali_fixed fx = {.blend_en = true, .src_c = f[0], .dst_c = f[1], .src_a = f[2], .dst_a = f[3],
                                  .op_c = a->color_blend_op, .op_a = a->alpha_blend_op};
