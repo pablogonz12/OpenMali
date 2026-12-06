@@ -24,14 +24,22 @@ def result(pass_value=True):
     return json.dumps({"mdbench": {"fps": 400}, "pass": pass_value}, separators=(",", ":"))
 
 
+NO_EXIT_CODE = object()
+
+
 class CompletionTests(unittest.TestCase):
-    def consume(self, text, transport=0, object_stdout=True):
+    def consume(self, text, transport=0, object_stdout=True, exit_code=NO_EXIT_CODE, raw=False):
         calls = []
 
         def fake_ctl(*args, **kwargs):
             calls.append((args, kwargs))
+            if raw:
+                return transport, text
             stdout = {"text": text} if object_stdout else text
-            return transport, json.dumps({"stdout": stdout})
+            envelope = {"stdout": stdout}
+            if exit_code is not NO_EXIT_CODE:
+                envelope.update(ok=True, exitCode=exit_code)
+            return transport, json.dumps(envelope)
 
         reply = receipt_consumer()(SimpleNamespace(ctl=fake_ctl), "ours",
                                    {"scene": "synthetic", "wsi": "--headless"}, "fixture", 5)
@@ -68,6 +76,24 @@ class CompletionTests(unittest.TestCase):
                 row, reason = self.consume(text)
                 self.assertIsNone(row)
                 self.assertIn("producer", reason)
+
+    def test_explicit_guest_shell_exit_must_be_integer_zero(self):
+        text = result() + "\n__rc=0\n"
+        row, reason = self.consume(text, exit_code=0)
+        self.assertEqual(row, {"mdbench": {"fps": 400}, "pass": True})
+        self.assertEqual(reason, "")
+        for code in (3, -9, False, True, 0.0, "0", None):
+            with self.subTest(exit_code=code):
+                row, reason = self.consume(text, exit_code=code)
+                self.assertIsNone(row)
+                self.assertEqual(reason, "guest shell exitCode is not integer zero")
+
+    def test_existing_raw_fallback_still_accepts_completed_receipt(self):
+        # A non-JSON prefix makes the established fallback examine raw output.
+        text = "diagnostic {not an envelope}\n" + result() + "\n__rc=0\n"
+        row, reason = self.consume(text, raw=True)
+        self.assertEqual(row, {"mdbench": {"fps": 400}, "pass": True})
+        self.assertEqual(reason, "")
 
     def test_only_structured_boolean_true_is_success(self):
         for status in (False, "false", "true", 1, None):
