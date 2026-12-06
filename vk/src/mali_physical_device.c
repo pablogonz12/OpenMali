@@ -100,7 +100,12 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .maxVertexInputBindings = 16,
       .maxVertexInputAttributeOffset = 2047,
       .maxVertexInputBindingStride = 2048,
-      .maxVertexOutputComponents = 64,
+      /* The same Mali hardware exposes 128 components through PanVK.
+       * ANGLE Vulkan reserves four components to capture gl_Position for
+       * transform feedback when depth-clip-control is unavailable.
+       * Reporting only 64 leaves fewer than GLES3's minimum 64 usable
+       * components and prevents Steam from creating a GLES3 context. */
+      .maxVertexOutputComponents = 128,
       /* Geometry: Vulkan's Required Limits table (Required_Limits, "Unsupported Limit" / "Supported Limit") requires
        * 0 for every maxGeometry* while the geometryShader feature is unsupported, and 32/64/64/256/1024 when it is
        * supported. The bit stays false until lane 2 (notes/gs-design.md §7), so the honest report is 0 -- which is
@@ -116,7 +121,9 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
       .maxGeometryTotalOutputComponents = mali_experimental_gs() ? 1024 : 0,
       /* no maxGeometryStreams: Vulkan 1.4 removed it from VkPhysicalDeviceLimits; the stream count is the
        * geometryStreams feature, which stays false (D3D11 has no multi-stream GS). */
-      .maxFragmentInputComponents = 64,
+      /* Match the PanVK-on-Valhall input ceiling. ANGLE may reserve
+       * additional varying slots for transform-feedback emulation. */
+      .maxFragmentInputComponents = 128,
       .maxFragmentOutputAttachments = 4,
       .maxFragmentDualSrcAttachments = 1,   /* dualSrcBlend: blend shader, attachment 0 */
       .maxFragmentCombinedOutputResources = 4,
