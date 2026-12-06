@@ -143,7 +143,7 @@ jobs:
           # History has an exact terminal contract separate from admission.
           # A negative crash, wrong mismatch, or unrelated nonzero is not proof.
           classify_receipt() {
-            local arm=$1 rc=$2 log=$3 terminal last reason seq
+            local arm=$1 rc=$2 log=$3 terminal last reason seq image old_seq previous_image
             local -a matches
             terminal=$(grep -cE '^(FEATURE_READY|PRE_PRESENT_PIXELS_READY|UNSUPPORTED|REFUSED|FAIL) ' "$log" || :)
             last=$(tail -n 1 -- "$log")
@@ -162,21 +162,55 @@ jobs:
                 return 0
               fi
               if [[ "$arm" == history-positive || "$arm" == history-negative ]]; then
-                mapfile -t matches < <(sed -En 's/^history_reacquired_scene0 seq=([0-9]+) image=[0-9]+ previous_use_seq=[0-9]+ previous_image=[0-9]+ checked_bytes=278528$/\1/p' "$log")
+                mapfile -t matches < <(sed -En 's/^history_reacquired_scene0 seq=([1-9][0-9]?) image=(0|[1-9][0-9]?) previous_use_seq=([1-9][0-9]?) previous_image=(0|[1-9][0-9]?) checked_bytes=278528$/\1 \2 \3 \4/p' "$log")
                 if [[ "${#matches[@]}" == 1 ]]; then
-                  seq=${matches[0]}
+                  read -r seq image old_seq previous_image <<< "${matches[0]}"
+                  if (( old_seq >= seq - 1 || image == previous_image )) ||
+                     ! awk -v arm="$arm" -v old="$old_seq" -v prior="$((seq - 1))" \
+                       -v decided="$seq" -v image="$image" -v previous="$previous_image" '
+                       function present_shape(s, img) {
+                         return NF == 3 && $1 == "present_queued_seq=" s && $2 == "image=" img &&
+                                $3 ~ /^previous_use_seq=(0|[1-9][0-9]*)$/ &&
+                                substr($3, length("previous_use_seq=") + 1) + 0 < s
+                       }
+                       $1 ~ /^present_queued_seq=[0-9]+$/ {
+                         s = substr($1, length("present_queued_seq=") + 1) + 0
+                         if (s == old) { seeded++; seed_line=NR; seed_ok=present_shape(old, image) }
+                         if (s == prior) { switched++; switch_line=NR; switch_ok=present_shape(prior, previous) }
+                         if (s == decided) {
+                           presented++; present_line=NR
+                           present_ok=present_shape(decided, image) && $3 == "previous_use_seq=" old
+                         }
+                       }
+                       $1 == "history_reacquired_scene0" && $2 == "seq=" decided { marked++; marker_line=NR }
+                       $1 ~ /^history_repaired_image=/ {
+                         repaired++; repair_line=NR
+                         repair_ok = NF == 3 && $1 == "history_repaired_image=" image &&
+                                     $2 == "scene=2" && $3 == "checked_bytes=278528"
+                       }
+                       END {
+                         prior_ok = seeded == 1 && switched == 1 && marked == 1 && seed_ok && switch_ok &&
+                                    seed_line < switch_line && switch_line < marker_line
+                         if (arm == "history-positive")
+                           result_ok = presented == 1 && repaired == 1 && present_ok && repair_ok &&
+                                       marker_line < present_line && present_line < repair_line
+                         else
+                           result_ok = presented == 0 && repaired == 0
+                         exit !(prior_ok && result_ok)
+                       }
+                     ' "$log"; then
+                    printf '%s\n' HARNESS_FAILURE
+                    return 1
+                  fi
                   if [[ "$arm" == history-positive && "$rc" == 0 &&
-                        "$last" == 'PRE_PRESENT_PIXELS_READY SOFTWARE_HISTORY_BYTES_ONLY' ]] &&
-                     grep -Eq "^present_queued_seq=$seq image=[0-9]+ previous_use_seq=[0-9]+$" "$log" &&
-                     grep -Eq '^history_repaired_image=[0-9]+ scene=2 checked_bytes=278528$' "$log"; then
+                        "$last" == 'PRE_PRESENT_PIXELS_READY SOFTWARE_HISTORY_BYTES_ONLY' ]]; then
                     printf '%s\n' HISTORY_POSITIVE
                     return 0
                   fi
                   if [[ "$arm" == history-negative && "$rc" == 1 &&
                         "$last" == 'FAIL HISTORY_PRE_PRESENT_BYTES' ]] &&
                      [[ "$(grep -c '^PIXEL_MISMATCH ' "$log" || :)" == 1 ]] &&
-                     grep -Fxq 'PIXEL_MISMATCH scene=2 x=1009 y=18 channel=0 expected=201 actual=15' "$log" &&
-                     ! grep -Eq "^present_queued_seq=$seq " "$log"; then
+                     grep -Fxq 'PIXEL_MISMATCH scene=2 x=1009 y=18 channel=0 expected=201 actual=15' "$log"; then
                     printf '%s\n' HISTORY_NEGATIVE_REJECTED_BEFORE_PRESENT
                     return 0
                   fi
