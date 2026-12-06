@@ -263,15 +263,23 @@ def ratio(numerator, denominator):
 def app_report():
     # The runner assigns this path to built-in mdbench only; custom producers
     # continue using the same key=value protocol.
-    if e["KV_CLASS"] != "app" or e["KV_FPS"] or not e["KV_APP_JSON"]:
-        return None
+    if e["KV_CLASS"] != "app" or not e["KV_APP_JSON"]:
+        return None, None
     try:
         with open(e["KV_APP_JSON"], encoding="utf-8") as f:
             parsed = json.load(f)
-        data = parsed.get("mdbench", parsed) if isinstance(parsed, dict) else None
-        return data if isinstance(data, dict) else None
+        if not isinstance(parsed, dict):
+            return None, None
+        data = parsed.get("mdbench", parsed)
     except (OSError, ValueError):
-        return None
+        return None, None
+
+    # Legacy data may omit this flag, but never let plausible metrics replace
+    # an explicit failed/invalid producer verdict, even when stdout has FPS.
+    status = parsed.get("pass", True)
+    reason = ("mdbench-reported-failure" if status is False else
+              "invalid-mdbench-status" if status is not True else None)
+    return (data if isinstance(data, dict) and not e["KV_FPS"] else None), reason
 
 def positive_json_number(value):
     try:
@@ -281,7 +289,7 @@ def positive_json_number(value):
         pass
     return None
 
-data = app_report()
+data, producer_reason = app_report()
 resolution = e["KV_RES"] or None
 loop_duration = window_source = None
 if data is not None:
@@ -349,7 +357,7 @@ if numeric_reason is None and e["KV_CLASS"] == "app" and not e["KV_APP_JSON"] an
         numeric_reason = "invalid-measurement-precision"
 
 presentation_reason = "unknown-presentation-path" if e["KV_PRESENT"] == "unknown" else None
-diagnostic = e.get("KV_REASON") or numeric_reason or presentation_reason
+diagnostic = e.get("KV_REASON") or producer_reason or numeric_reason or presentation_reason
 panel = positive(num("KV_PANEL"))
 headroom = ratio(fps, panel)
 row = {
@@ -400,7 +408,7 @@ if e["KV_JSON_ONLY"] != "1":
     status = "ok" if row["valid"] else f"INVALID({row['reason']})"
     print(f"render_fps={show('render_fps')} frames={show('frames')} cpu_ms={show('cpu_ms_per_frame')} "
           f"gpu_busy={show('gpu_busy_pct')} temp={show('temp_before_c')}->{show('temp_after_c')} {status}", file=sys.stderr)
-if numeric_reason or presentation_reason:
+if producer_reason or numeric_reason or presentation_reason:
     sys.exit(1)
 PY
 }
