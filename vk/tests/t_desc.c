@@ -483,6 +483,114 @@ test_inline_template_imm(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+static void
+test_inline_spill(unsigned arch)
+{
+   printf("inline uniform consecutive writes, templates and copies, v%u\n", arch);
+   VkDescriptorSetLayoutBinding sb[] = {
+      { 0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 12, VK_SHADER_STAGE_ALL, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 0, VK_SHADER_STAGE_ALL, NULL },
+      { 4, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 20, VK_SHADER_STAGE_ALL, NULL },
+      { 6, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 8, VK_SHADER_STAGE_ALL, NULL },
+      { 7, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL },
+   };
+   VkDescriptorSetLayoutBinding db[] = {
+      { 0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 8, VK_SHADER_STAGE_ALL, NULL },
+      { 3, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 12, VK_SHADER_STAGE_ALL, NULL },
+      { 4, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 0, VK_SHADER_STAGE_ALL, NULL },
+      { 5, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 20, VK_SHADER_STAGE_ALL, NULL },
+      { 6, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL },
+   };
+   struct mali_dsl *sl = mk_layout(arch, 6, sb), *dl = mk_layout(arch, 6, db);
+   CHECK(sl->b[2].count == 0 && dl->b[4].count == 0 && sl->slot_count == 8 && dl->slot_count == 8,
+         "zero-byte inline bindings occupy no descriptor or data slots");
+   VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 120 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 6 } };
+   VkDescriptorPoolInlineUniformBlockCreateInfo pib = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO, .maxInlineUniformBlockBindings = 12 };
+   VkDescriptorPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .pNext = &pib,
+                                    .maxSets = 3, .poolSizeCount = 2, .pPoolSizes = ps };
+   VkDescriptorPool pool;
+   CHECK(mali_create_descriptor_pool(&g_dev, arch, &pi, NULL, &pool) == VK_SUCCESS, "inline spill pool");
+   VkDescriptorSet hs[3];
+   CHECK(alloc_n(pool, 2, sl, hs) == VK_SUCCESS, "inline spill source/template sets");
+   CHECK(alloc_n(pool, 1, dl, hs + 2) == VK_SUCCESS, "inline spill destination set");
+   struct mali_dset *s = mali_dset_from_handle(hs[0]), *t = mali_dset_from_handle(hs[1]), *d = mali_dset_from_handle(hs[2]);
+   uint8_t *swant = malloc(s->bytes), *twant = malloc(t->bytes), *dwant = malloc(d->bytes);
+   memcpy(swant, s->cpu, s->bytes);
+   memcpy(twant, t->cpu, t->bytes);
+   memcpy(dwant, d->cpu, d->bytes);
+
+   uint8_t data[40];
+   for (unsigned i = 0; i < sizeof data; i++) data[i] = (uint8_t)(0x40 + i);
+   VkWriteDescriptorSetInlineUniformBlock ib = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK, .dataSize = 36, .pData = data };
+   VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &ib,
+      .dstSet = hs[0], .dstBinding = 1, .dstArrayElement = 4, .descriptorCount = 36,
+      .descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK };
+   /* Expected bytes are specified by binding, independently of the traversal under test.
+    * Comparing the whole set also protects every header, padding byte and adjacent sampler. */
+   memcpy(swant + (sl->b[1].slot + 1) * 32 + 4, data, 8);
+   memcpy(swant + (sl->b[4].slot + 1) * 32, data + 8, 20);
+   memcpy(swant + (sl->b[6].slot + 1) * 32, data + 28, 8);
+   mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+   CHECK(!memcmp(s->cpu, swant, s->bytes), "inline write spans three bindings, skipping explicit and omitted zero counts");
+   w.dstArrayElement = 36; w.descriptorCount = 4; ib.dataSize = 4; ib.pData = data + 36;
+   memcpy(swant + (sl->b[6].slot + 1) * 32 + 4, data + 36, 4);
+   mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+   CHECK(!memcmp(s->cpu, swant, s->bytes), "inline write starting offset skips complete earlier bindings");
+
+   struct { uint8_t prefix[12], bytes[36], suffix[8]; } blob;
+   memset(&blob, 0xee, sizeof blob);
+   for (unsigned i = 0; i < sizeof blob.bytes; i++) blob.bytes[i] = (uint8_t)(0xa0 + i);
+   struct vk_descriptor_update_template *tp = calloc(1, sizeof *tp + sizeof(struct vk_descriptor_template_entry));
+   tp->entry_count = 1;
+   tp->entries[0] = (struct vk_descriptor_template_entry){ VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 1, 4, 36, 12, 47 };
+   memcpy(twant + (sl->b[1].slot + 1) * 32 + 4, blob.bytes, 8);
+   memcpy(twant + (sl->b[4].slot + 1) * 32, blob.bytes + 8, 20);
+   memcpy(twant + (sl->b[6].slot + 1) * 32, blob.bytes + 28, 8);
+   mali_dset_update_template(t, tp, &blob);
+   CHECK(!memcmp(t->cpu, twant, t->bytes), "inline template spans bindings, respects byte offset and ignores stride");
+   tp->entries[0].array_element = 32; tp->entries[0].array_count = 8;
+   memcpy(twant + (sl->b[6].slot + 1) * 32, blob.bytes, 8);
+   mali_dset_update_template(t, tp, &blob);
+   CHECK(!memcmp(t->cpu, twant, t->bytes), "inline template starting offset skips complete earlier bindings");
+   free(tp);
+
+   /* Seed each source binding separately so copy failures are independent of spill-write failures. */
+   const unsigned binding[] = { 1, 4, 6 }, size[] = { 12, 20, 8 }, offset[] = { 0, 12, 32 };
+   for (unsigned i = 0; i < 3; i++) {
+      w.dstBinding = binding[i]; w.dstArrayElement = 0; w.descriptorCount = size[i];
+      ib.dataSize = size[i]; ib.pData = data + offset[i];
+      mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+   }
+   VkCopyDescriptorSet c = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hs[0], .srcBinding = 1, .srcArrayElement = 4,
+      .dstSet = hs[2], .dstBinding = 2, .dstArrayElement = 4, .descriptorCount = 32 };
+   memcpy(dwant + (dl->b[2].slot + 1) * 32 + 4, data + 4, 4);
+   memcpy(dwant + (dl->b[3].slot + 1) * 32, data + 8, 12);
+   memcpy(dwant + (dl->b[5].slot + 1) * 32, data + 20, 16);
+   mali_update_descriptor_sets(&g_dev, 0, NULL, 1, &c);
+   CHECK(!memcmp(d->cpu, dwant, d->bytes), "inline copy crosses independent source and destination binding boundaries");
+   c.srcArrayElement = 32; c.dstArrayElement = 32; c.descriptorCount = 8;
+   memcpy(dwant + (dl->b[5].slot + 1) * 32 + 12, data + 32, 8);
+   mali_update_descriptor_sets(&g_dev, 0, NULL, 1, &c);
+   CHECK(!memcmp(d->cpu, dwant, d->bytes), "inline copy starting offsets skip complete earlier bindings on both sides");
+
+   memcpy(swant, s->cpu, s->bytes);
+   c.srcArrayElement = 4; c.dstSet = hs[0]; c.dstBinding = 4; c.dstArrayElement = 12; c.descriptorCount = 12;
+   memcpy(swant + (sl->b[4].slot + 1) * 32 + 12, data + 4, 8);
+   memcpy(swant + (sl->b[6].slot + 1) * 32, data + 12, 4);
+   mali_update_descriptor_sets(&g_dev, 0, NULL, 1, &c);
+   CHECK(!memcmp(s->cpu, swant, s->bytes), "non-overlapping inline copy within one set spans bindings");
+
+   free(swant); free(twant); free(dwant);
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &sl->vk);
+   vk_descriptor_set_layout_unref(&g_dev, &dl->vk);
+}
+
 /* ---- compile with a layout ---- */
 struct spv { uint32_t *w; size_t n; };
 static struct spv
@@ -667,6 +775,8 @@ main(int argc, char **argv)
       test_write_copy(a);
       test_inline_template_imm(a);
    }
+   const unsigned inline_arches[] = { 10, 11, 13 };
+   for (unsigned i = 0; i < 3; i++) test_inline_spill(inline_arches[i]);
    test_sampler_words();
    test_compile(11);
    test_compile(13);
