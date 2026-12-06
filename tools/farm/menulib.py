@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 """menulib: bookkeeping and policy of the farm `menu` suite (the Steam menu benchmark of MediaDeck, scripts/quick/menubench).
-Pure functions, unit-tested in test_farm.py. The menu runs on the Mali bridge, not on our driver: numbers change with the MediaDeck
+Pure functions, unit-tested in test_farm.py and test_menu_evidence.py. The menu runs on the Mali bridge, not on our driver: numbers change with the MediaDeck
 build (versionCode on the phone), not with mali-open commits. One row per (phone, versionCode, profile) in <state>/bench/menu.jsonl,
 published as bench/menu.jsonl and as the "Steam menu" section of bench/RESULTS.md.
 
 Policy: queued (auto, same level as the auto bench) for a phone that has been idle > IDLE_SECS, health gate ok, when its installed
 versionCode differs from the last one the farm queued a menu run for. Never run while the owner uses the phone."""
-import datetime, json, os, re, statistics
+import datetime, json, math, os, re, statistics
 
 PROFILES = ("default", "uncapped")
 PKG_DEFAULT = "com.ludashi.benchmark"            # menubench's DROIDDECK_PACKAGE default: the MediaDeck app
@@ -35,7 +35,7 @@ def row_key(r):
 
 def merge_rows(existing, new):
     """later rows replace earlier ones with the same (phone, versionCode, profile) and move to the end (= newest), EXCEPT that an
-    invalid row (self-check failed, no usable rep) never replaces a valid one"""
+    invalid row (no usable comparable evidence) never replaces a valid one"""
     d = {}
     for r in list(existing) + list(new):
         k = row_key(r)
@@ -61,6 +61,30 @@ def publishable(r):
     return r.get("bench") == "menu" and r.get("app_version") != "fake" and r.get("version_code") is not None
 
 
+# Treat typical reporting variation (59.94 vs 60, 119.88 vs 120, or floating point noise) as the same
+# nominal mode, but do not pool separate modes. This is a whole-group span, not chained pair matching.
+PANEL_TOLERANCE_HZ = 0.125
+
+
+def _number(v):
+    if type(v) not in (int, float):
+        return None
+    try:
+        return v if math.isfinite(v) else None
+    except OverflowError:
+        return None
+
+
+def _positive(v):
+    v = _number(v)
+    return v if v is not None and v > 0 else None
+
+
+def _render(r, k):
+    render = r.get("render")
+    return _number(render.get(k)) if isinstance(render, dict) else None
+
+
 def _med(v):
     v = [x for x in v if x is not None]
     return round(statistics.median(v), 2) if v else None
@@ -68,8 +92,9 @@ def _med(v):
 
 def aggregate(recs, alias, cls, job_id, since=None):
     """menubench.jsonl records (dicts) -> one row per (versionCode, profile) for `alias` newer than `since` (iso ts).
-    A rep counts as ok when menubench says ok and its self-checks list is empty. The row is valid with >= 1 ok rep (values = median
-    over the ok reps); with none it is invalid and carries the reason."""
+    Keep the producer pass/fail counts. A valid row requires at least one passing rep, finite positive render average and panel
+    rate for every passing rep, and a single nominal panel mode (use medians across the passing reps). Optional render stats
+    can be absent, as in older receipts. Rejected rows keep a reason but contain no pooled measurements."""
     groups = {}
     for r in recs:
         if r.get("alias") != alias or r.get("profile") not in PROFILES or r.get("version_code") is None:
@@ -82,17 +107,31 @@ def aggregate(recs, alias, cls, job_id, since=None):
         good = [r for r in reps if r.get("ok") and not r.get("selfcheck")]
         bad = [r for r in reps if r not in good]
         ref = (good or reps)[-1]
-        rd = lambda k: [(r.get("render") or {}).get(k) for r in good]
+        panels = [_positive(r.get("panel_hz")) for r in good]
+        problems = []
+        if good:
+            if any(_positive(_render(r, "avg_fps")) is None for r in good):
+                problems.append("missing or invalid render avg_fps")
+            if None in panels:
+                problems.append("missing or invalid panel_hz")
+            elif max(panels) - min(panels) > PANEL_TOLERANCE_HZ:
+                problems.append("mixed panel refresh rates")
+        valid = bool(good) and not problems
+        rd = lambda k: [_render(r, k) for r in good] if valid else []
+        panel = panels[-1] if valid else None
+        if not good:
+            # Keep the last known panel value as a diagnostic on a producer-failed row.
+            panel = next((p for r in reversed(reps) if (p := _positive(r.get("panel_hz"))) is not None), None)
+        reasons = "; ".join(sorted({s for r in bad for s in (r.get("selfcheck") or [r.get("status") or "failed"])}))[:200]
         row = {"bench": "menu", "phone": alias, "class": cls, "version_code": vc, "app_version": ref.get("app_version"),
-               "bridge_version": ref.get("bridge_version"), "profile": prof, "valid": bool(good), "selfcheck_ok": bool(good) and not bad,
+               "bridge_version": ref.get("bridge_version"), "profile": prof, "valid": valid, "selfcheck_ok": valid and not bad,
                "reps_ok": len(good), "reps_failed": len(bad),
                "avg_fps": _med(rd("avg_fps")), "median_fps": _med(rd("median_fps")), "low1_fps": _med(rd("low1_fps")), "p99_ms": _med(rd("p99_ms")),
-               "panel_hz": next((r.get("panel_hz") for r in reversed(good or reps) if r.get("panel_hz")), None),
-               "date": (ref.get("ts") or "")[:10], "ts": ref.get("ts"), "job": job_id}
-        if not good:
-            row["invalid_reason"] = "; ".join(sorted({s for r in bad for s in (r.get("selfcheck") or [r.get("status") or "failed"])}))[:200]
-        elif bad:
-            row["failed_reps"] = "; ".join(sorted({s for r in bad for s in (r.get("selfcheck") or [r.get("status") or "failed"])}))[:200]
+               "panel_hz": panel, "date": (ref.get("ts") or "")[:10], "ts": ref.get("ts"), "job": job_id}
+        if not valid:
+            row["invalid_reason"] = "; ".join(problems) if good else reasons
+        if good and bad:
+            row["failed_reps"] = reasons
         out.append(row)
     return sorted(out, key=lambda r: (r["version_code"], r["profile"]))
 
@@ -211,8 +250,9 @@ def report_lines(rows):
     out = ["## Steam menu (realistic metric)", "",
            "Steam Big Picture menu in the DroidDeck guest: scripted D-pad scrolling left/right through the library "
            "(`scripts/quick/menubench` in the MediaDeck repo, run by the farm `menu` suite). Render fps from the web helper's present events over "
-           "30 s, medians over the reps that passed the self-checks; `default` = as shipped, `uncapped` = frame limits off. It runs on the Mali bridge, not on "
-           "mali-open: numbers change with the MediaDeck build, not with our commits. An **invalid** row (self-check failed) never replaces a valid one.", ""]
+           "30 s, medians over passing reps with render averages and one nominal panel refresh rate. These are app present events, "
+           "not unique displayed frames. `default` = as shipped, `uncapped` = frame limits off. It runs on the Mali bridge, not on "
+           "mali-open: numbers change with the MediaDeck build, not with our commits. An **invalid** row never replaces a valid one.", ""]
     order = []
     for r in rows:
         vc = r.get("version_code")
