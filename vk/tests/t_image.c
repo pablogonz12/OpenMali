@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* M5 offline tests: format table, image layout, descriptor bytes vs libkbase (hardware-proven). No GPU. Usage: t_image [-v] */
 #include "../src/mali_image.h"
+#include "../src/mali_private.h"
 #include "../src/mali_crc.h"
 #include "../src/mali_rtfmt_tab.h"
 #include "../../libkbase/include/kbase_draw.h"
@@ -76,6 +77,38 @@ test_rtfmt(unsigned arch)
    for (unsigned i = 0; i < sizeof gap / sizeof gap[0]; i++) {
       mali_rtfmt_find(gap[i], &ok);
       CHECK(!ok, "format %d unexpectedly a render target (update the gap list in the sweep notes)", gap[i]);
+   }
+}
+
+/* A LINEAR modifier uses the same storage path as a linear image. Its
+ * 64-bit feature list must not truncate formatless writes to the old mask. */
+static void
+test_modifier_flags2(unsigned arch)
+{
+   struct mali_physical_device dev = {0};
+   dev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   dev.gpu.arch_major = arch;
+   VkPhysicalDevice pd = mali_physical_device_to_handle(&dev);
+   const VkFormat formats[] = {VK_FORMAT_R32_UINT, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM};
+   for (unsigned i = 0; i < 2; i++) {
+      VkFormatProperties3 p3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+      VkFormatProperties2 p = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &p3};
+      mali_GetPhysicalDeviceFormatProperties2(pd, formats[i], &p);
+      const VkFormatFeatureFlags2 bit = VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+      CHECK(((p3.linearTilingFeatures & bit) != 0) == (i == 0), "v%u: positive/negative formatless write control", arch);
+      VkDrmFormatModifierProperties2EXT row = {0};
+      VkDrmFormatModifierPropertiesList2EXT list = {.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT};
+      p.pNext = &list; /* no VkFormatProperties3 in this query */
+      mali_GetPhysicalDeviceFormatProperties2(pd, formats[i], &p);
+      CHECK(list.drmFormatModifierCount == 1, "v%u: modifier count", arch);
+      list.pDrmFormatModifierProperties = &row;
+      list.drmFormatModifierCount = 1;
+      mali_GetPhysicalDeviceFormatProperties2(pd, formats[i], &p);
+      CHECK(list.drmFormatModifierCount == 1 && row.drmFormatModifier == 0 && row.drmFormatModifierPlaneCount == i + 1,
+            "v%u: linear modifier planes", arch);
+      CHECK(row.drmFormatModifierTilingFeatures == p3.linearTilingFeatures,
+            "v%u format %u: linear modifier %llx differs from linear image %llx", arch, (unsigned)formats[i],
+            (unsigned long long)row.drmFormatModifierTilingFeatures, (unsigned long long)p3.linearTilingFeatures);
    }
 }
 
@@ -456,6 +489,9 @@ int
 main(int argc, char **argv)
 {
    test_crc_groundwork();
+   test_modifier_flags2(10);
+   test_modifier_flags2(11);
+   test_modifier_flags2(13);
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
    struct timespec t0, t1;
