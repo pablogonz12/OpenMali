@@ -83,6 +83,8 @@ device and workload settings before comparing runs. Driver hashes and environmen
 for intentional A/B comparisons. Each row shows the requested presentation mode and the mode actually
 selected by mdbench. A `mailbox` variant can fall back to FIFO, so do not treat its name as an observed mode.
 Headless rows show `none(headless)`; older receipts without a recorded mode show `unknown`.
+A side-by-side summary warns when the same variant used different recorded actual modes
+across runs, even if the requested settings match. Unknown modes are not treated as observed evidence.
 Test: `python3 -I tools/test_frametime.py`.
 
 For an opt-in fixed-frame offscreen run, use `mdbench --wsi headless --frames N --completed-headless`.

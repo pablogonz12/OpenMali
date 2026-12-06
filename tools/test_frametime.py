@@ -226,6 +226,30 @@ class T(unittest.TestCase):
             FT.table([dict(run, raw_results={"mailbox": old})])
         self.assertIn("actual=fifo requested=mailbox (fallback)", output.getvalue())
 
+    def test_summary_warns_on_actual_mode_mismatch_even_when_requests_match(self):
+        template = {"device": "synthetic", "mdbench_sha256": "a" * 64, "size": "1280x720",
+                    "hz": 120, "secs": 8, "variants": {"mailbox": {"mode": "mailbox"}}}
+        raw = res(3.0)
+        raw["mdbench"].update(present_mode="fifo", present_mode_requested="mailbox")
+        rows = {"mailbox": {"present_mode_requested": "mailbox"}}
+        legacy_fifo = dict(template, rows=rows, raw_results={"mailbox": raw})
+        mailbox = dict(template, rows={"mailbox": dict(rows["mailbox"], present_mode="mailbox")})
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            FT.table([legacy_fifo, mailbox])
+        self.assertIn("Comparison warning: differing actual presentation modes: mailbox (fifo vs mailbox)",
+                      output.getvalue())
+        self.assertNotIn("differing workload/provenance fields", output.getvalue())
+
+    def test_summary_ignores_unknown_and_nonshared_modes(self):
+        template = {"device": "synthetic", "mdbench_sha256": "a" * 64,
+                    "variants": {"mailbox": {"mode": "mailbox"}, "offscreen": {"mode": "mailbox"}}}
+        a = dict(template, rows={"mailbox": {"present_mode": "fifo", "present_mode_requested": "mailbox"}})
+        b = dict(template, rows={"mailbox": {"present_mode_requested": "mailbox"},
+                                "offscreen": {"present_mode": "none(headless)"}})
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            FT.table([a, b, a])
+        self.assertNotIn("Comparison warning", output.getvalue())
+
     def test_variants_args(self):
         v = FT.variants("1920x1080", 120)
         self.assertIn("--mega-scissor-px 64", v["scissor64"]["scene"])

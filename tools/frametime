@@ -94,9 +94,17 @@ def measurement_modes(m):
     }
 
 
-def mode_summary(measured, legacy):
+def recorded_modes(measured, legacy):
     # Old receipts may still have the actual mode in the raw mdbench result.
-    modes = measurement_modes(legacy) | {k: v for k, v in measurement_modes(measured).items() if v}
+    return measurement_modes(legacy) | {k: v for k, v in measurement_modes(measured).items() if v}
+
+
+def raw_measurement(run, variant):
+    return ((run.get("raw_results") or {}).get(variant) or {}).get("mdbench") or {}
+
+
+def mode_summary(measured, legacy):
+    modes = recorded_modes(measured, legacy)
     actual, requested = modes["present_mode"], modes["present_mode_requested"]
     note = " (fallback)" if actual and requested and actual not in (requested, "none(headless)") else ""
     return f"actual={actual or 'unknown'} requested={requested or 'unknown'}{note}"
@@ -151,12 +159,22 @@ def table(runs):
             print("Comparison warning: differing workload/provenance fields:", ", ".join(differing))
         if any(not run.get("mdbench_sha256") or not run.get("variants") for run in runs):
             print("Comparison warning: legacy receipt lacks benchmark or workload provenance")
+        actual_modes = {}
+        for run in runs:
+            for variant, measured in run["rows"].items():
+                actual = recorded_modes(measured, raw_measurement(run, variant))["present_mode"]
+                if actual:
+                    actual_modes.setdefault(variant, set()).add(actual)
+        differing_modes = [f"{variant} ({' vs '.join(sorted(modes))})"
+                           for variant, modes in sorted(actual_modes.items()) if len(modes) > 1]
+        if differing_modes:
+            print("Comparison warning: differing actual presentation modes:", ", ".join(differing_modes))
     for run in runs:
         print(f"\n== {run.get('label')}  {run.get('device')}  so={run.get('so_sha')}  env={run.get('env') or '-'}")
         print(f"run={run.get('run_id', 'legacy')}  date={run.get('date')}  complete={run.get('complete', 'unknown')}  mdbench={run.get('mdbench_sha256', 'unknown')}")
         print(f"{'variant':12s}" + "".join(f"{c:>12s}" for c in cols) + "  presentation")
         for v, r in run["rows"].items():
-            legacy = (run.get("raw_results") or {}).get(v, {}).get("mdbench") or {}
+            legacy = raw_measurement(run, v)
             metrics = "".join(f"{(r.get(c) if r.get(c) is not None else float('nan')):12.3f}" for c in cols)
             print(f"{v:12s}{metrics}  {mode_summary(r, legacy)}")
         print("buckets:", json.dumps(run.get("buckets")))
