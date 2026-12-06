@@ -106,6 +106,63 @@ test_nv12_external_format(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageForma
          p->maxExtent.width, p->maxExtent.height, p->maxExtent.depth, p->maxMipLevels, p->maxArrayLayers);
 }
 
+static void
+test_extended_storage_queries(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageFormatProperties2 get)
+{
+   const VkFormat packed = VK_FORMAT_A2B10G10R10_SINT_PACK32, storage = VK_FORMAT_R32_UINT;
+   const VkImageCreateFlags extended = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+   const VkImageUsageFlags storage_usage = VK_IMAGE_USAGE_STORAGE_BIT, sampled_storage = storage_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const struct {
+      const char *name;
+      VkFormat base;
+      VkImageCreateFlags flags;
+      VkImageUsageFlags usage;
+      int count;  /* -1 means no list, 0 exercises an explicit empty list */
+      VkFormat views[2];
+      VkBool32 supported;
+   } cases[] = {
+      {"same class", packed, extended, sampled_storage, -1, {0}, VK_TRUE},
+      {"empty list", packed, extended, sampled_storage, 0, {0}, VK_TRUE},
+      {"storage view only", packed, extended, sampled_storage, 1, {storage}, VK_TRUE},
+      {"packed and storage views", packed, extended, sampled_storage, 2, {packed, storage}, VK_TRUE},
+      {"no storage view", packed, extended, storage_usage, 1, {packed}, VK_FALSE},
+      {"base omitted", storage, extended, storage_usage, 1, {packed}, VK_FALSE},
+      {"mutable only", packed, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, storage_usage, 1, {storage}, VK_FALSE},
+      {"extended only", packed, VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, storage_usage, -1, {0}, VK_FALSE},
+      {"other size class", packed, extended, storage_usage, 1, {VK_FORMAT_R16_UINT}, VK_FALSE},
+      {"depth class", VK_FORMAT_D32_SFLOAT, extended, storage_usage, -1, {0}, VK_FALSE},
+      {"BC shadow", VK_FORMAT_BC1_RGB_UNORM_BLOCK, extended | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT, storage_usage, 1, {VK_FORMAT_R32G32_UINT}, VK_FALSE},
+      {"ETC2 blocks", VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, extended | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT, storage_usage, 1, {VK_FORMAT_R32G32_UINT}, VK_FALSE},
+      {"NV12 planes", VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, extended, storage_usage, -1, {0}, VK_FALSE},
+      {"protected image", packed, extended | VK_IMAGE_CREATE_PROTECTED_BIT, storage_usage, -1, {0}, VK_FALSE},
+      {"storage-only view", VK_FORMAT_R16G16B16A16_SFLOAT, extended, storage_usage, 1, {VK_FORMAT_R64_UINT}, VK_TRUE},
+      {"view cannot sample", VK_FORMAT_R16G16B16A16_SFLOAT, extended, sampled_storage, 1, {VK_FORMAT_R64_UINT}, VK_FALSE},
+      {"base cannot sample", VK_FORMAT_R64_UINT, extended, sampled_storage, 1, {VK_FORMAT_R16G16B16A16_SFLOAT}, VK_FALSE},
+      {"uses split across views", packed, extended, storage_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 2, {packed, VK_FORMAT_B8G8R8A8_UINT}, VK_TRUE},
+      {"no renderable view", packed, extended, storage_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, {VK_FORMAT_B8G8R8A8_UINT}, VK_FALSE},
+      {"unrenderable base", VK_FORMAT_B8G8R8A8_UINT, extended, storage_usage | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, 1, {storage}, VK_FALSE},
+   };
+   for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = cases[i].count > 0 ? (uint32_t)cases[i].count : 0, .pViewFormats = cases[i].views};
+      VkPhysicalDeviceImageFormatInfo2 in = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+         .pNext = cases[i].count < 0 ? NULL : &list, .format = cases[i].base, .flags = cases[i].flags,
+         .usage = cases[i].usage, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_OPTIMAL};
+      VkImageFormatProperties2 out = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+      VkImageFormatProperties *p = &out.imageFormatProperties;
+      memset(p, 0xcd, sizeof *p);
+      VkResult r = get(pd, &in, &out);
+      if (cases[i].supported) {
+         CHECK(r == VK_SUCCESS && p->maxExtent.width && p->sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "extended storage %s: result %d, samples 0x%x", cases[i].name, r, p->sampleCounts);
+      } else {
+         CHECK(r == VK_ERROR_FORMAT_NOT_SUPPORTED && !p->maxExtent.width && !p->maxExtent.height && !p->maxExtent.depth &&
+               !p->maxMipLevels && !p->maxArrayLayers && !p->sampleCounts && !p->maxResourceSize,
+               "extended storage %s: result %d, expected refusal with zero properties", cases[i].name, r);
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -449,6 +506,7 @@ main(int argc, char **argv)
    }
 
    test_nv12_external_format(pd, GetPhysicalDeviceImageFormatProperties2);
+   test_extended_storage_queries(pd, GetPhysicalDeviceImageFormatProperties2);
 
    /* ---- device + probes ---- */
    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,

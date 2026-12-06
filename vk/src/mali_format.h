@@ -66,7 +66,7 @@ uint32_t mali_format_attr_word0(const struct mali_fmt *f);
 
 /* Pure image-format query (the core of vkGetPhysicalDeviceImageFormatProperties2). VK_SUCCESS or VK_ERROR_FORMAT_NOT_SUPPORTED. */
 VkResult mali_image_format_properties(unsigned arch, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
-                                      VkImageCreateFlags flags, VkImageFormatProperties *out);
+                                      VkImageCreateFlags flags, const VkImageFormatListCreateInfo *list, VkImageFormatProperties *out);
 
 /* Entrypoints (physical device level; plain names, the dispatch table lists them). */
 VKAPI_ATTR void VKAPI_CALL mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice, VkFormat, VkFormatProperties2 *);
