@@ -265,6 +265,158 @@ test_pool_limits(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+/* Relocate a synthetic 96-byte UBO in a ring and check every array slot. */
+static void
+test_ubo_template_relocation(unsigned arch)
+{
+   printf("UBO template relocation, v%u\n", arch);
+   /* Public UBO limits from mali_physical_device.c. */
+   enum { ubo_offset_alignment = 256, max_ubo_range = 16 * 1024 };
+   const VkDeviceSize ring_size = 64u * 1024 * 1024;
+   const uint64_t saved_size = g_buf_size;
+   g_buf_size = ring_size;
+   VkDescriptorSetLayoutBinding b = {
+      .binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 5, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct mali_dsl *l = mk_layout(arch, 1, &b);
+   VkDescriptorPool pool = mk_pool(arch, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5, 0);
+   VkDescriptorSet hs;
+   if (alloc_n(pool, 1, l, &hs) != VK_SUCCESS) {
+      CHECK(0, "relocation set allocation");
+      mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+      vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+      g_buf_size = saved_size;
+      return;
+   }
+   struct mali_dset *set = mali_dset_from_handle(hs);
+   VkDescriptorBufferInfo initial[5];
+   for (unsigned j = 0; j < 5; j++)
+      initial[j] = (VkDescriptorBufferInfo){ (VkBuffer)1, ubo_offset_alignment * (j + 1), 96 };
+   VkWriteDescriptorSet w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = hs,
+      .dstBinding = 9, .descriptorCount = 5,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = initial,
+   };
+   mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+   struct vk_descriptor_update_template *tp = calloc(1, sizeof *tp + sizeof(struct vk_descriptor_template_entry));
+   if (!tp) {
+      CHECK(0, "relocation template allocation");
+   } else {
+      tp->entry_count = 1;
+      tp->entries[0] = (struct vk_descriptor_template_entry){
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 9, 3, 1, 0, 0,
+      };
+      const VkDescriptorBufferInfo updates[] = {
+         { (VkBuffer)1, 16 * ubo_offset_alignment, 96 },
+         { (VkBuffer)1, 64 * ubo_offset_alignment, 96 },
+         { (VkBuffer)1, 32 * ubo_offset_alignment, 96 },
+         { (VkBuffer)1, 16 * ubo_offset_alignment, max_ubo_range },
+         { (VkBuffer)1, ring_size - max_ubo_range, VK_WHOLE_SIZE },
+         { (VkBuffer)1, 16 * ubo_offset_alignment, 96 },
+      };
+      for (unsigned i = 0; i < sizeof updates / sizeof updates[0]; i++) {
+         mali_dset_update_template(set, tp, &updates[i]);
+         for (unsigned j = 0; j < 5; j++) {
+            const VkDescriptorBufferInfo *bi = j == 3 ? &updates[i] : &initial[j];
+            uint32_t range = bi->range == VK_WHOLE_SIZE ? g_buf_size - bi->offset : bi->range;
+            uint32_t expected[8];
+            kb_draw_buffer(expected, g_buf_va + bi->offset, range);
+            CHECK(!memcmp(set->cpu + (l->b[9].slot + j) * MALI_DESC_SLOT_SIZE, expected, sizeof expected),
+                  "relocation step %u element %u: unexpected address or range", i, j);
+         }
+      }
+      free(tp);
+   }
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+   g_buf_size = saved_size;
+}
+
+/* The internal buffer encoder stores sizes wider than the public UBO limit. */
+static void
+test_buffer_encoder_64k(unsigned arch)
+{
+   printf("64 KiB buffer encoding, v%u\n", arch);
+   const uint64_t va = 0x100004000ull;
+   const uint32_t size = 64u * 1024;
+   struct mali_hw_desc packed;
+   uint32_t expected[8];
+   mali_pack_buffer(arch, &packed, va, size);
+   kb_draw_buffer(expected, va, size);
+   CHECK(!memcmp(&packed, expected, sizeof expected), "64 KiB buffer descriptor differs from libkbase");
+}
+
+/* Consecutive updates must skip unused binding numbers. Distinct
+ * addresses and ranges detect an unwritten destination or a shifted entry. */
+static void
+test_sparse_ubo_write(unsigned arch)
+{
+   printf("sparse UBO write and template, v%u\n", arch);
+   VkDescriptorSetLayoutBinding b[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+      {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+      {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+   };
+   struct mali_dsl *l = mk_layout(arch, 3, b);
+   VkDescriptorPool pool = mk_pool(arch, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10, 0);
+   VkDescriptorSet sets[2];
+   if (alloc_n(pool, 2, l, sets) != VK_SUCCESS) {
+      CHECK(0, "sparse UBO set allocation");
+      goto cleanup;
+   }
+   const VkDescriptorBufferInfo initial[] = {
+      {(VkBuffer)1, 0x100, 32}, {(VkBuffer)1, 0x200, 64},
+      {(VkBuffer)1, 0x300, 96}, {(VkBuffer)1, 0x400, 128}, {(VkBuffer)1, 0x500, 160},
+   };
+   const VkDescriptorBufferInfo updates[] = {
+      {(VkBuffer)1, 0x600, 48}, {(VkBuffer)1, 0x700, 80}, {(VkBuffer)1, 0x800, 112},
+   };
+   for (unsigned arm = 0; arm < 2; arm++) {
+      const uint32_t bindings[] = {0, 3, 5};
+      unsigned j = 0;
+      for (unsigned k = 0; k < 3; k++) {
+         VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sets[arm], .dstBinding = bindings[k],
+            .descriptorCount = k == 2 ? 1 : 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = initial + j};
+         mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+         j += w.descriptorCount;
+      }
+   }
+   VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = sets[0], .dstBinding = 0, .dstArrayElement = 1, .descriptorCount = 3,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = updates};
+   mali_update_descriptor_sets(&g_dev, 1, &w, 0, NULL);
+   struct user { VkDescriptorBufferInfo bi; char pad[24]; };
+   struct user data[4] = {0};
+   for (unsigned j = 0; j < 3; j++) data[j + 1].bi = updates[j];
+   struct vk_descriptor_update_template *tp = calloc(1, sizeof *tp + sizeof(struct vk_descriptor_template_entry));
+   if (!tp) {
+      CHECK(0, "sparse UBO template allocation");
+      goto cleanup;
+   }
+   tp->entry_count = 1;
+   tp->entries[0] = (struct vk_descriptor_template_entry){
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, 1, 3, sizeof data[0], sizeof data[0],
+   };
+   mali_dset_update_template(mali_dset_from_handle(sets[1]), tp, data);
+   free(tp);
+   for (unsigned arm = 0; arm < 2; arm++) {
+      struct mali_dset *s = mali_dset_from_handle(sets[arm]);
+      for (unsigned j = 0; j < 5; j++) {
+         const VkDescriptorBufferInfo *bi = j == 0 || j == 4 ? &initial[j] : &updates[j-1];
+         uint32_t expected[8];
+         kb_draw_buffer(expected, g_buf_va + bi->offset, bi->range);
+         CHECK(!memcmp(s->cpu + j * MALI_DESC_SLOT_SIZE, expected, sizeof expected),
+               "sparse UBO arm %u slot %u differs from expected address/range", arm, j);
+      }
+   }
+cleanup:
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+}
+
 static void
 test_write_copy(unsigned arch)
 {
@@ -662,6 +814,12 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
+   const unsigned desc_arches[] = {10, 11, 13};
+   for (unsigned i = 0; i < sizeof desc_arches / sizeof desc_arches[0]; i++) {
+      test_ubo_template_relocation(desc_arches[i]);
+      test_buffer_encoder_64k(desc_arches[i]);
+      test_sparse_ubo_write(desc_arches[i]);
+   }
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
       test_write_copy(a);
