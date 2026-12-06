@@ -7,6 +7,7 @@
  * Usage: t_bc [-v] [--no-gpu] [--gen-golden <out.h>]. GPU VAs are host pointers in 1/2; 3 needs a Vulkan loader + ICD (skipped, not failed, otherwise). */
 #include "../src/mali_bc.h"
 #include "../src/mali_compile.h"
+#include "../src/mali_meta.h"
 #include "t_bc_vec.h"
 #include "t_etc2_ref.h"
 
@@ -170,6 +171,49 @@ static void t_layout(void)
    CHECK(mali_bc_layout_init(VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_IMAGE_TYPE_3D, (VkExtent3D){ 4, 4, 4 }, 1, 2, &l) == -EINVAL, "3D layers");
    CHECK(mali_bc_layout_init(VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 4, 4, 1 }, 17, 1, &l) == -EINVAL, "levels");
    CHECK(mali_bc_layout_init(VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 16384, 16384, 1 }, 1, 8, &l) == -ERANGE, "range");
+}
+
+/* The CPU decoder chooses by format, so test the shader mode at the two
+ * pack boundaries independently of any software-reference pixel results. */
+static void t_bc1_mode_pack(void)
+{
+   static const struct { VkFormat format; uint32_t mode; } cases[] = {
+      { VK_FORMAT_BC1_RGB_UNORM_BLOCK, 3 },
+      { VK_FORMAT_BC1_RGB_SRGB_BLOCK, 3 },
+      { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 0 },
+      { VK_FORMAT_BC1_RGBA_SRGB_BLOCK, 0 },
+   };
+   const VkExtent3D extent = { 4, 4, 1 };
+   for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      struct mali_bc_layout layout;
+      const unsigned format = cases[i].format;
+      int r = mali_bc_layout_init(cases[i].format, VK_IMAGE_TYPE_2D, extent, 1, 1, &layout);
+      CHECK(r == 0, "BC1 format %u mode layout: %d", format, r);
+      if (r)
+         continue;
+
+      struct mali_bc_list bc = { 0 };
+      r = mali_bc_plan_decode(&bc, &layout, 0, 0, 0, 1, (VkOffset3D){ 0 }, extent);
+      CHECK(r == 0 && bc.n == 1, "BC1 format %u mode plan: %d, jobs=%u", format, r, bc.n);
+      if (!r && bc.n == 1) {
+         const struct mali_bc_job *job = &bc.j[0];
+         CHECK(job->sh == MALI_BC_BC1 && job->push_bytes == 48 && job->push[9] == cases[i].mode,
+               "BC1 format %u planned shader=%u push=%u mode=%u expected=%u",
+               format, (unsigned)job->sh, job->push_bytes, job->push[9], cases[i].mode);
+         struct mali_meta_list meta = { 0 };
+         r = mali_meta_list_add_bc(&meta, job);
+         CHECK(r == 0 && meta.n == 1, "BC1 format %u mode meta: %d, jobs=%u", format, r, meta.n);
+         if (!r && meta.n == 1) {
+            const struct mali_meta_job *packed = &meta.j[0];
+            CHECK(packed->sh == MALI_META_BC_FIRST + MALI_BC_BC1 && packed->push_bytes == 48 &&
+                  packed->push[9] == cases[i].mode,
+                  "BC1 format %u packed shader=%u push=%u mode=%u expected=%u",
+                  format, (unsigned)packed->sh, packed->push_bytes, packed->push[9], cases[i].mode);
+         }
+         mali_meta_list_free(&meta);
+      }
+      mali_bc_list_free(&bc);
+   }
 }
 
 static void t_planner(void)
@@ -709,6 +753,7 @@ int main(int argc, char **argv)
    printf("t_bc: formats\n");   t_formats();
    printf("t_bc: layout\n");    t_layout();
    printf("t_bc: planner\n");   t_planner();
+   t_bc1_mode_pack();
    printf("t_bc: reference vs Mesa decoders\n"); t_ref();
    if (!no_gpu) { printf("t_bc: shaders on the host GPU\n"); t_gpu(); }
    printf("t_bc: shader compile (v11, v13)\n"); t_compile();
