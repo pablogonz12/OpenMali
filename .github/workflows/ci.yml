@@ -234,8 +234,9 @@ jobs:
               total++
               if ($0 ~ /^t_bc: [1-9][0-9]* checks, 0 failures \(GPU shader execution NOT run\)$/) good++
             }
+            $0 == "t_bc: BC1_RGB_ENDPOINTS_PASS checks=8 overwrite_mask=0x0001" { fixture++ }
             /^t_bc: shaders on the host GPU$/ { gpu++ }
-            END { exit !(total == 1 && good == 1 && gpu == 0) }
+            END { exit !(total == 1 && good == 1 && fixture == 1 && gpu == 0) }
           ' "$area/result.log"
 
       - name: Depth-LOAD framebuffer layout against Mesa genxml (no GPU)
