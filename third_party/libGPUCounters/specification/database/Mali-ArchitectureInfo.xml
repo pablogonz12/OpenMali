@@ -1,0 +1,1619 @@
+<?xml version="1.0" ?>
+<!--
+#
+# Copyright (c) 2020-2026 Arm Limited.
+#
+# SPDX-License-Identifier: MIT
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to
+# deal in the Software without restriction, including without limitation the
+# rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+# sell copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+# FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+# IN THE SOFTWARE.
+#
+-->
+<ArchitectureInfoList>
+  <!-- ==================================================================== -->
+  <ArchitectureInfo>
+    <Name>Bifrost</Name>
+    <LongDescription>
+      Arm GPUs provide you with a wide range of performance counters that can
+      be used to understand your application's performance characteristics and
+      to identify optimization opportunities. This guide documents the counters
+      available for {{K::GPU_NAME}} in the Bifrost architecture family.
+
+      To use these counters effectively, you need a basic mental model of how
+      workloads move through the GPU. This guide starts by summarizing the
+      Bifrost execution model, then introduces the major hardware blocks that
+      expose counters. Finally, it describes a profiling workflow for using
+      those counters to distinguish scheduling limits, oversized workloads, and
+      execution inefficiencies. You can use this approach to choose the right
+      counters for an initial performance triage before investigating specific
+      bottlenecks in more detail.
+
+      ### GPU workload execution
+
+      Arm Bifrost GPUs process jobs submitted by the application. The driver
+      running on the host CPU interprets the command streams recorded by the
+      application, creating render state and job descriptors to be submitted to
+      the hardware. When a workload needs to be processed, the kernel driver
+      adds a job to a hardware queue. The hardware queue breaks up the job into
+      smaller tasks and distributes them to the correct type of processing
+      endpoint inside the GPU.
+
+      ![Simplified Bifrost GPU work
+      submission](./images/light/bifrost/submission-simple.svg)
+
+      Schedulable workloads that can be queued on the Job Manager correspond to
+      the application workloads visible in the high-level API. They are:
+
+      * Render passes
+      * Compute dispatches
+      * Transfers
+
+      #### Render passes and tile-based rendering
+
+      Render passes are a special type of workload because Arm GPUs are
+      tile-based GPUs. Tile-based GPUs optimize fragment shading efficiency by
+      splitting the output framebuffer into small tiles and rendering the
+      output image tile-by-tile. Individual tiles are small enough to allow the
+      GPU framebuffer working set to be kept in on-chip RAM, avoiding
+      unnecessary memory bandwidth from framebuffer read-modify-write
+      operations.
+
+      To support this approach, a render pass must be processed in two phases.
+      The first phase determines which primitives contribute to which
+      screen-space tiles. The second phase processes the render pass
+      tile-by-tile and writes the final framebuffer state for each tile back to
+      memory. A single render pass workload in the API therefore corresponds to
+      two hardware workloads that must be scheduled.
+
+      Arm Bifrost GPUs perform all geometry processing during the first phase
+      of a render pass, which we call the Vertex phase. The outputs of the
+      Vertex phase are written back to memory for exchange to the second phase,
+      which we call the Fragment phase.
+
+      For most draw calls the shader compiler will split the user vertex shader
+      into two pieces. The first computes only the transformed position, and is
+      called the position shader. The second computes all remaining vertex
+      attributes, and is called the varying shader.
+
+      The position shader runs for all input vertices referenced by a
+      primitive. The varying shader runs for only the vertices that contribute
+      to a primitive that is not culled. Only the vertex shader outputs for
+      visible primitives are written back to memory for handover to the
+      Fragment phase.
+
+      Techniques that cannot use this optimization are treated as advanced
+      geometry; these fully process geometry during the Vertex phase and write
+      all outputs back to main memory. Draw calls using the advanced geometry
+      path are significantly less efficient, so avoid them if possible. The
+      advanced geometry path is used for:
+
+      * Vertex shaders using transform feedback
+      * Tessellation shaders
+      * Geometry shaders
+
+      #### Parallel hardware queues
+
+      The GPU supports multiple hardware queues, which allows multiple workload
+      jobs to be submitted and processed in parallel.
+
+      ![Detailed Bifrost GPU work
+      submission](./images/light/bifrost/submission-detailed.svg)
+
+      There are two hardware queues, which can each accept a specific set of
+      workload types.
+
+      * **Non-fragment queue:** Dispatches vertex shading, advanced geometry
+        shading, compute dispatches, and transfers that write to a buffer.
+      * **Fragment queue:** Dispatches fragment workloads for render passes and
+        most transfer workloads that write to an image.
+
+      ### Major functional blocks
+
+      The GPU consists of multiple hardware blocks, each of which can provide
+      performance counters to show how it is being used.
+
+      ![Bifrost GPU top-level](./images/light/bifrost/blocks-and-clocks.svg)
+
+      The blocks are:
+
+      * **Job Manager Front-end:** The interface between the driver and the GPU
+        hardware, responsible for scheduling work onto the hardware queues.
+      * **L2 Cache:** A unified cache for the GPU, implemented as multiple
+        physical slices to allow bandwidth to scale with GPU performance.
+      * **Memory Management Unit (MMU):** A hardware unit that performs
+        virtual-to-physical address translation.
+      * **Tiler:** A fixed-function unit used by the binning phase. It
+        coordinates vertex shading, performs primitive culling, and bins
+        primitives into tile lists.
+      * **Shader Cores:** The programmable units that run user shader programs.
+        Each shader core includes a fixed-function wrapper in addition to the
+        programmable core. For example, the fixed-function Fragment front-end
+        converts a tile list into shader threads for execution.
+
+      Many GPU counters measure the number of cycles spent doing something.
+      This GPU generation supports a single clock domain. The supported clock
+      frequencies are hardware vendor design choices and vary across devices.
+
+      ### Profiling a GPU
+
+      There are three broad reasons why an application using a GPU could be
+      running slowly:
+
+      * Hardware not fully utilized
+      * Workload is too big
+      * Workload is inefficient
+
+      #### Hardware is not fully utilized
+
+      The first class of problem is one of scheduling. The workloads that make
+      up a frame may be individually perfectly efficient, but some form of
+      scheduling restriction means that the hardware queues are either
+      completely idle or being used serially. Available hardware performance
+      potential is unused.
+
+      The solution to this type of problem is to find the cause of the CPU
+      bottleneck or command stream serialization, and then refactor to avoid
+      it.
+
+      Hardware queue active performance counters show how many cycles the GPU
+      is running work of a specific type. Spotting idle time (no queue active)
+      and serialization (only one queue active) is the first tool used to
+      detect scheduling problems.
+
+      #### Workload is too big
+
+      The second class of problem is one of scale. The workload may be
+      perfectly efficient, allowing the hardware to run at full throughput, but
+      too large to reach the desired performance.
+
+      The solution to this class of problem is to reduce the size or complexity
+      of the workload. This can be achieved by:
+
+      * Reducing the number of workload elements that need processing, for
+        example by reducing model vertex count or render pass resolution.
+      * Reducing the complexity of individual workload elements, for example by
+        optimizing the existing implementation or changing to a smarter
+        algorithm.
+
+      Hardware queue active performance counters show which types of workload
+      are taking the most time, and individual hardware unit utilization
+      counters help diagnose which specific aspect of the workload is the most
+      expensive part.
+
+      #### Workload is inefficient
+
+      The final class of problem is one of execution inefficiency. The workload
+      has been scheduled on the hardware, but it is not making the best use of
+      the available resources.
+
+      Inefficiencies could be causing additional processing or memory
+      bandwidth, or could be causing stalls during processing.
+
+      Hardware counters that count interesting events inside the functional
+      units can indicate specific inefficiencies encountered when running a
+      workload.
+
+      ### Profiling GPU scheduling
+
+      The first profiling task to perform is a performance triage to identify
+      the class of problem that your application is hitting. Measuring the
+      overall GPU active cycle count and the individual hardware queue
+      utilization will show you how busy the GPU is and the queue scheduling
+      behavior.
+
+      ### Profiling a GPU memory system
+
+      GPUs are data-plane processors, so optimizing memory access is an
+      important goal for overall efficiency. The GPU L2 cache is implemented as
+      a number of parallel slices, each of which has internal and external
+      memory access ports.
+
+      ![Bifrost GPU memory system](./images/light/bifrost/memory-system.svg)
+
+      Performance counters on the GPU memory interface measure the memory
+      bandwidth generated by the GPU and the bus stalls and read latency
+      observed by the GPU. These counters can be used to determine if the
+      external memory system can provide the memory bandwidth requested by the
+      GPU.
+
+      The GPU performance counters can only measure the memory system behavior
+      at the GPU boundary. The counters provide no visibility into the
+      downstream memory system, such as the behavior of a system cache or the
+      off-chip DRAM bandwidth.
+
+      ### Profiling a GPU shader core
+
+      A shader core consists of a programmable core, wrapped by fixed-function
+      hardware units that create warps for execution and write complete
+      framebuffer tiles back to main memory.
+
+      The Fragment front-end performs many fixed-function operations to turn a
+      tile list into the warps that run in the programmable core. If the
+      programmable core is not being fully utilized during fragment shading,
+      the counters for the Fragment front-end can often give clues about what
+      is stalling.
+
+      ![Bifrost GPU shader core](./images/light/bifrost/shader-core.svg)
+
+      The programmable core is a massively multi-threaded core that can contain
+      up to {{C::MaliGPUThreadCount.literal}} concurrently running threads,
+      grouped into {{C::MaliGPUWarpSize.literal}}-wide warps. Many warps can be
+      stalled on a data cache miss without loss in performance. As long as
+      there are enough live warps that are not stalled, the core can be kept
+      busy.
+
+      Instructions from all of the warps can be running in the various units at
+      the same time. The demand on the processing units reflects the
+      statistical distribution of work across all of the running shader
+      programs. The most heavily utilized unit is likely the one determining
+      the overall performance, and that unit should be the target for
+      optimizations.
+
+      ![Bifrost GPU programmable
+      core](./images/light/bifrost/programmable-core.svg)
+
+      In addition to the functional unit usage cycle counters, the shader core
+      counters include extensive coverage of other behaviors that could be a
+      source of lost performance. For example, the counters can indicate
+      whether a high percentage of rasterized fragment quads are only partially
+      covered, or whether arithmetic instructions are being executed in
+      divergent control flow. This allows you to target optimizations at
+      specific areas that are having a measurable impact on your application's
+      performance.
+    </LongDescription>
+  </ArchitectureInfo>
+  <!-- ==================================================================== -->
+  <ArchitectureInfo>
+    <Name>Valhall</Name>
+    <SupportedGPUs>
+      <GPU>Mali-G77</GPU>
+      <GPU>Mali-G78</GPU>
+    </SupportedGPUs>
+    <LongDescription>
+      Arm GPUs provide you with a wide range of performance counters that can
+      be used to understand your application's performance characteristics and
+      to identify optimization opportunities. This guide documents the counters
+      available for {{K::GPU_NAME}} in the Valhall with Job Manager (JM)
+      architecture family.
+
+      To use these counters effectively, you need a basic mental model of how
+      workloads move through the GPU. This guide starts by summarizing the
+      Valhall with JM execution model, then introduces the major hardware
+      blocks and clock domains that expose counters. Finally, it describes a
+      profiling workflow for using those counters to distinguish scheduling
+      limits, oversized workloads, and execution inefficiencies. You can use
+      this approach to choose the right counters for an initial performance
+      triage before investigating specific bottlenecks in more detail.
+
+      ### GPU workload execution
+
+      Arm Valhall with JM GPUs process jobs submitted by the application. The
+      driver running on the host CPU interprets the command streams recorded by
+      the application, creating render state and job descriptors to be
+      submitted to the hardware. When a workload needs to be processed, the
+      kernel driver adds a job to a hardware queue. The hardware queue breaks
+      up the job into smaller tasks and distributes them to the correct type of
+      processing endpoint inside the GPU.
+
+      ![Simplified Valhall GPU work
+      submission](./images/light/valhall/submission-simple-jm.svg)
+
+      Schedulable workloads that can be queued on the Job Manager correspond to
+      the application workloads visible in the high-level API. They are:
+
+      * Render passes
+      * Compute dispatches
+      * Transfers
+
+      #### Render passes and tile-based rendering
+
+      Render passes are a special type of workload because Arm GPUs are
+      tile-based GPUs. Tile-based GPUs optimize fragment shading efficiency by
+      splitting the output framebuffer into small tiles and rendering the
+      output image tile-by-tile. Individual tiles are small enough to allow the
+      GPU framebuffer working set to be kept in on-chip RAM, avoiding
+      unnecessary memory bandwidth from framebuffer read-modify-write
+      operations.
+
+      To support this approach, a render pass must be processed in two phases.
+      The first phase determines which primitives contribute to which
+      screen-space tiles. The second phase processes the render pass
+      tile-by-tile and writes the final framebuffer state for each tile back to
+      memory. A single render pass workload in the API therefore corresponds to
+      two hardware workloads that must be scheduled.
+
+      Arm Valhall GPUs perform all geometry processing during the first phase
+      of a render pass, which we call the Vertex phase. The outputs of the
+      Vertex phase are written back to memory for exchange to the second phase,
+      which we call the Fragment phase.
+
+      For most draw calls the shader compiler will split the user vertex shader
+      into two pieces. The first computes only the transformed position, and is
+      called the position shader. The second computes all remaining vertex
+      attributes, and is called the varying shader.
+
+      The position shader runs for all input vertices referenced by a
+      primitive. The varying shader runs for only the vertices that contribute
+      to a primitive that is not culled. Only the vertex shader outputs for
+      visible primitives are written back to memory for handover to the
+      Fragment phase.
+
+      Techniques that cannot use this optimization are treated as advanced
+      geometry; these fully process geometry during the Vertex phase and write
+      all outputs back to main memory. Draw calls using the advanced geometry
+      path are significantly less efficient, so avoid them if possible. The
+      advanced geometry path is used for:
+
+      * Vertex shaders using transform feedback
+      * Tessellation shaders
+      * Geometry shaders
+
+      #### Parallel hardware queues
+
+      The GPU supports multiple hardware queues, which allows multiple workload
+      jobs to be submitted and processed in parallel.
+
+      ![Detailed Valhall GPU work
+      submission](./images/light/valhall/submission-detailed-jm.svg)
+
+      There are two hardware queues, which can each accept a specific set of
+      workload types.
+
+      * **Non-fragment queue:** Dispatches vertex shading, advanced geometry
+        shading, compute dispatches, and transfers that write to a buffer.
+      * **Fragment queue:** Dispatches fragment workloads for render passes and
+        most transfer workloads that write to an image.
+
+      ### Major functional blocks
+
+      The GPU consists of multiple hardware blocks, each of which can provide
+      performance counters to show how it is being used.
+
+      ![Valhall GPU top-level](./images/light/valhall/blocks-and-clocks-jm.svg)
+
+      The blocks are:
+
+      * **Job Manager Front-end:** The interface between the driver and the GPU
+        hardware, responsible for scheduling work onto the hardware queues.
+      * **L2 Cache:** A unified cache for the GPU, implemented as multiple
+        physical slices to allow bandwidth to scale with GPU performance.
+      * **Memory Management Unit (MMU):** A hardware unit that performs
+        virtual-to-physical address translation.
+      * **Tiler:** A fixed-function unit used by the binning phase. It
+        coordinates vertex shading, performs primitive culling, and bins
+        primitives into tile lists.
+      * **Shader Cores:** The programmable units that run user shader programs.
+        Each shader core includes a fixed-function wrapper in addition to the
+        programmable core. For example, the fixed-function Fragment front-end
+        converts a tile list into shader threads for execution.
+
+      Many GPU counters measure the number of cycles spent doing something. The
+      GPU supports two different clock domains. You must be careful when
+      comparing counters across clock domains.
+
+      * **Top-level clock domain:** This clock domain is used for everything
+        that isn't a shader core.
+      * **Shader core clock domain:** This clock domain is used for all shader
+        cores. In a high-end GPU the shader cores are often clocked more slowly
+        than the top-level to improve energy efficiency.
+
+      The use of clock domains and their supported frequencies are hardware
+      vendor design choices and vary across devices.
+
+      ### Profiling a GPU
+
+      There are three broad reasons why an application using a GPU could be
+      running slowly:
+
+      * Hardware not fully utilized
+      * Workload is too big
+      * Workload is inefficient
+
+      #### Hardware is not fully utilized
+
+      The first class of problem is one of scheduling. The workloads that make
+      up a frame may be individually perfectly efficient, but some form of
+      scheduling restriction means that the hardware queues are either
+      completely idle or being used serially. Available hardware performance
+      potential is unused.
+
+      The solution to this type of problem is to find the cause of the CPU
+      bottleneck or command stream serialization, and then refactor to avoid
+      it.
+
+      Hardware queue active performance counters show how many cycles the GPU
+      is running work of a specific type. Spotting idle time (no queue active)
+      and serialization (only one queue active) is the first tool used to
+      detect scheduling problems.
+
+      #### Workload is too big
+
+      The second class of problem is one of scale. The workload may be
+      perfectly efficient, allowing the hardware to run at full throughput, but
+      too large to reach the desired performance.
+
+      The solution to this class of problem is to reduce the size or complexity
+      of the workload. This can be achieved by:
+
+      * Reducing the number of workload elements that need processing, for
+        example by reducing model vertex count or render pass resolution.
+      * Reducing the complexity of individual workload elements, for example by
+        optimizing the existing implementation or changing to a smarter
+        algorithm.
+
+      Hardware queue active performance counters show which types of workload
+      are taking the most time, and individual hardware unit utilization
+      counters help diagnose which specific aspect of the workload is the most
+      expensive part.
+
+      #### Workload is inefficient
+
+      The final class of problem is one of execution inefficiency. The workload
+      has been scheduled on the hardware, but it is not making the best use of
+      the available resources.
+
+      Inefficiencies could be causing additional processing or memory
+      bandwidth, or could be causing stalls during processing.
+
+      Hardware counters that count interesting events inside the functional
+      units can indicate specific inefficiencies encountered when running a
+      workload.
+
+      ### Profiling GPU scheduling
+
+      The first profiling task to perform is a performance triage to identify
+      the class of problem that your application is hitting. Measuring the
+      overall GPU active cycle count and the individual hardware queue
+      utilization will show you how busy the GPU is and the queue scheduling
+      behavior.
+
+      ### Profiling a GPU memory system
+
+      GPUs are data-plane processors, so optimizing memory access is an
+      important goal for overall efficiency. The GPU L2 cache is implemented as
+      a number of parallel slices, each of which has internal and external
+      memory access ports.
+
+      ![Valhall GPU memory system](./images/light/valhall/memory-system.svg)
+
+      Performance counters on the GPU memory interface measure the memory
+      bandwidth generated by the GPU and the bus stalls and read latency
+      observed by the GPU. These counters can be used to determine if the
+      external memory system can provide the memory bandwidth requested by the
+      GPU.
+
+      The GPU performance counters can only measure the memory system behavior
+      at the GPU boundary. The counters provide no visibility into the
+      downstream memory system, such as the behavior of a system cache or the
+      off-chip DRAM bandwidth.
+
+      ### Profiling a GPU shader core
+
+      A shader core consists of a programmable core, wrapped by fixed-function
+      hardware units that create warps for execution and write complete
+      framebuffer tiles back to main memory.
+
+      The Fragment front-end performs many fixed-function operations to turn a
+      tile list into the warps that run in the programmable core. If the
+      programmable core is not being fully utilized during fragment shading,
+      the counters for the Fragment front-end can often give clues about what
+      is stalling.
+
+      ![Valhall GPU shader core](./images/light/valhall/shader-core.svg)
+
+      The programmable core is a massively multi-threaded core that can contain
+      up to {{C::MaliGPUThreadCount.literal}} concurrently running threads,
+      grouped into {{C::MaliGPUWarpSize.literal}}-wide warps. Many warps can be
+      stalled on a data cache miss without loss in performance. As long as
+      there are enough live warps that are not stalled, the core can be kept
+      busy.
+
+      Instructions from all of the warps can be running in the various units at
+      the same time. The demand on the processing units reflects the
+      statistical distribution of work across all of the running shader
+      programs. The most heavily utilized unit is likely the one determining
+      the overall performance, and that unit should be the target for
+      optimizations.
+
+      ![Valhall GPU programmable
+      core](./images/light/valhall/programmable-core.svg)
+
+      In addition to the functional unit usage cycle counters, the shader core
+      counters include extensive coverage of other behaviors that could be a
+      source of lost performance. For example, the counters can indicate
+      whether a high percentage of rasterized fragment quads are only partially
+      covered, or whether arithmetic instructions are being executed in
+      divergent control flow. This allows you to target optimizations at
+      specific areas that are having a measurable impact on your application's
+      performance.
+    </LongDescription>
+  </ArchitectureInfo>
+  <!-- ==================================================================== -->
+  <ArchitectureInfo>
+    <Name>Valhall</Name>
+    <SupportedGPUs>
+      <GPU>Mali-G710</GPU>
+    </SupportedGPUs>
+    <LongDescription>
+      Arm GPUs provide you with a wide range of performance counters that can
+      be used to understand your application's performance characteristics and
+      to identify optimization opportunities. This guide documents the counters
+      available for {{K::GPU_NAME}} in the Valhall with Command Stream
+      Front-end (CSF) architecture family.
+
+      To use these counters effectively, you need a basic mental model of how
+      workloads move through the GPU. This guide starts by summarizing the
+      Valhall with CSF execution model, then introduces the major hardware
+      blocks and clock domains that expose counters. Finally, it describes a
+      profiling workflow for using those counters to distinguish scheduling
+      limits, oversized workloads, and execution inefficiencies. You can use
+      this approach to choose the right counters for an initial performance
+      triage before investigating specific bottlenecks in more detail.
+
+      ### GPU workload execution
+
+      Arm Valhall with CSF GPUs process command streams submitted by the
+      application. The GPU Command Stream Front-end (CSF) executes the commands
+      in the stream to update the stream render state and submit workloads to
+      the rest of the GPU for processing. When a workload needs to be
+      processed, the CSF adds a job to a hardware queue. The hardware queue
+      breaks up the job into smaller tasks and distributes them to the correct
+      type of processing endpoint inside the GPU.
+
+      ![Simplified Valhall GPU work
+      submission](./images/light/valhall/submission-simple-csf.svg)
+
+      Schedulable workloads that can be queued by the CSF correspond to the
+      application workloads visible in the high-level API. They are:
+
+      * Render passes
+      * Compute dispatches
+      * Transfers
+
+      #### Render passes and tile-based rendering
+
+      Render passes are a special type of workload because Arm GPUs are
+      tile-based GPUs. Tile-based GPUs optimize fragment shading efficiency by
+      splitting the output framebuffer into small tiles and rendering the
+      output image tile-by-tile. Individual tiles are small enough to allow the
+      GPU framebuffer working set to be kept in on-chip RAM, avoiding
+      unnecessary memory bandwidth from framebuffer read-modify-write
+      operations.
+
+      To support this approach, a render pass must be processed in two phases.
+      The first phase determines which primitives contribute to which
+      screen-space tiles. The second phase processes the render pass
+      tile-by-tile and writes the final framebuffer state for each tile back to
+      memory. A single render pass workload in the API therefore corresponds to
+      two hardware workloads that must be scheduled.
+
+      Arm Valhall GPUs perform all geometry processing during the first phase
+      of a render pass, which we call the Vertex phase. The outputs of the
+      Vertex phase are written back to memory for exchange to the second phase,
+      which we call the Fragment phase.
+
+      For most draw calls the shader compiler will split the user vertex shader
+      into two pieces. The first computes only the transformed position, and is
+      called the position shader. The second computes all remaining vertex
+      attributes, and is called the varying shader.
+
+      The position shader runs for all input vertices referenced by a
+      primitive. The varying shader runs for only the vertices that contribute
+      to a primitive that is not culled. Only the vertex shader outputs for
+      visible primitives are written back to memory for handover to the
+      Fragment phase.
+
+      Techniques that cannot use this optimization are treated as advanced
+      geometry; these fully process geometry during the Vertex phase and write
+      all outputs back to main memory. Advanced geometry is significantly less
+      efficient than basic draw calls, so avoid it if possible.
+
+      The advanced geometry path is used for:
+
+      * Vertex shaders using transform feedback
+      * Tessellation shaders
+      * Geometry shaders
+
+      #### Parallel hardware queues
+
+      The GPU supports multiple hardware queues, which allows multiple workload
+      jobs to be submitted and processed in parallel.
+
+      ![Detailed Valhall GPU work
+      submission](./images/light/valhall/submission-detailed-csf.svg)
+
+      There are three hardware queues, which can each accept a specific set of
+      workload types.
+
+      * **Vertex queue:** Dispatches vertex workloads for render passes.
+      * **Fragment queue:** Dispatches fragment workloads for render passes and
+        most transfer workloads that write to an image.
+      * **Compute queue:** Dispatches compute dispatches, advanced geometry
+        shading, and transfers that write to a buffer.
+
+      ### Major functional blocks
+
+      The GPU consists of multiple hardware blocks, each of which can provide
+      performance counters to show how it is being used.
+
+      ![Valhall GPU
+      top-level](./images/light/valhall/blocks-and-clocks-csf.svg)
+
+      The blocks are:
+
+      * **Command Stream Front-end:** The interface between the driver and the
+        GPU hardware, responsible for processing command streams submitted by
+        the application and scheduling work onto the hardware queues.
+      * **L2 Cache:** A unified cache for the GPU, implemented as multiple
+        physical slices to allow bandwidth to scale with GPU performance.
+      * **Memory Management Unit (MMU):** A hardware unit that performs
+        virtual-to-physical address translation.
+      * **Tiler:** A fixed-function unit used by the binning phase. It
+        coordinates vertex shading, performs primitive culling, and bins
+        primitives into tile lists.
+      * **Shader Cores:** The programmable units that run user shader programs.
+        Each shader core includes a fixed-function wrapper in addition to the
+        programmable core. For example, the fixed-function Fragment front-end
+        converts a tile list into shader threads for execution.
+
+      Many GPU counters measure the number of cycles spent doing something. The
+      GPU supports two different clock domains. You must be careful when
+      comparing counters across clock domains.
+
+      * **Top-level clock domain:** This clock domain is used for everything
+        that isn't a shader core.
+      * **Shader core clock domain:** This clock domain is used for all shader
+        cores. In a high-end GPU the shader cores are often clocked more slowly
+        than the top-level to improve energy efficiency.
+
+      The use of clock domains and their supported frequencies are hardware
+      vendor design choices and vary across devices.
+
+      ### Profiling a GPU
+
+      There are three broad reasons why an application using a GPU could be
+      running slowly:
+
+      * Hardware not fully utilized
+      * Workload is too big
+      * Workload is inefficient
+
+      #### Hardware is not fully utilized
+
+      The first class of problem is one of scheduling. The workloads that make
+      up a frame may be individually perfectly efficient, but some form of
+      scheduling restriction means that the hardware queues are either
+      completely idle or being used serially. Available hardware performance
+      potential is unused.
+
+      The solution to this type of problem is to find the cause of the CPU
+      bottleneck or command stream serialization, and then refactor to avoid
+      it.
+
+      Hardware queue active performance counters show how many cycles the GPU
+      is running work of a specific type. Spotting idle time (no queue active)
+      and serialization (only one queue active) is the first tool used to
+      detect scheduling problems.
+
+      #### Workload is too big
+
+      The second class of problem is one of scale. The workload may be
+      perfectly efficient, allowing the hardware to run at full throughput, but
+      too large to reach the desired performance.
+
+      The solution to this class of problem is to reduce the size or complexity
+      of the workload. This can be achieved by:
+
+      * Reducing the number of workload elements that need processing, for
+        example by reducing model vertex count or render pass resolution.
+      * Reducing the complexity of individual workload elements, for example by
+        optimizing the existing implementation or changing to a smarter
+        algorithm.
+
+      Hardware queue active performance counters show which types of workload
+      are taking the most time, and individual hardware unit utilization
+      counters help diagnose which specific aspect of the workload is the most
+      expensive part.
+
+      #### Workload is inefficient
+
+      The final class of problem is one of execution inefficiency. The workload
+      has been scheduled on the hardware, but it is not making the best use of
+      the available resources.
+
+      Inefficiencies could be causing additional processing or memory
+      bandwidth, or could be causing stalls during processing.
+
+      Hardware counters that count interesting events inside the functional
+      units can indicate specific inefficiencies encountered when running a
+      workload.
+
+      ### Profiling GPU scheduling
+
+      The first profiling task to perform is a performance triage to identify
+      the class of problem that your application is hitting. Measuring the
+      overall GPU active cycle count and the individual hardware queue
+      utilization will show you how busy the GPU is and the queue scheduling
+      behavior.
+
+      ### Profiling a GPU memory system
+
+      GPUs are data-plane processors, so optimizing memory access is an
+      important goal for overall efficiency. The GPU L2 cache is implemented as
+      a number of parallel slices, each of which has internal and external
+      memory access ports.
+
+      ![Valhall GPU memory system](./images/light/valhall/memory-system.svg)
+
+      Performance counters on the GPU memory interface measure the memory
+      bandwidth generated by the GPU and the bus stalls and read latency
+      observed by the GPU. These counters can be used to determine if the
+      external memory system can provide the memory bandwidth requested by the
+      GPU.
+
+      The GPU performance counters can only measure the memory system behavior
+      at the GPU boundary. The counters provide no visibility into the
+      downstream memory system, such as the behavior of a system cache or the
+      off-chip DRAM bandwidth.
+
+      ### Profiling a GPU shader core
+
+      A shader core consists of a programmable core, wrapped by fixed-function
+      hardware units that create warps for execution and write complete
+      framebuffer tiles back to main memory.
+
+      The Fragment front-end performs many fixed-function operations to turn a
+      tile list into the warps that run in the programmable core. If the
+      programmable core is not being fully utilized during fragment shading,
+      the counters for the Fragment front-end can often give clues about what
+      is stalling.
+
+      ![Valhall GPU shader core](./images/light/valhall/shader-core.svg)
+
+      The programmable core is a massively multi-threaded core that can contain
+      up to {{C::MaliGPUThreadCount.literal}} concurrently running threads,
+      grouped into {{C::MaliGPUWarpSize.literal}}-wide warps. Many warps can be
+      stalled on a data cache miss without loss in performance. As long as
+      there are enough live warps that are not stalled, the core can be kept
+      busy.
+
+      Instructions from all of the warps can be running in the various units at
+      the same time. The demand on the processing units reflects the
+      statistical distribution of work across all of the running shader
+      programs. The most heavily utilized unit is likely the one determining
+      the overall performance, and that unit should be the target for
+      optimizations.
+
+      ![Valhall GPU programmable
+      core](./images/light/valhall/programmable-core.svg)
+
+      In addition to the functional unit usage cycle counters, the shader core
+      counters include extensive coverage of other behaviors that could be a
+      source of lost performance. For example, the counters can indicate
+      whether a high percentage of rasterized fragment quads are only partially
+      covered, or whether arithmetic instructions are being executed in
+      divergent control flow. This allows you to target optimizations at
+      specific areas that are having a measurable impact on your application's
+      performance.
+    </LongDescription>
+  </ArchitectureInfo>
+  <!-- ==================================================================== -->
+  <ArchitectureInfo>
+    <Name>Valhall</Name>
+    <SupportedGPUs>
+      <GPU>Mali-G715</GPU>
+    </SupportedGPUs>
+    <LongDescription>
+      Arm GPUs provide you with a wide range of performance counters that can
+      be used to understand your application's performance characteristics and
+      to identify optimization opportunities. This guide documents the counters
+      available for {{K::GPU_NAME}} in the Valhall with Command Stream
+      Front-end (CSF) architecture family.
+
+      To use these counters effectively, you need a basic mental model of how
+      workloads move through the GPU. This guide starts by summarizing the
+      Valhall with CSF execution model, then introduces the major hardware
+      blocks and clock domains that expose counters. Finally, it describes a
+      profiling workflow for using those counters to distinguish scheduling
+      limits, oversized workloads, and execution inefficiencies. You can use
+      this approach to choose the right counters for an initial performance
+      triage before investigating specific bottlenecks in more detail.
+
+      ### GPU workload execution
+
+      Arm Valhall with CSF GPUs process command streams submitted by the
+      application. The GPU Command Stream Front-end (CSF) executes the commands
+      in the stream to update the stream render state and submit workloads to
+      the rest of the GPU for processing. When a workload needs to be
+      processed, the CSF adds a job to a hardware queue. The hardware queue
+      breaks up the job into smaller tasks and distributes them to the correct
+      type of processing endpoint inside the GPU.
+
+      ![Simplified Valhall GPU work
+      submission](./images/light/valhall/submission-simple-csf.svg)
+
+      Schedulable workloads that can be queued by the CSF correspond to the
+      application workloads visible in the high-level API. They are:
+
+      * Render passes
+      * Compute dispatches
+      * Ray tracing pipeline dispatches
+      * Transfers
+
+      #### Render passes and tile-based rendering
+
+      Render passes are a special type of workload because Arm GPUs are
+      tile-based GPUs. Tile-based GPUs optimize fragment shading efficiency by
+      splitting the output framebuffer into small tiles and rendering the
+      output image tile-by-tile. Individual tiles are small enough to allow the
+      GPU framebuffer working set to be kept in on-chip RAM, avoiding
+      unnecessary memory bandwidth from framebuffer read-modify-write
+      operations.
+
+      To support this approach, a render pass must be processed in two phases.
+      The first phase determines which primitives contribute to which
+      screen-space tiles. The second phase processes the render pass
+      tile-by-tile and writes the final framebuffer state for each tile back to
+      memory. A single render pass workload in the API therefore corresponds to
+      two hardware workloads that must be scheduled.
+
+      Arm Valhall GPUs perform all geometry processing during the first phase
+      of a render pass, which we call the Vertex phase. The outputs of the
+      Vertex phase are written back to memory for exchange to the second phase,
+      which we call the Fragment phase.
+
+      For most draw calls the shader compiler will split the user vertex shader
+      into two pieces. The first computes only the transformed position, and is
+      called the position shader. The second computes all remaining vertex
+      attributes, and is called the varying shader.
+
+      The position shader runs for all input vertices referenced by a
+      primitive. The varying shader runs for only the vertices that contribute
+      to a primitive that is not culled. Only the vertex shader outputs for
+      visible primitives are written back to memory for handover to the
+      Fragment phase.
+
+      Techniques that cannot use this optimization are treated as advanced
+      geometry; these fully process geometry during the Vertex phase and write
+      all outputs back to main memory. Advanced geometry is significantly less
+      efficient than basic draw calls, so avoid it if possible.
+
+      The advanced geometry path is used for:
+
+      * Vertex shaders using transform feedback
+      * Tessellation shaders
+      * Geometry shaders
+
+      #### Parallel hardware queues
+
+      The GPU supports multiple hardware queues, which allows multiple workload
+      jobs to be submitted and processed in parallel.
+
+      ![Detailed Valhall GPU work
+      submission](./images/light/valhall/submission-detailed-csf.svg)
+
+      There are three hardware queues, which can each accept a specific set of
+      workload types.
+
+      * **Vertex queue:** Dispatches vertex workloads for render passes.
+      * **Fragment queue:** Dispatches fragment workloads for render passes and
+        most transfer workloads that write to an image.
+      * **Compute queue:** Dispatches compute dispatches, advanced geometry
+        shading, ray tracing dispatches, and transfers that write to a buffer.
+
+      ### Major functional blocks
+
+      The GPU consists of multiple hardware blocks, each of which can provide
+      performance counters to show how it is being used.
+
+      ![Valhall GPU
+      top-level](./images/light/valhall/blocks-and-clocks-csf.svg)
+
+      The blocks are:
+
+      * **Command Stream Front-end:** The interface between the driver and the
+        GPU hardware, responsible for processing command streams submitted by
+        the application and scheduling work onto the hardware queues.
+      * **L2 Cache:** A unified cache for the GPU, implemented as multiple
+        physical slices to allow bandwidth to scale with GPU performance.
+      * **Memory Management Unit (MMU):** A hardware unit that performs
+        virtual-to-physical address translation.
+      * **Tiler:** A fixed-function unit used by the binning phase. It
+        coordinates vertex shading, performs primitive culling, and bins
+        primitives into tile lists.
+      * **Shader Cores:** The programmable units that run user shader programs.
+        Each shader core includes a fixed-function wrapper in addition to the
+        programmable core. For example, the fixed-function Fragment front-end
+        converts a tile list into shader threads for execution.
+
+      Many GPU counters measure the number of cycles spent doing something. The
+      GPU supports two different clock domains. You must be careful when
+      comparing counters across clock domains.
+
+      * **Top-level clock domain:** This clock domain is used for everything
+        that isn't a shader core.
+      * **Shader core clock domain:** This clock domain is used for all shader
+        cores. In a high-end GPU the shader cores are often clocked more slowly
+        than the top-level to improve energy efficiency.
+
+      The use of clock domains and their supported frequencies are hardware
+      vendor design choices and vary across devices.
+
+      ### Profiling a GPU
+
+      There are three broad reasons why an application using a GPU could be
+      running slowly:
+
+      * Hardware not fully utilized
+      * Workload is too big
+      * Workload is inefficient
+
+      #### Hardware is not fully utilized
+
+      The first class of problem is one of scheduling. The workloads that make
+      up a frame may be individually perfectly efficient, but some form of
+      scheduling restriction means that the hardware queues are either
+      completely idle or being used serially. Available hardware performance
+      potential is unused.
+
+      The solution to this type of problem is to find the cause of the CPU
+      bottleneck or command stream serialization, and then refactor to avoid
+      it.
+
+      Hardware queue active performance counters show how many cycles the GPU
+      is running work of a specific type. Spotting idle time (no queue active)
+      and serialization (only one queue active) is the first tool used to
+      detect scheduling problems.
+
+      #### Workload is too big
+
+      The second class of problem is one of scale. The workload may be
+      perfectly efficient, allowing the hardware to run at full throughput, but
+      too large to reach the desired performance.
+
+      The solution to this class of problem is to reduce the size or complexity
+      of the workload. This can be achieved by:
+
+      * Reducing the number of workload elements that need processing, for
+        example by reducing model vertex count or render pass resolution.
+      * Reducing the complexity of individual workload elements, for example by
+        optimizing the existing implementation or changing to a smarter
+        algorithm.
+
+      Hardware queue active performance counters show which types of workload
+      are taking the most time, and individual hardware unit utilization
+      counters help diagnose which specific aspect of the workload is the most
+      expensive part.
+
+      #### Workload is inefficient
+
+      The final class of problem is one of execution inefficiency. The workload
+      has been scheduled on the hardware, but it is not making the best use of
+      the available resources.
+
+      Inefficiencies could be causing additional processing or memory
+      bandwidth, or could be causing stalls during processing.
+
+      Hardware counters that count interesting events inside the functional
+      units can indicate specific inefficiencies encountered when running a
+      workload.
+
+      ### Profiling GPU scheduling
+
+      The first profiling task to perform is a performance triage to identify
+      the class of problem that your application is hitting. Measuring the
+      overall GPU active cycle count and the individual hardware queue
+      utilization will show you how busy the GPU is and the queue scheduling
+      behavior.
+
+      ### Profiling a GPU memory system
+
+      GPUs are data-plane processors, so optimizing memory access is an
+      important goal for overall efficiency. The GPU L2 cache is implemented as
+      a number of parallel slices, each of which has internal and external
+      memory access ports.
+
+      ![Valhall GPU memory system](./images/light/valhall/memory-system.svg)
+
+      Performance counters on the GPU memory interface measure the memory
+      bandwidth generated by the GPU and the bus stalls and read latency
+      observed by the GPU. These counters can be used to determine if the
+      external memory system can provide the memory bandwidth requested by the
+      GPU.
+
+      The GPU performance counters can only measure the memory system behavior
+      at the GPU boundary. The counters provide no visibility into the
+      downstream memory system, such as the behavior of a system cache or the
+      off-chip DRAM bandwidth.
+
+      ### Profiling a GPU shader core
+
+      A shader core consists of a programmable core, wrapped by fixed-function
+      hardware units that create warps for execution and write complete
+      framebuffer tiles back to main memory.
+
+      The Fragment front-end performs many fixed-function operations to turn a
+      tile list into the warps that run in the programmable core. If the
+      programmable core is not being fully utilized during fragment shading,
+      the counters for the Fragment front-end can often give clues about what
+      is stalling.
+
+      ![Valhall GPU shader core](./images/light/valhall/shader-core.svg)
+
+      The programmable core is a massively multi-threaded core that can contain
+      up to {{C::MaliGPUThreadCount.literal}} concurrently running threads,
+      grouped into {{C::MaliGPUWarpSize.literal}}-wide warps. Many warps can be
+      stalled on a data cache miss without loss in performance. As long as
+      there are enough live warps that are not stalled, the core can be kept
+      busy.
+
+      Instructions from all of the warps can be running in the various units at
+      the same time. The demand on the processing units reflects the
+      statistical distribution of work across all of the running shader
+      programs. The most heavily utilized unit is likely the one determining
+      the overall performance, and that unit should be the target for
+      optimizations.
+
+      ![Valhall GPU programmable
+      core](./images/light/valhall/programmable-core-rtu.svg)
+
+      In addition to the functional unit usage cycle counters, the shader core
+      counters include extensive coverage of other behaviors that could be a
+      source of lost performance. For example, the counters can indicate
+      whether a high percentage of rasterized fragment quads are only partially
+      covered, or whether arithmetic instructions are being executed in
+      divergent control flow. This allows you to target optimizations at
+      specific areas that are having a measurable impact on your application's
+      performance.
+    </LongDescription>
+  </ArchitectureInfo>
+  <!-- ==================================================================== -->
+  <ArchitectureInfo>
+    <Name>5th Generation</Name>
+    <SupportedGPUs>
+      <GPU>Mali-G720</GPU>
+      <GPU>Mali-G725</GPU>
+    </SupportedGPUs>
+    <LongDescription>
+      Arm GPUs provide you with a wide range of performance counters that can
+      be used to understand your application's performance characteristics and
+      to identify optimization opportunities. This guide documents the counters
+      available for {{K::GPU_NAME}} in the Arm 5th Generation architecture
+      family.
+
+      To use these counters effectively, you need a basic mental model of how
+      workloads move through the GPU. This guide starts by summarizing the 5th
+      Generation execution model, then introduces the major hardware blocks and
+      clock domains that expose counters. Finally, it describes a profiling
+      workflow for using those counters to distinguish scheduling limits,
+      oversized workloads, and execution inefficiencies. You can use this
+      approach to choose the right counters for an initial performance triage
+      before investigating specific bottlenecks in more detail.
+
+      ### GPU workload execution
+
+      Arm 5th Generation GPUs process command streams submitted by the
+      application. The GPU Command Stream Front-end (CSF) executes the commands
+      in the stream to update the stream render state and submit workloads to
+      the rest of the GPU for processing. When a workload needs to be
+      processed, the CSF adds a job to a hardware queue. The hardware queue
+      breaks up the job into smaller tasks and distributes them to the correct
+      type of processing endpoint inside the GPU.
+
+      ![Simplified 5th Generation GPU work
+      submission](./images/light/gen5/submission-simple.svg)
+
+      Schedulable workloads that can be queued by the CSF correspond to the
+      application workloads visible in the high-level API. They are:
+
+      * Render passes
+      * Compute dispatches
+      * Ray tracing pipeline dispatches
+      * Transfers
+
+      #### Render passes and tile-based rendering
+
+      Render passes are a special type of workload because Arm GPUs are
+      tile-based GPUs. Tile-based GPUs optimize fragment shading efficiency by
+      splitting the output framebuffer into small tiles and rendering the
+      output image tile-by-tile. Individual tiles are small enough to allow the
+      GPU framebuffer working set to be kept in on-chip RAM, avoiding
+      unnecessary memory bandwidth from framebuffer read-modify-write
+      operations.
+
+      To support this approach, a render pass must be processed in two phases.
+      The first phase determines which primitives contribute to which
+      screen-space tiles. The second phase processes the render pass
+      tile-by-tile and writes the final framebuffer state for each tile back to
+      memory. A single render pass workload in the API therefore corresponds to
+      two hardware workloads that must be scheduled.
+
+      Arm 5th Generation GPUs introduce Deferred Vertex Shading (DVS). DVS
+      means that the first phase, which we call the Binning phase, only
+      computes and stores the primitive binning information. Full vertex
+      shading is deferred to the second phase, which we call the Main phase.
+      This approach minimizes the memory bandwidth for the handover between the
+      two phases, making this generation of GPUs far more bandwidth efficient
+      for geometry-heavy scenes.
+
+      DVS can only be used for draw calls that use basic vertex shading.
+      Techniques that cannot use DVS are treated as advanced geometry; these
+      fully process geometry during the Binning phase and write their geometry
+      outputs back to main memory. Draw calls using the advanced geometry path
+      are significantly less efficient, so avoid them if possible. The advanced
+      geometry path is used for:
+
+      * Vertex shaders using transform feedback
+      * Tessellation shaders
+      * Geometry shaders
+
+      #### Parallel hardware queues
+
+      The GPU supports multiple hardware queues, which allows multiple workload
+      jobs to be submitted and processed in parallel.
+
+      ![Detailed 5th Generation GPU work
+      submission](./images/light/gen5/submission-detailed.svg)
+
+      There are three hardware queues, which can each accept a specific set of
+      workload types.
+
+      * **Binning phase queue:** Dispatches binning phase workloads for render
+        passes.
+      * **Main phase queue:** Dispatches main phase workloads for render passes
+        and most transfer workloads that write to an image.
+      * **Compute queue:** Dispatches compute dispatches, advanced geometry
+        shading, ray tracing dispatches, and transfers that write to a buffer.
+
+      ### Major functional blocks
+
+      The GPU consists of multiple hardware blocks, each of which can provide
+      performance counters to show how it is being used.
+
+      ![5th Generation GPU
+      top-level](./images/light/gen5/blocks-and-clocks.svg)
+
+      The blocks are:
+
+      * **Command Stream Front-end:** The interface between the driver and the
+        GPU hardware, responsible for processing command streams submitted by
+        the application and scheduling work onto the hardware queues.
+      * **L2 Cache:** A unified cache for the GPU, implemented as multiple
+        physical slices to allow bandwidth to scale with GPU performance.
+      * **Memory Management Unit (MMU):** A hardware unit that performs
+        virtual-to-physical address translation.
+      * **Tiler:** A fixed-function unit used by the binning phase. It
+        coordinates vertex shading, performs primitive culling, and bins
+        primitives into tile lists.
+      * **Shader Cores:** The programmable units that run user shader programs.
+        Each shader core includes a fixed-function wrapper in addition to the
+        programmable core. For example, the fixed-function Fragment front-end
+        converts a tile list into shader threads for execution.
+
+      Many GPU counters measure the number of cycles spent doing something. The
+      GPU supports two different clock domains. You must be careful when
+      comparing counters across clock domains.
+
+      * **Top-level clock domain:** This clock domain is used for everything
+        that isn't a shader core.
+      * **Shader core clock domain:** This clock domain is used for all shader
+        cores. In a high-end GPU the shader cores are often clocked more slowly
+        than the top-level to improve energy efficiency.
+
+      The use of clock domains and their supported frequencies are hardware
+      vendor design choices and vary across devices.
+
+      ### Profiling a GPU
+
+      There are three broad reasons why an application using a GPU could be
+      running slowly:
+
+      * Hardware not fully utilized
+      * Workload is too big
+      * Workload is inefficient
+
+      #### Hardware is not fully utilized
+
+      The first class of problem is one of scheduling. The workloads that make
+      up a frame may be individually perfectly efficient, but some form of
+      scheduling restriction means that the hardware queues are either
+      completely idle or being used serially. Available hardware performance
+      potential is unused.
+
+      The solution to this type of problem is to find the cause of the CPU
+      bottleneck or command stream serialization, and then refactor to avoid
+      it.
+
+      Hardware queue active performance counters show how many cycles the GPU
+      is running work of a specific type. Spotting idle time (no queue active)
+      and serialization (only one queue active) is the first tool used to
+      detect scheduling problems.
+
+      #### Workload is too big
+
+      The second class of problem is one of scale. The workload may be
+      perfectly efficient, allowing the hardware to run at full throughput, but
+      too large to reach the desired performance.
+
+      The solution to this class of problem is to reduce the size or complexity
+      of the workload. This can be achieved by:
+
+      * Reducing the number of workload elements that need processing, for
+        example by reducing model vertex count or render pass resolution.
+      * Reducing the complexity of individual workload elements, for example by
+        optimizing the existing implementation or changing to a smarter
+        algorithm.
+
+      Hardware queue active performance counters show which types of workload
+      are taking the most time, and individual hardware unit utilization
+      counters help diagnose which specific aspect of the workload is the most
+      expensive part.
+
+      #### Workload is inefficient
+
+      The final class of problem is one of execution inefficiency. The workload
+      has been scheduled on the hardware, but it is not making the best use of
+      the available resources.
+
+      Inefficiencies could be causing additional processing or memory
+      bandwidth, or could be causing stalls during processing.
+
+      Hardware counters that count interesting events inside the functional
+      units can indicate specific inefficiencies encountered when running a
+      workload.
+
+      ### Profiling GPU scheduling
+
+      The first profiling task to perform is a performance triage to identify
+      the class of problem that your application is hitting. Measuring the
+      overall GPU active cycle count and the individual hardware queue
+      utilization will show you how busy the GPU is and the queue scheduling
+      behavior.
+
+      ### Profiling a GPU memory system
+
+      GPUs are data-plane processors, so optimizing memory access is an
+      important goal for overall efficiency. The GPU L2 cache is implemented as
+      a number of parallel slices, each of which has internal and external
+      memory access ports.
+
+      ![5th Generation GPU memory
+      system](./images/light/gen5/memory-system.svg)
+
+      Performance counters on the GPU memory interface measure the memory
+      bandwidth generated by the GPU and the bus stalls and read latency
+      observed by the GPU. These counters can be used to determine if the
+      external memory system can provide the memory bandwidth requested by the
+      GPU.
+
+      The GPU performance counters can only measure the memory system behavior
+      at the GPU boundary. The counters provide no visibility into the
+      downstream memory system, such as the behavior of a system cache or the
+      off-chip DRAM bandwidth.
+
+      ### Profiling a GPU shader core
+
+      A shader core consists of a programmable core, wrapped by fixed-function
+      hardware units that create warps for execution and write complete
+      framebuffer tiles back to main memory.
+
+      The Main phase front-end performs many fixed-function operations to turn
+      a tile list into the warps that run in the programmable core. If the
+      programmable core is not being fully utilized during fragment shading,
+      the counters for the Main phase front-end can often give clues about what
+      is stalling.
+
+      ![5th Generation GPU shader core](./images/light/gen5/shader-core.svg)
+
+      The programmable core is a massively multi-threaded core that can contain
+      up to {{C::MaliGPUThreadCount.literal}} concurrently running threads,
+      grouped into {{C::MaliGPUWarpSize.literal}}-wide warps. Many warps can be
+      stalled on a data cache miss without loss in performance. As long as
+      there are enough live warps that are not stalled, the core can be kept
+      busy.
+
+      Instructions from all of the warps can be running in the various units at
+      the same time. The demand on the processing units reflects the
+      statistical distribution of work across all of the running shader
+      programs. The most heavily utilized unit is likely the one determining
+      the overall performance, and that unit should be the target for
+      optimizations.
+
+      ![5th Generation GPU programmable
+      core](./images/light/gen5/programmable-core.svg)
+
+      In addition to the functional unit usage cycle counters, the shader core
+      counters include extensive coverage of other behaviors that could be a
+      source of lost performance. For example, the counters can indicate
+      whether a high percentage of rasterized fragment quads are only partially
+      covered, or whether arithmetic instructions are being executed in
+      divergent control flow. This allows you to target optimizations at
+      specific areas that are having a measurable impact on your application's
+      performance.
+    </LongDescription>
+  </ArchitectureInfo>
+  <!-- ==================================================================== -->
+  <ArchitectureInfo>
+    <Name>5th Generation</Name>
+    <LongDescription>
+      Arm GPUs provide you with a wide range of performance counters that can
+      be used to understand your application's performance characteristics and
+      to identify optimization opportunities. This guide documents the counters
+      available for {{K::GPU_NAME}} in the Arm 5th Generation architecture
+      family.
+
+      To use these counters effectively, you need a basic mental model of how
+      workloads move through the GPU. This guide starts by summarizing the 5th
+      Generation execution model, then introduces the major hardware blocks and
+      clock domains that expose counters. Finally, it describes a profiling
+      workflow for using those counters to distinguish scheduling limits,
+      oversized workloads, and execution inefficiencies. You can use this
+      approach to choose the right counters for an initial performance triage
+      before investigating specific bottlenecks in more detail.
+
+      ### GPU workload execution
+
+      Arm 5th Generation GPUs process command streams submitted by the
+      application. The GPU Command Stream Front-end (CSF) executes the commands
+      in the stream to update the stream render state and submit workloads to
+      the rest of the GPU for processing. When a workload needs to be
+      processed, the CSF adds a job to a hardware queue. The hardware queue
+      breaks up the job into smaller tasks and distributes them to the correct
+      type of processing endpoint inside the GPU.
+
+      ![Simplified 5th Generation GPU work
+      submission](./images/light/gen5/submission-simple.svg)
+
+      Schedulable workloads that can be queued by the CSF correspond to the
+      application workloads visible in the high-level API. They are:
+
+      * Render passes
+      * Compute dispatches
+      * Ray tracing pipeline dispatches
+      * Data graph dispatches
+      * Transfers
+
+      #### Render passes and tile-based rendering
+
+      Render passes are a special type of workload because Arm GPUs are
+      tile-based GPUs. Tile-based GPUs optimize fragment shading efficiency by
+      splitting the output framebuffer into small tiles and rendering the
+      output image tile-by-tile. Individual tiles are small enough to allow the
+      GPU framebuffer working set to be kept in on-chip RAM, avoiding
+      unnecessary memory bandwidth from framebuffer read-modify-write
+      operations.
+
+      To support this approach, a render pass must be processed in two phases.
+      The first phase determines which primitives contribute to which
+      screen-space tiles. The second phase processes the render pass
+      tile-by-tile and writes the final framebuffer state for each tile back to
+      memory. A single render pass workload in the API therefore corresponds to
+      two hardware workloads that must be scheduled.
+
+      Arm 5th Generation GPUs introduce Deferred Vertex Shading (DVS). DVS
+      means that the first phase, which we call the Binning phase, only
+      computes and stores the primitive binning information. Full vertex
+      shading is deferred to the second phase, which we call the Main phase.
+      This approach minimizes the memory bandwidth for the handover between the
+      two phases, making this generation of GPUs far more bandwidth efficient
+      for geometry-heavy scenes.
+
+      DVS can only be used for draw calls that use basic vertex shading.
+      Techniques that cannot use DVS are treated as advanced geometry; these
+      fully process geometry during the Binning phase and write their geometry
+      outputs back to main memory. Draw calls using the advanced geometry path
+      are significantly less efficient, so avoid them if possible. The advanced
+      geometry path is used for:
+
+      * Vertex shaders using transform feedback
+      * Tessellation shaders
+      * Geometry shaders
+
+      #### Parallel hardware queues
+
+      The GPU supports multiple hardware queues, which allows multiple workload
+      jobs to be submitted and processed in parallel.
+
+      ![Detailed 5th Generation GPU work
+      submission](./images/light/gen5/submission-detailed-nx.svg)
+
+      There are four hardware queues, which can each accept a specific set of
+      workload types.
+
+      * **Binning phase queue:** Dispatches binning phase workloads for render
+        passes.
+      * **Main phase queue:** Dispatches main phase workloads for render passes
+        and most transfer workloads that write to an image.
+      * **Compute queue:** Dispatches compute dispatches, advanced geometry
+        shading, ray tracing dispatches, transfers that write to a buffer, and
+        compute parts of data graph dispatches.
+      * **Neural queue:** Dispatches neural parts of data graph dispatches.
+
+      ### Major functional blocks
+
+      The GPU consists of multiple hardware blocks, each of which can provide
+      performance counters to show how it is being used.
+
+      ![5th Generation GPU
+      top-level](./images/light/gen5/blocks-and-clocks-nx.svg)
+
+      The blocks are:
+
+      * **Command Stream Front-end:** The interface between the driver and the
+        GPU hardware, responsible for processing command streams submitted by
+        the application and scheduling work onto the hardware queues.
+      * **L2 Cache:** A unified cache for the GPU, implemented as multiple
+        physical slices to allow bandwidth to scale with GPU performance.
+      * **Memory Management Unit (MMU):** A hardware unit that performs
+        virtual-to-physical address translation.
+      * **Tiler:** A fixed-function unit used by the binning phase. It
+        coordinates vertex shading, performs primitive culling, and bins
+        primitives into tile lists.
+      * **Shader Cores:** The programmable units that run user shader programs
+        and compute elements in a data graph dispatch. Each shader core
+        includes a fixed-function wrapper in addition to the programmable core.
+        For example, the fixed-function Fragment front-end converts a tile list
+        into shader threads for execution.
+      * **Neural Accelerators:** The hardware units that process non-shader
+        tensor operations in a data graph dispatch.
+
+      Many GPU counters measure the number of cycles spent doing something. The
+      GPU supports three different clock domains. You must be careful when
+      comparing counters across clock domains.
+
+      * **Top-level clock domain:** This clock domain is used for everything
+        that isn't a shader core or neural accelerator.
+      * **Shader core clock domain:** This clock domain is used for all shader
+        cores. In a high-end GPU the shader cores are often clocked more slowly
+        than the top-level to improve energy efficiency.
+      * **Neural accelerator clock domain:** This clock domain is used for all
+        neural accelerators.
+
+      The use of clock domains and their supported frequencies are hardware
+      vendor design choices and vary across devices.
+
+      ### Profiling a GPU
+
+      There are three broad reasons why an application using a GPU could be
+      running slowly:
+
+      * Hardware not fully utilized
+      * Workload is too big
+      * Workload is inefficient
+
+      #### Hardware is not fully utilized
+
+      The first class of problem is one of scheduling. The workloads that make
+      up a frame may be individually perfectly efficient, but some form of
+      scheduling restriction means that the hardware queues are either
+      completely idle or being used serially. Available hardware performance
+      potential is unused.
+
+      The solution to this type of problem is to find the cause of the CPU
+      bottleneck or command stream serialization, and then refactor to avoid
+      it.
+
+      Hardware queue active performance counters show how many cycles the GPU
+      is running work of a specific type. Spotting idle time (no queue active)
+      and serialization (only one queue active) is the first tool used to
+      detect scheduling problems.
+
+      #### Workload is too big
+
+      The second class of problem is one of scale. The workload may be
+      perfectly efficient, allowing the hardware to run at full throughput, but
+      too large to reach the desired performance.
+
+      The solution to this class of problem is to reduce the size or complexity
+      of the workload. This can be achieved by:
+
+      * Reducing the number of workload elements that need processing, for
+        example by reducing model vertex count or render pass resolution.
+      * Reducing the complexity of individual workload elements, for example by
+        optimizing the existing implementation or changing to a smarter
+        algorithm.
+
+      Hardware queue active performance counters show which types of workload
+      are taking the most time, and individual hardware unit utilization
+      counters help diagnose which specific aspect of the workload is the most
+      expensive part.
+
+      #### Workload is inefficient
+
+      The final class of problem is one of execution inefficiency. The workload
+      has been scheduled on the hardware, but it is not making the best use of
+      the available resources.
+
+      Inefficiencies could be causing additional processing or memory
+      bandwidth, or could be causing stalls during processing.
+
+      Hardware counters that count interesting events inside the functional
+      units can indicate specific inefficiencies encountered when running a
+      workload.
+
+      ### Profiling GPU scheduling
+
+      The first profiling task to perform is a performance triage to identify
+      the class of problem that your application is hitting. Measuring the
+      overall GPU active cycle count and the individual hardware queue
+      utilization will show you how busy the GPU is and the queue scheduling
+      behavior.
+
+      ### Profiling a GPU memory system
+
+      GPUs are data-plane processors, so optimizing memory access is an
+      important goal for overall efficiency. The GPU L2 cache is implemented as
+      a number of parallel slices, each of which has internal and external
+      memory access ports.
+
+      ![5th Generation GPU memory
+      system](./images/light/gen5/memory-system.svg)
+
+      Performance counters on the GPU memory interface measure the memory
+      bandwidth generated by the GPU and the bus stalls and read latency
+      observed by the GPU. These counters can be used to determine if the
+      external memory system can provide the memory bandwidth requested by the
+      GPU.
+
+      The GPU performance counters can only measure the memory system behavior
+      at the GPU boundary. The counters provide no visibility into the
+      downstream memory system, such as the behavior of a system cache or the
+      off-chip DRAM bandwidth.
+
+      ### Profiling a GPU shader core
+
+      A shader core consists of a programmable core, wrapped by fixed-function
+      hardware units that create warps for execution and write complete
+      framebuffer tiles back to main memory.
+
+      The Main phase front-end performs many fixed-function operations to turn
+      a tile list into the warps that run in the programmable core. If the
+      programmable core is not being fully utilized during fragment shading,
+      the counters for the Main phase front-end can often give clues about what
+      is stalling.
+
+      ![5th Generation GPU shader core](./images/light/gen5/shader-core.svg)
+
+      The programmable core is a massively multi-threaded core that can contain
+      up to {{C::MaliGPUThreadCount.literal}} concurrently running threads,
+      grouped into {{C::MaliGPUWarpSize.literal}}-wide warps. Many warps can be
+      stalled on a data cache miss without loss in performance. As long as
+      there are enough live warps that are not stalled, the core can be kept
+      busy.
+
+      Instructions from all of the warps can be running in the various units at
+      the same time. The demand on the processing units reflects the
+      statistical distribution of work across all of the running shader
+      programs. The most heavily utilized unit is likely the one determining
+      the overall performance, and that unit should be the target for
+      optimizations.
+
+      ![5th Generation GPU programmable
+      core](./images/light/gen5/programmable-core.svg)
+
+      In addition to the functional unit usage cycle counters, the shader core
+      counters include extensive coverage of other behaviors that could be a
+      source of lost performance. For example, the counters can indicate
+      whether a high percentage of rasterized fragment quads are only partially
+      covered, or whether arithmetic instructions are being executed in
+      divergent control flow. This allows you to target optimizations at
+      specific areas that are having a measurable impact on your application's
+      performance.
+    </LongDescription>
+  </ArchitectureInfo>
+</ArchitectureInfoList>
