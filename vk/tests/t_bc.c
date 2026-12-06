@@ -269,6 +269,70 @@ static void run_ref(const struct mali_bc_list *jl)
    for (unsigned i = 0; i < jl->n; i++) mali_bc_ref_run(&jl->j[i], mesa_dec);
 }
 
+/* Khronos Data Format 1.3.1 §18.1, Table 105: RGB565 endpoints only, so
+ * both valid endpoint orders give the same opaque RGBA8 bytes. The manual
+ * golden is independent of mesa_dec; replace the same block/shadow for A'. */
+static void t_bc1_rgb_endpoints(void)
+{
+   const int checks_before = g_checks, failures_before = g_fail;
+   static const uint8_t blocks[][8] = {
+      {0x00, 0xf8, 0x1f, 0x00, 0x54, 0x01, 0x10, 0x44}, /* A */
+      {0x1f, 0x00, 0x00, 0xf8, 0x01, 0x54, 0x45, 0x11}, /* B: swap endpoints and codes */
+      {0x00, 0xf8, 0x1f, 0x00, 0x55, 0x01, 0x10, 0x44}, /* A': first code flipped */
+   };
+   static const char *const names[] = { "A", "B", "A-prime" };
+   static const uint8_t rgba[2][4] = { {255, 0, 0, 255}, {0, 0, 255, 255} };
+   static const uint8_t answer[16] = { 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1 };
+   const VkExtent3D extent = { 4, 4, 1 };
+   struct mali_bc_layout l;
+   const int layout = mali_bc_layout_init(VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_IMAGE_TYPE_2D, extent, 1, 1, &l);
+   CHECK(layout == 0, "BC1 RGB endpoint fixture layout: %d", layout);
+   if (layout)
+      return;
+
+   uint8_t *mem = malloc(l.size);
+   CHECK(mem != NULL, "BC1 RGB endpoint fixture allocation");
+   if (!mem)
+      return;
+   memset(mem, 0xee, l.size);
+   struct mali_bc_list jobs = { 0 };
+   const int plan = mali_bc_plan_decode(&jobs, &l, (uint64_t)(uintptr_t)mem, 0, 0, 1, (VkOffset3D){ 0 }, extent);
+   CHECK(plan == 0 && jobs.n == 1, "BC1 RGB endpoint fixture plan: %d, jobs=%u", plan, jobs.n);
+   if (plan == 0 && jobs.n == 1) {
+      uint8_t first[16][4];
+      uint8_t *src = mem + l.comp.base + l.comp.lv[0].off;
+      uint8_t *dst = mem + l.shadow.base + l.shadow.lv[0].off;
+      const uint32_t row = l.shadow.lv[0].row;
+      for (unsigned arm = 0; arm < sizeof blocks / sizeof blocks[0]; arm++) {
+         /* A and B have equal answers. Poison before B to detect a missed decode,
+          * then keep the decoded pixels intact for the A' overwrite check. */
+         if (arm == 1)
+            for (unsigned y = 0; y < 4; y++)
+               memset(dst + y * row, 0xee, 4 * sizeof rgba[0]);
+         memcpy(src, blocks[arm], sizeof blocks[arm]);
+         run_ref(&jobs);
+         unsigned wrong = 0, changed = 0;
+         for (unsigned i = 0; i < 16; i++) {
+            const uint8_t *got = dst + (i / 4) * row + (i % 4) * sizeof rgba[0];
+            const unsigned color = answer[i] ^ (arm == 2 && i == 0);
+            if (memcmp(got, rgba[color], sizeof rgba[0]))
+               wrong |= 1u << i;
+            if (arm == 0)
+               memcpy(first[i], got, sizeof first[i]);
+            else if (memcmp(got, first[i], sizeof first[i]))
+               changed |= 1u << i;
+         }
+         CHECK(wrong == 0, "BC1 RGB endpoints %s: wrong texels 0x%04x", names[arm], wrong);
+         if (arm != 0)
+            CHECK(changed == (arm == 2 ? 1u : 0u), "BC1 RGB endpoints %s: changed texels 0x%04x", names[arm], changed);
+      }
+   }
+   if (g_checks - checks_before == 8 && g_fail == failures_before)
+      puts("t_bc: BC1_RGB_ENDPOINTS_PASS checks=8 overwrite_mask=0x0001");
+   mali_bc_list_free(&jobs);
+   free(mem);
+}
+
 extern void util_format_etc1_rgb8_unpack_rgba_8unorm(uint8_t *, unsigned, const uint8_t *, unsigned, unsigned, unsigned);
 
 /* the C port of the ETC2 decoder against Mesa's real ETC1 decoder, on every block that is valid ETC1 (individual, or differential in range) */
@@ -294,6 +358,7 @@ static void t_etc1_cross(void)
 
 static void t_ref(void)
 {
+   t_bc1_rgb_endpoints();
    t_etc1_cross();
    for (int i = 0; i < NEVERY; i++) {
       VkFormat f = every(i);

@@ -72,10 +72,74 @@ class Stats(unittest.TestCase):
     def test_stats(self):
         # 6000 frames in 60 s: 5900 at 8 ms, 80 at 9 ms, 20 at 40 ms
         s = mblib.stats({"frames": 6000, "presentToPresentMs": {"8": 5900, "9": 80, "40": 20}}, 60)
-        self.assertAlmostEqual(s["avg_fps"], 100.0)
+        self.assertAlmostEqual(s["requested_fps_estimate"], 100.0)
+        self.assertIsNone(s["layer_fps_reported"])
         self.assertEqual(s["p99_ms"], 9)
         self.assertAlmostEqual(s["pct_le_8_3ms"], 5900 / 6000 * 100)
         self.assertAlmostEqual(s["low1_fps"], 1000 / 9)
+
+    def test_missing_frame_counter_is_histogram_estimate_only(self):
+        s = mblib.stats({"presentToPresentMs": {"8": 3600}}, 30)
+        self.assertEqual(s["requested_fps_estimate"], 120.0)
+        self.assertEqual(s["diagnostic_count_basis"], "histogram interval count")
+        self.assertIsNone(s["layer_fps_reported"])
+
+    def test_preserve_reported_layer_rate_separately_from_estimate(self):
+        s = mblib.stats({"ok": True, "fpsOnScreen": 58.2, "frames": 3600,
+                         "presentToPresentMs": {"8": 3599}}, 30)
+        self.assertEqual(s["layer_fps_reported"], 58.2)
+        self.assertEqual(s["requested_fps_estimate"], 120.0)
+        self.assertEqual(s["diagnostic_count_basis"], "reported frame counter")
+        self.assertEqual(mblib.stats({"fpsOnScreen": 58.2}, 30)["layer_fps_reported"], 58.2)
+        self.assertIsNone(mblib.stats({"ok": False, "fpsOnScreen": 58.2}, 30))
+
+    def test_cli_separates_collector_cadence_and_estimate(self):
+        with tempfile.TemporaryDirectory() as d:
+            pacing = os.path.join(d, "pacing.json")
+            with open(pacing, "w") as f:
+                json.dump({"ok": True, "fpsOnScreen": 58.2, "presentToPresentMs": {"8": 3600}}, f)
+            result = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "mblib.py"),
+                                     "stats", pacing, "30"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unique presented FPS: not measured", result.stdout)
+        self.assertIn("Collector-reported layer cadence: 58.2 fps", result.stdout)
+        self.assertIn("Unverified requested-window estimate: 120.0 fps", result.stdout)
+        self.assertIn("histogram interval count", result.stdout)
+        self.assertNotIn("avg fps", result.stdout)
+
+    def test_unusable_rate_is_neither_reported_nor_estimated(self):
+        s = mblib.stats({"fpsOnScreen": True, "presentToPresentMs": {"8": 1}}, 0)
+        self.assertIsNone(s["layer_fps_reported"])
+        self.assertIsNone(s["requested_fps_estimate"])
+        self.assertEqual(s["p99_ms"], 8)
+
+    def test_malformed_histogram_never_produces_derived_metrics(self):
+        for hist in ({"8": 2, "9": -1}, {"8": True}, {"8": "2"}, {"8": 2.0},
+                     {"08": 1, "8": 2}, {"-8": 2}, {"8": 2**63}):
+            with self.subTest(hist=hist):
+                pacing = {"ok": True, "frames": 3600, "presentToPresentMs": hist}
+                self.assertIsNone(mblib.stats(pacing, 30))
+                s = mblib.stats({**pacing, "fpsOnScreen": 58.2}, 30)
+                self.assertEqual(s["layer_fps_reported"], 58.2)
+                self.assertIs(s["histogram_rejected"], True)
+                for key in ("diagnostic_count", "diagnostic_count_basis", "requested_fps_estimate",
+                            "p99_ms", "low1_fps", "pct_le_8_3ms"):
+                    self.assertIsNone(s[key])
+
+    def test_cli_rejected_histogram_retains_advisory_cadence_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            pacing = os.path.join(d, "pacing.json")
+            with open(pacing, "w") as f:
+                json.dump({"ok": True, "fpsOnScreen": 58.2, "frames": 3600,
+                           "presentToPresentMs": {"8": 2, "9": -1}}, f)
+            result = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "mblib.py"),
+                                     "stats", pacing, "30"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unique presented FPS: not measured", result.stdout)
+        self.assertIn("Collector-reported layer cadence: 58.2 fps", result.stdout)
+        self.assertIn("Layer interval histogram rejected; no derived pacing metrics", result.stdout)
+        self.assertNotIn("Unverified requested-window estimate", result.stdout)
+        self.assertNotIn("1% low", result.stdout)
 
     def test_no_frames(self):
         self.assertIsNone(mblib.stats({"presentToPresentMs": {}}, 60))
@@ -173,11 +237,13 @@ elif "guest" in a and "/root/.malideck/debug" in a and "cat" in a: print("on")
         self.assertNotIn("start steam", calls)
         self.assertNotIn("avg fps", r.stdout)
 
-    def test_ours_reports_fps(self):
+    def test_ours_reports_an_estimate_not_unique_fps(self):
         r, calls = self.go("ours", "False")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("DRIVER-EVIDENCE kind=ours", r.stdout)
-        self.assertIn("avg fps 100.0", r.stdout)
+        self.assertIn("Unique presented FPS: not measured", r.stdout)
+        self.assertIn("Unverified requested-window estimate: 100.0 fps", r.stdout)
+        self.assertNotIn("avg fps", r.stdout)
         self.assertIn("qrestore fake", calls)
 
 

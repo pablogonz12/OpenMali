@@ -84,6 +84,8 @@ FPS (`window_source: mdbench-frame-intervals`), not GPU completion time. `loop_d
 the original whole-loop duration, including warmup. Older mdbench binaries report no measured
 duration; their suite receipt labels the approximate measured window
 `estimated-from-frames-and-fps` instead of silently substituting whole-loop time.
+An explicit failed or malformed mdbench `pass` flag remains an invalid diagnostic
+receipt and makes the suite return nonzero even if the producer process returned success.
 
 ```json
 {"schema":"mali-bench/1","ts":"2026-11-20T15:00:00+01:00","host":"cmf","workload":"gpu",
