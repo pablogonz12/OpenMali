@@ -483,6 +483,105 @@ test_inline_template_imm(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+/* Distinct fake sampler bytes make accidental sampler copies observable. */
+static int
+r_copy_sampler(VkSampler sampler, struct mali_hw_desc *out)
+{
+   uintptr_t id = (uintptr_t)sampler;
+   mali_pack_sampler(11, out, !!(id & 1), !!(id & 2), id & 4 ? 9 : 8);
+   return 0;
+}
+
+/* Synthetic conversion/plane resolvers test the three-slot copy layout, not YCbCr sampling. */
+static int
+r_copy_ycbcr(VkSampler sampler, struct vk_ycbcr_conversion_state *out)
+{
+   memset(out, 0, sizeof *out);
+   return 1;
+}
+
+static int
+r_copy_planes(VkImageView view, struct mali_hw_desc out[2])
+{
+   const struct fview *v = (const void *)(uintptr_t)view;
+   mali_pack_texture_2d_rgba8(11, &out[0], v->w, v->h, v->plane_va);
+   mali_pack_texture_2d_rgba8(11, &out[1], v->w / 2, v->h / 2, v->plane_va + 128);
+   return 2;
+}
+
+static void
+test_copy_immutable(unsigned arch, bool src_imm, bool dst_imm, bool ycbcr)
+{
+   printf("copy immutable samplers, v%u src=%u dst=%u planes=%u\n", arch, src_imm, dst_imm, ycbcr ? 2 : 1);
+   struct mali_desc_res_ops res = k_res;
+   res.sampler = r_copy_sampler;
+   res.sampler_ycbcr = ycbcr ? r_copy_ycbcr : NULL;
+   res.image_view_planes = ycbcr ? r_copy_planes : NULL;
+   mali_desc_set_res_ops(&res);
+
+   VkSampler si[4], di[4];
+   for (unsigned i = 0; i < 4; i++) {
+      si[i] = (VkSampler)(uintptr_t)(i + 1);
+      di[i] = (VkSampler)(uintptr_t)(i + 5);
+   }
+   VkDescriptorSetLayoutBinding sb[] = {
+      {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, src_imm ? si : NULL},
+      {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, src_imm ? si + 2 : NULL},
+   };
+   VkDescriptorSetLayoutBinding db[] = {
+      {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, dst_imm ? di : NULL},
+      {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, dst_imm ? di + 2 : NULL},
+   };
+   struct mali_dsl *sl = mk_layout(arch, 2, sb), *dl = mk_layout(arch, 2, db);
+   VkDescriptorPool sp, dp;
+   VkDescriptorSet sh = mk_set(arch, sl, &sp), dh = mk_set(arch, dl, &dp);
+   struct mali_dset *src = mali_dset_from_handle(sh), *dst = mali_dset_from_handle(dh);
+   struct fview views[4];
+   VkDescriptorImageInfo src_info[4], dst_info[4];
+   for (unsigned i = 0; i < 4; i++) {
+      views[i] = (struct fview){16 + i * 2, 16, 0x2000 + i * 256};
+      src_info[i] = (VkDescriptorImageInfo){(VkSampler)(uintptr_t)(i + 9), (VkImageView)(uintptr_t)&views[i],
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      dst_info[i] = (VkDescriptorImageInfo){di[i], (VkImageView)(uintptr_t)&g_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      VkWriteDescriptorSet writes[] = {
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh, .dstBinding = sb[i].binding,
+          .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = src_info + i * 2},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dh, .dstBinding = db[i].binding,
+          .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = dst_info + i * 2},
+      };
+      mali_update_descriptor_sets(&g_dev, 2, writes, 0, NULL);
+   }
+   unsigned planes = ycbcr ? 2 : 1, stride = planes + 1;
+   uint8_t before_src[12 * MALI_DESC_SLOT_SIZE], before_dst[12 * MALI_DESC_SLOT_SIZE];
+   CHECK(src->bytes == 4 * stride * MALI_DESC_SLOT_SIZE && dst->bytes == src->bytes, "copy layout shape");
+   memcpy(before_src, src->cpu, src->bytes);
+   memcpy(before_dst, dst->cpu, dst->bytes);
+   /* Start inside an array, then cross different unused bindings in the two layouts. */
+   VkCopyDescriptorSet copy = {.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sh, .srcBinding = 0,
+                               .srcArrayElement = 1, .dstSet = dh, .dstBinding = 0, .dstArrayElement = 1, .descriptorCount = 2};
+   mali_update_descriptor_sets(&g_dev, 0, NULL, 1, &copy);
+   for (unsigned i = 0; i < 4; i++) {
+      unsigned off = i * stride * MALI_DESC_SLOT_SIZE, sampler_off = off + planes * MALI_DESC_SLOT_SIZE;
+      if (i == 0 || i == 3) {
+         CHECK(!memcmp(dst->cpu + off, before_dst + off, stride * MALI_DESC_SLOT_SIZE), "copy leaves element %u untouched", i);
+         continue;
+      }
+      CHECK(!memcmp(dst->cpu + off, before_src + off, planes * MALI_DESC_SLOT_SIZE), "copy updates all image planes at element %u", i);
+      CHECK(memcmp(before_src + sampler_off, before_dst + sampler_off, MALI_DESC_SLOT_SIZE), "sampler control differs at element %u", i);
+      const uint8_t *expected = dst_imm ? before_dst : before_src;
+      CHECK(!memcmp(dst->cpu + sampler_off, expected + sampler_off, MALI_DESC_SLOT_SIZE),
+            "copy %s sampler at element %u", dst_imm ? "preserves immutable destination" : "updates mutable destination", i);
+   }
+   CHECK(!memcmp(src->cpu, before_src, src->bytes), "copy leaves source unchanged");
+   mali_destroy_descriptor_pool(&g_dev, dp, NULL);
+   mali_destroy_descriptor_pool(&g_dev, sp, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &dl->vk);
+   vk_descriptor_set_layout_unref(&g_dev, &sl->vk);
+   mali_desc_set_res_ops(&k_res);
+}
+
 /* ---- compile with a layout ---- */
 struct spv { uint32_t *w; size_t n; };
 static struct spv
@@ -666,6 +765,13 @@ main(int argc, char **argv)
       test_pool_limits(a);
       test_write_copy(a);
       test_inline_template_imm(a);
+   }
+   const unsigned copy_archs[] = {10, 11, 13};
+   for (unsigned i = 0; i < 3; i++) {
+      for (unsigned src = 0; src < 2; src++)
+         for (unsigned dst = 0; dst < 2; dst++)
+            test_copy_immutable(copy_archs[i], src, dst, false);
+      test_copy_immutable(copy_archs[i], true, true, true);
    }
    test_sampler_words();
    test_compile(11);

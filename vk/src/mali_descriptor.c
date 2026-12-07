@@ -549,10 +549,15 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
       sb = &src->layout->b[sbi];
       db = &dst->layout->b[dbi];
       if (sb->type == MALI_DT_NONE || db->type == MALI_DT_NONE) return;
-      if (sb->stride && db->stride)
+      if (sb->stride && db->stride) {
+         uint32_t slots = MIN2(sb->stride, db->stride);
+         /* Copies update only the image part of a combined descriptor whose destination sampler is immutable.
+          * YCbCr has one texture descriptor per plane before the sampler, not just one texture slot. */
+         if (db->type == MALI_DT_COMBINED_IMAGE_SAMPLER && db->imm_off != MALI_NO_IMM_SAMPLER)
+            slots = MIN2(slots, db->ycbcr_planes ? db->ycbcr_planes : 1);
          memcpy(slot_at(dst, db->slot + de * db->stride), slot_at(src, sb->slot + se * sb->stride),
-                MIN2(sb->stride, db->stride) * MALI_DESC_SLOT_SIZE);
-      else if (!sb->stride && !db->stride)
+                slots * MALI_DESC_SLOT_SIZE);
+      } else if (!sb->stride && !db->stride)
          dst->dyn[db->dyn_idx + de] = src->dyn[sb->dyn_idx + se];
       se++;
       de++;
