@@ -171,6 +171,36 @@ static void t_narrow_rect(void)
    free(a); free(b); free(e);
 }
 
+static void t_update_small(void)
+{
+   const size_t n = 8192;
+   uint8_t *b = mk(n, 5), *e = malloc(n);
+   for (unsigned size = 4; size <= 20; size += 4) {
+      struct mali_meta_list l = { 0 };
+      struct mali_meta_surf d = S(b, n, size == 12 ? 4092 : 4100, 0, 0);
+      uint8_t data[20];
+      for (unsigned i = 0; i < size; i++) data[i] = (uint8_t)(i * 43 + size);
+      memset(b, 0xa5, n);
+      memcpy(e, b, n);
+      memcpy(e + d.off, data, size);
+      CHECK(!mali_meta_plan_update(&l, &d, size, data) && l.n == 1, "update plan %u", size);
+      memset(data, 0, sizeof data);
+      if (l.n == 1) {
+         const struct mali_meta_job *j = l.j;
+         if (size <= 16) {
+            CHECK(!j->inline_data && !j->inline_len && j->push[6] == 1 && j->push[9] == size &&
+                  j->push[10] == 3, "update constant route %u", size);
+         } else {
+            CHECK(j->inline_data && j->inline_len == size && j->push[10] == 1, "staged update %u", size);
+         }
+         run(&l);
+         CHECK(!memcmp(b, e, n), "update snapshot or padding %u", size);
+      }
+      mali_meta_list_free(&l);
+   }
+   free(b); free(e);
+}
+
 /* image rect copy: 2D region with pitches, 3D slices, mixed bpt */
 static void t_image_copy(void)
 {
@@ -385,6 +415,7 @@ int main(int argc, char **argv)
    t_buffer_copy();
    t_fill_update();
    t_narrow_rect();
+   t_update_small();
    t_image_copy();
    t_const();
    t_blit();
