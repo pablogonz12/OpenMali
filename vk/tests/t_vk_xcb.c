@@ -828,11 +828,27 @@ run_xcb(int argc, char **argv)
    free(fm);
    uint32_t nm = 0;
    CK(GetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &nm, NULL));
-   VkPresentModeKHR modes[8];
-   if (nm > 8) nm = 8;
+   const uint32_t advertised = nm;
+   REQ(nm > 0, "empty present mode list");
+   VkPresentModeKHR *modes = calloc(nm, sizeof *modes);
+   REQ(modes, "present mode allocation");
    CK(GetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &nm, modes));
+   REQ(nm == advertised, "present mode count differs from filled list");
    int fifo = 0;
-   for (uint32_t i = 0; i < nm; i++) fifo |= modes[i] == VK_PRESENT_MODE_FIFO_KHR;
+   unsigned immediate = 0;
+   for (uint32_t i = 0; i < nm; i++) {
+      fifo |= modes[i] == VK_PRESENT_MODE_FIFO_KHR;
+      immediate += modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
+   }
+   REQ(immediate <= 1, "duplicate IMMEDIATE mode");
+   if (shm_gate_hold > 0)
+      REQ(immediate == 1, "software X11 must offer IMMEDIATE");
+   uint32_t short_count = nm - 1;
+   modes[short_count] = VK_PRESENT_MODE_MAX_ENUM_KHR;
+   REQ(GetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &short_count, modes) == VK_INCOMPLETE,
+       "short mode list must be incomplete");
+   REQ(short_count == nm - 1 && modes[nm - 1] == VK_PRESENT_MODE_MAX_ENUM_KHR, "short mode list length or overrun");
+   free(modes);
    REQ(fifo, "FIFO present mode missing");
    printf("format %d, %u present modes\n", (int)fmt.format, nm);
 
