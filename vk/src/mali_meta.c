@@ -168,6 +168,14 @@ mali_meta_plan_update(struct mali_meta_list *l, const struct mali_meta_surf *dst
       return -EINVAL;
    struct mali_meta_surf s = { 0 }, d = *dst;
    d.row = d.slice = 0;
+   /* A single 4/8/12/16-byte element fits in the copy shader's four
+    * constant words. Snapshot it now and avoid a staging buffer at
+    * materialization. The shader writes exactly size / 4 words. */
+   if (size <= 16) {
+      uint32_t c[4] = {0};
+      memcpy(c, data, size);
+      return plan_rect(l, &d, NULL, (uint32_t)size, 1, 1, 1, c);
+   }
    int r = plan_rect(l, &d, &s, 4, (uint32_t)(size / 4), 1, 1, NULL);   /* src bind patched below */
    if (r)
       return r;

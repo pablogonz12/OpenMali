@@ -43,6 +43,7 @@ static const char *g_only;
 
 #define DEV_FNS(X)                                                                                 \
    X(DestroyDevice) X(GetDeviceQueue) X(AllocateMemory) X(FreeMemory) X(MapMemory) X(UnmapMemory)  \
+   X(InvalidateMappedMemoryRanges)                                                               \
    X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(QueueSubmit) X(DeviceWaitIdle)  \
    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory)            \
    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory)                 \
@@ -254,6 +255,47 @@ case_fill(void)
    }
    rmbuf(&a);
    report("fill", g_fake ? "results: fake backend" : NULL);
+   return 1;
+}
+
+/* Small updates share a command buffer with the first staged size. Verify
+ * the snapshot after mutating the caller data, including all untouched bytes. */
+static int
+case_update_small(void)
+{
+   static const unsigned offsets[] = {4, 68, 4092, 4108, 4156};
+   struct buf a = {0};
+   uint32_t expected[2048];
+   TRY(mkbuf(&a, sizeof expected, VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+   for (int l = 0; l < g_loop; l++) {
+      VkCommandBuffer cb = begin_cb();
+      CHECK(cb, "update command buffer");
+      memset(expected, 0xa5, sizeof expected);
+      CmdFillBuffer(cb, a.b, 0, sizeof expected, 0xa5a5a5a5u);
+      barrier_all(cb);
+      for (unsigned i = 0; i < 5; i++) {
+         uint32_t data[5];
+         for (unsigned j = 0; j <= i; j++)
+            data[j] = 0x81000000u + (uint32_t)l * 97u + i * 11u + j;
+         size_t len = (i + 1) * sizeof data[0];
+         memcpy(&expected[offsets[i] / 4], data, len);
+         CmdUpdateBuffer(cb, a.b, offsets[i], len, data);
+         memset(data, 0, sizeof data);
+      }
+      VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+      CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0, NULL);
+      CHECK(submit_wait(cb), "update submit");
+      if (!g_fake) {
+         VkMappedMemoryRange r = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = a.m, .size = VK_WHOLE_SIZE};
+         CHECK(InvalidateMappedMemoryRanges(dev, 1, &r) == VK_SUCCESS, "update invalidate");
+         const uint32_t *got = a.p;
+         for (unsigned i = 0; i < sizeof expected / sizeof *expected; i++)
+            CHECK(got[i] == expected[i], "update word %u = %08x, expected %08x", i, got[i], expected[i]);
+      }
+   }
+   rmbuf(&a);
+   report("update_small", g_fake ? "results: fake backend" : NULL);
    return 1;
 }
 
@@ -1167,6 +1209,7 @@ main(int argc, char **argv)
    int ok = 1;
    if (CASE_ON("buf")) ok &= case_buf();
    if (ok && CASE_ON("fill")) ok &= case_fill();
+   if (ok && g_only && CASE_ON("update_small")) ok &= case_update_small();
    if (ok && CASE_ON("img")) ok &= case_img(0);
    if (ok && CASE_ON("copyimg")) ok &= case_img(1);
    if (ok && CASE_ON("blit")) ok &= case_blit();

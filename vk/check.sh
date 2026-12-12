@@ -307,6 +307,7 @@ for g in v11 v13; do
    run "vk_meta $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_meta" --direct "$OUT/libvulkan_mali.so" --loop 20
    # A meta op inside a render pass is deferred: recording succeeds, and on hardware the copy/fill runs after the
    # pass; the test asserts the ordering contract, not an immediate refusal.
+   run "vk_meta update_small $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_meta" --direct "$OUT/libvulkan_mali.so" --only update_small --loop 2
    run "vk_meta inpass $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_meta" --direct "$OUT/libvulkan_mali.so" --only inpass
    run "vk_meta tiled_reject $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_meta" --direct "$OUT/libvulkan_mali.so" --only tiled_reject
    # packed A8B8G8R8 render target + a 2D view of one slice of a 3D image (zink's 3D render targets)
