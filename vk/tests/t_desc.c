@@ -323,6 +323,17 @@ test_write_copy(unsigned arch)
    mali_dyn_buf_pack(arch, &d, &a->dyn[2], 0x40);
    CHECK(!memcmp(&d, &z, 32), "null dynamic buffer stays a null descriptor whatever the offset");
 
+   /* Binding repeatedly compares all 32 bytes. Exercise carry into the
+    * high address word and require zero padding even on dirty storage. */
+   const struct mali_dyn_buf high = { 0x12ffffff00ull, 0x2000 };
+   uint32_t bytes_ref[8];
+   kb_draw_buffer(bytes_ref, 0x1300000100ull, 0x2000);
+   memset(&d, 0xcc, sizeof d);
+   mali_dyn_buf_pack(arch, &d, &high, 0x200);
+   CHECK(!memcmp(&d, bytes_ref, sizeof d), "dynamic buffer high word and padding");
+   mali_dyn_buf_pack(arch, &d, &a->dyn[2], 0x200);
+   CHECK(!memcmp(&d, &z, sizeof d), "null bind clears prior descriptor");
+
    /* null buffer in a non-dynamic binding writes a null descriptor over old data */
    VkDescriptorBufferInfo nb = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
    VkWriteDescriptorSet nw = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = hs[0], .dstBinding = 0, .dstArrayElement = 1, .descriptorCount = 1,
