@@ -4,6 +4,7 @@
  *
  *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
  *
+ * Device pixel checks for #375 use --only stamp_each, stamp_last, stamp_full, stamp_quadrant or stamp_spaced.
  * A case whose feature is not advertised prints "skipped" (so it can be run against the driver before the bit is flipped:
  * the flip is made, the test run, and reverted if it fails). Pixels are checked only on hardware (fake backend renders nothing).
  */
@@ -154,7 +155,7 @@ hbuf_destroy(struct hbuf *h)
    if (h->m) FreeMemory(dev, h->m, NULL);
 }
 
-/* Render target: linear RGBA8 256x256, host readable. */
+/* Linear host-readable RGBA8 target. Most tests use the default 256x256. */
 struct tgt {
    VkImage img; VkDeviceMemory mem; VkImageView view; VkRenderPass rp; VkFramebuffer fb;
    uint8_t *px; uint32_t pitch;
@@ -162,11 +163,11 @@ struct tgt {
 };
 
 static int
-tgt_create(struct tgt *t)
+tgt_create_size(struct tgt *t, unsigned w, unsigned h)
 {
    memset(t, 0, sizeof *t);
    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                           .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1,
+                           .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
                            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
@@ -202,13 +203,19 @@ tgt_create(struct tgt *t)
                                  .subpassCount = 1, .pSubpasses = &sp};
    CHECK(CreateRenderPass(dev, &rpi, NULL, &t->rp) == VK_SUCCESS, "render pass");
    VkFramebufferCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = t->rp, .attachmentCount = 1,
-                                  .pAttachments = &t->view, .width = W, .height = H, .layers = 1};
+                                  .pAttachments = &t->view, .width = w, .height = h, .layers = 1};
    CHECK(CreateFramebuffer(dev, &fbi, NULL, &t->fb) == VK_SUCCESS, "framebuffer");
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    CHECK(CreateCommandPool(dev, &pci, NULL, &t->pool) == VK_SUCCESS, "pool");
    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    CHECK(CreateFence(dev, &fi, NULL, &t->fence) == VK_SUCCESS, "fence");
    return 1;
+}
+
+static int
+tgt_create(struct tgt *t)
+{
+   return tgt_create_size(t, W, H);
 }
 
 static void
@@ -350,6 +357,136 @@ static int
 near(const uint8_t *p, int r, int g, int b, int a, int tol)
 {
    return abs(p[0] - r) <= tol && abs(p[1] - g) <= tol && abs(p[2] - b) <= tol && abs(p[3] - a) <= tol;
+}
+
+/* #375. Each pass has a different colour, with an opaque blue component.
+ * Green is the untouched background. Check all pixels, including old passes. */
+static unsigned
+stamp_cell(unsigned i, int quadrant)
+{
+   static const unsigned cells[16] = {0,1,4,5, 2,3,6,7, 8,9,12,13, 10,11,14,15};
+   return quadrant ? cells[i] : i;
+}
+
+static unsigned
+stamp_errors(const uint8_t *p, unsigned pitch, unsigned last, int quadrant)
+{
+   unsigned edge = 4 * pitch, errors = 0;
+   int owner[16];
+   for (unsigned i = 0; i < 16; ++i) owner[i] = -1;
+   for (unsigned i = 0; i <= last; ++i) owner[stamp_cell(i, quadrant)] = (int)i;
+   for (unsigned y = 0; y < edge; ++y) {
+      for (unsigned x = 0; x < edge; ++x) {
+         int n = (x % pitch < 16 && y % pitch < 16) ? owner[(y / pitch) * 4 + x / pitch] : -1;
+         const uint8_t *q = p + 4 * (y * edge + x);
+         int valid = n < 0 ? near(q, 0, 255, 0, 255, 0) : near(q, 85 * (n % 4), 85 * (n / 4), 255, 255, 1);
+         errors += !valid;
+      }
+   }
+   return errors;
+}
+
+static int
+test_stamp_pixels(int each_copy, int full, unsigned pitch, int quadrant)
+{
+   CHECK(!g_fake && !strstr(g_props.deviceName, "fake backend"), "stamp_pixels requires device execution");
+   const unsigned edge = 4 * pitch;
+   struct tgt t;
+   if (!tgt_create_size(&t, edge, edge)) return 0;
+   VkPipelineLayout lay;
+   VkPipeline pipe;
+   if (!make_pipe(&t, "quad.vert.spv", "stamp.frag.spv", VK_NULL_HANDLE, 16, &lay, &pipe)) return 0;
+   struct hbuf readback = {0};
+   if (!hbuf_create(&readback, edge * edge * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return 0;
+   VkAttachmentDescription ad = {.format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                 .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
+   VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              .colorAttachmentCount = 1, .pColorAttachments = &ref};
+   VkRenderPassCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                               .attachmentCount = 1, .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sub};
+   VkRenderPass load_rp;
+   CHECK(CreateRenderPass(dev, &ri, NULL, &load_rp) == VK_SUCCESS, "partial LOAD render pass");
+   const VkRect2D whole = {{0, 0}, {edge, edge}};
+   VkClearValue bg = {.color = {{0, 1, 0, 1}}};
+   VkRenderPassBeginInfo seed = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+       .renderPass = t.rp, .framebuffer = t.fb, .renderArea = whole, .clearValueCount = 1, .pClearValues = &bg};
+   VkCommandBuffer cb = cb_begin(&t);
+   CHECK(cb, "seed command buffer");
+   CmdBeginRenderPass(cb, &seed, VK_SUBPASS_CONTENTS_INLINE);
+   CmdEndRenderPass(cb);
+   if (!cb_submit(&t, cb)) return 0;
+   const VkViewport vp = {0, 0, edge, edge, 0.0f, 1.0f};
+   unsigned total_bad = 0;
+   VkImageMemoryBarrier img = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                               .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = t.img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   unsigned copies = 0;
+   for (unsigned i = 0; i < 16; ++i) {
+      cb = cb_begin(&t);
+      CHECK(cb, "partial LOAD command buffer %u", i);
+      /* Explicit dependency across each submit; both color and copy use GENERAL. */
+      img.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+      img.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &img);
+      unsigned cell = stamp_cell(i, quadrant);
+      const VkRect2D bounds = {{(int32_t)((cell % 4) * pitch), (int32_t)((cell / 4) * pitch)}, {16, 16}};
+      const float pc[4] = {0, 0, (float)(i % 4) / 3.0f, (float)(i / 4) / 3.0f};
+      VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                  .renderPass = load_rp, .framebuffer = t.fb, .renderArea = full ? whole : bounds};
+      CmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      CmdSetViewport(cb, 0, 1, &vp);
+      CmdSetScissor(cb, 0, 1, &bounds);
+      CmdPushConstants(cb, lay, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+      CmdDraw(cb, 6, 1, 0, 0);
+      CmdEndRenderPass(cb);
+      if (each_copy || i == 15) {
+         img.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+         img.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+         CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &img);
+         if (copies != 0) {
+            VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          .buffer = readback.b, .size = VK_WHOLE_SIZE};
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, 0, NULL, 1, &reuse, 0, NULL);
+         }
+         const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                         .imageExtent = {edge, edge, 1}};
+         CmdCopyImageToBuffer(cb, t.img, VK_IMAGE_LAYOUT_GENERAL, readback.b, 1, &copy);
+         VkBufferMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .buffer = readback.b, .size = VK_WHOLE_SIZE};
+         CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                            0, 0, NULL, 1, &host, 0, NULL);
+         ++copies;
+      }
+      if (!cb_submit(&t, cb))
+         return 0;
+      if (each_copy || i == 15) {
+         unsigned bad = stamp_errors(readback.p, pitch, i, quadrant);
+         printf("{\"test\":\"stamp_pixels\",\"pass_index\":%u,\"bad_pixels\":%u}\n", i, bad);
+         total_bad += bad;
+      }
+   }
+   UnmapMemory(dev, readback.m);
+   hbuf_destroy(&readback);
+   DestroyRenderPass(dev, load_rp, NULL);
+   DestroyPipeline(dev, pipe, NULL);
+   DestroyPipelineLayout(dev, lay, NULL);
+   tgt_destroy(&t);
+   printf("{\"test\":\"stamp_result\",\"case\":\"%s\",\"edge\":%u,\"copies\":%u,\"total_bad\":%u}\n",
+          g_only, edge, copies, total_bad);
+   CHECK(copies == (each_copy ? 16u : 1u) && total_bad == 0, "stamp readback failed");
+   return 1;
 }
 
 /* Record #375's repeated, partial color LOAD/STORE descriptor shape only.
@@ -4315,6 +4452,11 @@ main(int argc, char **argv)
    if (ok && CASE_ON("wide")) ok &= test_wide();
    if (ok && CASE_ON("linerast")) ok &= test_linerast();
    if (ok && g_only && CASE_ON("gs_limits")) ok &= test_gs_limits();
+   if (ok && g_only && CASE_ON("stamp_each")) ok &= test_stamp_pixels(1, 0, 16, 0);
+   if (ok && g_only && CASE_ON("stamp_last")) ok &= test_stamp_pixels(0, 0, 16, 0);
+   if (ok && g_only && CASE_ON("stamp_full")) ok &= test_stamp_pixels(1, 1, 16, 0);
+   if (ok && g_only && CASE_ON("stamp_quadrant")) ok &= test_stamp_pixels(1, 0, 16, 1);
+   if (ok && g_only && CASE_ON("stamp_spaced")) ok &= test_stamp_pixels(1, 0, 64, 0);
    if (ok && g_only && CASE_ON("partial_load_trace_each")) ok &= test_partial_load_trace(1);
    if (ok && g_only && CASE_ON("partial_load_trace_last")) ok &= test_partial_load_trace(0);
    if (ok && g_only && CASE_ON("tf_reject")) ok &= test_tf_reject();   /* explicit only: keeps the golden BO/address sequence */
