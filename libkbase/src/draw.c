@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#define KB_DRAW_DEFINE_PACKERS
 #include "kbase_draw.h"
 #include "kbase_cs.h"
 
@@ -102,16 +103,6 @@ void kb_draw_local_storage_none(uint32_t *d)
 	d[1] = 31;                                               /* WLS instances = log2(No Workgroup Mem 0x80000000); TLS size 0, no pointers */
 }
 
-void kb_draw_attr_1d(uint32_t *d, uint32_t pixfmt, unsigned table, unsigned buffer_index, uint32_t offset, uint32_t stride)
-{
-	memset(d, 0, KB_ATTR_SIZE);
-	d[0] = 5u | (1u << 4) | (1u << 8) | (pixfmt << 10);       /* type Attribute, 1D, offset enable */
-	d[1] = table;                                            /* frequency Vertex = 0 */
-	d[2] = offset;
-	d[3] = buffer_index;
-	d[4] = stride;
-}
-
 void kb_draw_attr_instance(uint32_t *d, uint32_t divisor)
 {
 	/* instance frequency (word1[7:6] = 1), offset enable off; per panvk (csf/panvk_vX_cmd_draw.c) and genxml v10 "Attribute" */
@@ -142,13 +133,6 @@ void kb_draw_attr_instance_base(uint32_t *d, uint32_t divisor, uint32_t stride, 
 	kb_draw_attr_instance(d, divisor);
 }
 
-void kb_draw_attr_unused(uint32_t *d)
-{
-	memset(d, 0, KB_ATTR_SIZE);
-	d[0] = 5u | (KB_PIXFMT_R16F_RGBA << 10);
-	d[1] = 17;
-}
-
 void kb_draw_attr_varying(uint32_t *d, uint32_t pixfmt, uint32_t varying_offset, uint32_t attr_stride)
 {
 	memset(d, 0, KB_ATTR_SIZE);
@@ -157,23 +141,6 @@ void kb_draw_attr_varying(uint32_t *d, uint32_t pixfmt, uint32_t varying_offset,
 	d[2] = 1024 + varying_offset;
 	d[3] = 0;
 	d[4] = attr_stride | ((attr_stride + 16) << 16);          /* attribute stride | packet stride */
-}
-
-void kb_draw_buffer(uint32_t *d, uint64_t va, uint32_t size)
-{
-	memset(d, 0, KB_BUF_SIZE);
-	d[0] = 9u | (1u << 4);
-	d[1] = size;
-	w64(d, 2, va);
-}
-
-void kb_draw_resource(uint32_t *d, uint64_t va, uint64_t size, int contains)
-{
-	memset(d, 0, KB_RES_SIZE);
-	d[0] = (uint32_t)va;
-	d[1] = (uint32_t)(va >> 32) & 0x00ffffffu;
-	if (contains) d[1] |= 1u << 24;
-	w64(d, 2, size);
 }
 
 void kb_draw_blend_opaque_rgba8(uint32_t *d)
@@ -241,8 +208,6 @@ uint64_t kb_draw_scissor(unsigned x0, unsigned y0, unsigned x1, unsigned y1)
 {
 	return (uint64_t)(x0 | (y0 << 16)) | ((uint64_t)(x1 | (y1 << 16)) << 32);
 }
-uint64_t kb_draw_srt_ptr(uint64_t va, unsigned n) { return va | ((n + KB_RES_TABLE_ALIGN - 1) & ~(KB_RES_TABLE_ALIGN - 1)); }
-uint64_t kb_draw_fau_ptr(uint64_t va, unsigned words32) { return va | ((uint64_t)((words32 + 1) / 2) << 56); }
 
 /* Mesa src/panfrost/genxml/v11.xml, emitted by lib/pan_texture.c (Generic Plane :426-459, Texture :1272-1339) */
 uint32_t kb_tex_row_stride_rgba8(unsigned w)
