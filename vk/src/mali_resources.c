@@ -151,10 +151,5 @@ VKAPI_ATTR void VKAPI_CALL
 mali_UpdateDescriptorSetWithTemplate(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
 {
    VK_FROM_HANDLE(mali_device, dev, d);
-   /* M15: a template entry can hide any descriptor type, so fall back to a full sweep for this set rather than
-    * guess (one full CSYNC at the next wait; correctness first). */
-   struct mali_dset *ds = mali_dset_from_handle(set);
-   if (ds)
-      ds->wrote_full = true;
    mali_update_descriptor_set_with_template(&dev->vk, set, t, data);
 }

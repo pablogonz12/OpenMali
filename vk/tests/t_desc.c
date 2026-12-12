@@ -134,6 +134,7 @@ test_bytes(unsigned arch)
    VkDescriptorPool pool3;
    VkDescriptorSet hs3 = mk_set(arch, l, &pool3);
    mali_dset_update_template(mali_dset_from_handle(hs3), tp, &data);
+   CHECK(!mali_dset_from_handle(hs3)->wrote_full, "combined sampler and UBO need no sweep");
    CHECK(!memcmp(mali_dset_from_handle(hs3)->cpu + 32, uset, 64), "template texture bytes");
    kb_draw_buffer(buf, g_buf_va + 0x40, 256);
    CHECK(!memcmp(mali_dset_from_handle(hs3)->cpu, buf, 32), "template UBO bytes");
@@ -282,6 +283,28 @@ test_write_copy(unsigned arch)
    CHECK(alloc_n(pool, 2, l, hs) == VK_SUCCESS, "alloc");
    struct mali_dset *a = mali_dset_from_handle(hs[0]), *c = mali_dset_from_handle(hs[1]);
    CHECK(a->dyn && c->dyn, "dyn arrays allocated");
+
+   /* A read-only template on a layout that also has storage bindings
+    * preserves existing precise marks. A mixed template stays conservative. */
+   VkDescriptorSet ht;
+   CHECK(alloc_n(pool, 1, l, &ht) == VK_SUCCESS, "template tracking set");
+   struct mali_dset *tracked = mali_dset_from_handle(ht);
+   struct vk_descriptor_update_template *track = calloc(1, sizeof *track + 2 * sizeof(struct vk_descriptor_template_entry));
+   VkDescriptorBufferInfo buf = { (VkBuffer)1, 0x10, 64 };
+   struct mali_memory *mark = (struct mali_memory *)(void *)&buf;  /* identity only */
+   mali_dset_mark_write(tracked, mark);
+   track->entries[0] = (struct vk_descriptor_template_entry){ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, 0, 1, 0, 0 };
+   track->entries[1] = (struct vk_descriptor_template_entry){ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2, 0, 1, 0, 0 };
+   track->entry_count = 1;
+   mali_dset_update_template(tracked, track, &buf);
+   CHECK(!tracked->wrote_full && tracked->nwrote == 1 && tracked->wrote[0] == mark, "read-only update keeps precise marks");
+   track->entry_count = 2;
+   mali_dset_update_template(tracked, track, &buf);
+   CHECK(tracked->wrote_full, "dynamic storage after a read-only entry requires a sweep");
+   track->entry_count = 1;
+   mali_dset_update_template(tracked, track, &buf);
+   CHECK(tracked->wrote_full, "read-only update preserves a pending sweep");
+   free(track);
 
    /* a write of 3 descriptors at binding 0 element 1 spills into binding 1 (spec: following bindings) */
    VkDescriptorBufferInfo bi[3] = { { (VkBuffer)1, 0x10, 64 }, { (VkBuffer)1, 0x20, 128 }, { (VkBuffer)1, 0x30, VK_WHOLE_SIZE } };
@@ -468,6 +491,7 @@ test_inline_template_imm(unsigned arch)
    CHECK(alloc_n(pool2, 1, l, h3) == VK_SUCCESS, "alloc 3");
    struct mali_dset *u = mali_dset_from_handle(h3[0]);
    mali_dset_update_template(u, tp, &blob);
+   CHECK(!u->wrote_full, "inline and strided UBO template needs no sweep");
    CHECK(!memcmp(u->cpu + 32, blob.inl, 40), "template inline bytes");
    /* elements 1 and 2 of binding 2 get user[1] and user[2], element 0 untouched */
    struct mali_hw_desc z; memset(&z, 0, sizeof z);

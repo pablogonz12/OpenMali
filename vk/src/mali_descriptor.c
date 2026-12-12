@@ -573,6 +573,23 @@ mali_dset_update_template(struct mali_dset *s, const struct vk_descriptor_update
 {
    for (uint32_t e = 0; e < t->entry_count; e++) {
       const struct vk_descriptor_template_entry *en = &t->entries[e];
+      /* M15: only request a full fence sweep for a potentially writable
+       * template entry. Never clear earlier marks, including overflow.
+       * Keep storage and new descriptor types conservative. */
+      switch (en->type) {
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         break;
+      default:
+         s->wrote_full = true;
+         break;
+      }
       if (en->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
          VkWriteDescriptorSetInlineUniformBlock ib = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK,
                                                        .dataSize = en->array_count, .pData = (const char *)data + en->offset };
