@@ -49,10 +49,34 @@ def read_source(stderr: str) -> str:
     return nonce
 
 
+SUBMIT = re.compile(
+    r"PROF/submit\(avg ms of (\d+)\): waits (\d+\.\d{3}) cmd_submit (\d+\.\d{3}) "
+    r"host_sync (\d+\.\d{3}) cmd_build (\d+\.\d{3}) signal\+import (\d+\.\d{3})"
+)
+
+
+def check_totals(stderr: str) -> None:
+    # Each chain submits three times, with the fence on the third submission.
+    rows = [line for line in stderr.splitlines() if line.startswith("PROF/submit(")]
+    matches = [SUBMIT.fullmatch(line) for line in rows]
+    if len(matches) != 3 or not all(matches):
+        raise SystemExit(f"Expected three complete submit timing samples, got {rows!r}")
+    for count, match in zip((200, 400, 600), matches):
+        n, _, total, sync, build, _ = match.groups()
+        # The three fields are printed independently to the nearest microsecond.
+        if int(n) != count or abs(float(total) - float(sync) - float(build)) > 0.00101:
+            raise SystemExit(f"Inconsistent submit timing: {match.group()}")
+
+
 if __name__ == "__main__":
     out = Path(sys.argv[1])
-    if "PROF/submit_wait" in run(out, False):
-        raise SystemExit("Submit wait profiling emitted a sample with MALI_PROF unset")
-    if read_source(run(out, True)) == read_source(run(out, True)):
+    quiet = run(out, False)
+    if any(tag in quiet for tag in ("PROF/submit", "PROF/cmd_build", "PROF/hw_submit", "PROF/syncwait", "PROF/pixels")):
+        raise SystemExit("Queue profiling emitted a sample with MALI_PROF unset")
+    first = run(out, True)
+    second = run(out, True)
+    for result in (first, second):
+        check_totals(result)
+    if read_source(first) == read_source(second):
         raise SystemExit("Two independent profiling processes emitted the same source nonce")
-    print("ok    submit-wait source cadence, process separation and opt-out")
+    print("ok    submit timing split, wait source cadence, process separation and opt-out")
