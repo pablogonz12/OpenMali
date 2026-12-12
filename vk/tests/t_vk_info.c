@@ -106,6 +106,66 @@ test_nv12_external_format(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceImageForma
          p->maxExtent.width, p->maxExtent.height, p->maxExtent.depth, p->maxMipLevels, p->maxArrayLayers);
 }
 
+/* Packed 256x256 blocks have no row or allocation padding in our linear
+ * layout. BC needs its decoded shadow for sampling. ETC2/EAC only need it
+ * as a blit source. Check both memory query routes for the same image. */
+static void
+test_sampled_upload_sizes(VkDevice dev)
+{
+   const char *tile = getenv("MALI_IMAGE_TILED");
+   if (tile && tile[0] == '1')
+      return;
+   PFN_vkCreateImage create = (PFN_vkCreateImage)gdpa(dev, "vkCreateImage");
+   PFN_vkDestroyImage destroy = (PFN_vkDestroyImage)gdpa(dev, "vkDestroyImage");
+   PFN_vkGetImageMemoryRequirements2 bound =
+      (PFN_vkGetImageMemoryRequirements2)gdpa(dev, "vkGetImageMemoryRequirements2");
+   PFN_vkGetDeviceImageMemoryRequirements query =
+      (PFN_vkGetDeviceImageMemoryRequirements)gdpa(dev, "vkGetDeviceImageMemoryRequirements");
+   CHECK(create && destroy && query && bound, "image requirements entry points");
+   if (!create || !destroy || !query || !bound)
+      return;
+
+   static const struct { VkFormat format; unsigned block_bytes, decoded_bytes; } cases[] = {
+      {VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, 8, 4}, {VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, 8, 4},
+      {VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, 8, 4}, {VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, 8, 4},
+      {VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, 16, 4}, {VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, 16, 4},
+      {VK_FORMAT_EAC_R11_UNORM_BLOCK, 8, 2}, {VK_FORMAT_EAC_R11_SNORM_BLOCK, 8, 2},
+      {VK_FORMAT_EAC_R11G11_UNORM_BLOCK, 16, 4}, {VK_FORMAT_EAC_R11G11_SNORM_BLOCK, 16, 4},
+      {VK_FORMAT_BC1_RGB_UNORM_BLOCK, 8, 4}
+   };
+   for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      for (unsigned source = 0; source <= 1; source++) {
+         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+            .format = cases[i].format, .extent = {256, 256, 1}, .mipLevels = 1, .arrayLayers = 1,
+            .tiling = VK_IMAGE_TILING_OPTIMAL, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+         if (source)
+            ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+         VkDeviceImageMemoryRequirements info = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+                                                  .pCreateInfo = &ci};
+         VkMemoryRequirements2 before = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+         query(dev, &info, &before);
+         VkImage image = VK_NULL_HANDLE;
+         VkResult result = create(dev, &ci, NULL, &image);
+         CHECK(result == VK_SUCCESS, "create sampled upload format %u source %u", (unsigned)ci.format, source);
+         if (result != VK_SUCCESS)
+            continue;
+         VkImageMemoryRequirementsInfo2 ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image};
+         VkMemoryRequirements2 after = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+         bound(dev, &ii, &after);
+         destroy(dev, image, NULL);
+         const VkMemoryRequirements *a = &before.memoryRequirements, *b = &after.memoryRequirements;
+         CHECK(a->size == b->size && a->alignment == b->alignment && a->memoryTypeBits == b->memoryTypeBits &&
+               a->alignment && a->memoryTypeBits, "requirements mismatch format %u source %u", (unsigned)ci.format, source);
+         VkDeviceSize want = 64 * 64 * cases[i].block_bytes;
+         if (source || ci.format == VK_FORMAT_BC1_RGB_UNORM_BLOCK)
+            want += 256 * 256 * cases[i].decoded_bytes;
+         CHECK(b->size == want, "format %u source %u size %llu expected %llu", (unsigned)ci.format, source,
+               (unsigned long long)b->size, (unsigned long long)want);
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -471,6 +531,8 @@ main(int argc, char **argv)
    for (unsigned i = 0; i < sizeof(core_dev) / sizeof(core_dev[0]); i++)
       CHECK(gdpa(dev, core_dev[i]) != NULL, "vkGetDeviceProcAddr(%s) is NULL", core_dev[i]);
    CHECK(gipa(inst, "vkGetPhysicalDeviceFeatures2") && gipa(inst, "vkGetPhysicalDeviceToolProperties"), "instance procs");
+
+   test_sampled_upload_sizes(dev);
 
    /* An unadvertised feature must be rejected at device create (spec: VK_ERROR_FEATURE_NOT_PRESENT). */
    {
