@@ -1,0 +1,60 @@
+--- a/vk/src/mali_cmd.c
++++ b/vk/src/mali_cmd.c
+@@ -1801,7 +1801,7 @@
+       for (uint32_t i = 0; i < na; i++) {
+          if (!(att[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
+             continue;
+-         if (att[i].colorAttachment != f->colour_slot) {
++         if (!f->has_colour || att[i].colorAttachment != f->colour_slot) {
+             /* a clear names an attachment index, not "the one we render": a null slot has no view (no effect) and another
+              * bound slot is not rendered by this pass - clearing the rendered RT for either would write the wrong image */
+             degrade(cmd, "CmdClearAttachments of a colour attachment this pass does not render");
+@@ -1839,8 +1839,10 @@
+    }
+    for (uint32_t i = 0; i < na; i++) {
+       if (att[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+-         if (att[i].colorAttachment != 0) {
+-            degrade(cmd, "CmdClearAttachments of colour attachment > 0 (only RT0 is rendered)");
++         /* The first non-null view may be in a later slot. Match the quad
++          * path even when a whole-area clear can patch the load operation. */
++         if (!f->has_colour || att[i].colorAttachment != f->colour_slot) {
++            degrade(cmd, "CmdClearAttachments of a colour attachment this pass does not render");
+             continue;
+          }
+          f->colour.clear = true;   /* a loadOp CLEAR patch of the FBD */
+--- a/vk/tests/t_cmd.c
++++ b/vk/tests/t_cmd.c
+@@ -2215,6 +2215,33 @@
+       r = mali_cmd_submit(v4);
+       CHECK(r == VK_SUCCESS && F.nsubmit == before + 1, "fold submit %d", r);
+
++      /* A null slot zero must neither receive the clear nor replace the
++       * actual attachment at index one during the pre-draw fold. */
++      {
++         VkCommandBuffer sparse_cb;
++         struct vk_command_buffer *vc = new_cmd(pool, &sparse_cb);
++         struct mali_frame *frame = &mali_cmd_buffer_from_vk(vc)->cur;
++         VkRenderingAttachmentInfo views[2];
++         VkRenderingInfo sparse = rendering_info(&views[0], false);
++         views[1] = views[0];
++         views[0].imageView = VK_NULL_HANDLE;
++         sparse.colorAttachmentCount = 2;
++         mali_CmdBeginRendering(sparse_cb, &sparse);
++         CHECK(frame->has_colour && frame->colour_slot == 1 && !frame->colour.clear,
++               "sparse colour pass selected slot 1");
++         VkClearAttachment a = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0};
++         a.clearValue.color.float32[0] = 1.0f;
++         mali_CmdClearAttachments(sparse_cb, 1, &a, 1, &crect);
++         CHECK(!frame->colour.clear && !frame->ndraws, "empty slot 0 changed the pass");
++         a.colorAttachment = 1;
++         a.clearValue.color.float32[0] = 0.25f;
++         mali_CmdClearAttachments(sparse_cb, 1, &a, 1, &crect);
++         CHECK(frame->colour.clear && !frame->ndraws && frame->colour.clear_color[0] == 0.25f,
++               "slot 1 clear did not fold into the selected colour target");
++         mali_CmdEndRendering(sparse_cb);
++         CHECK(EndCommandBuffer(sparse_cb) == VK_SUCCESS, "sparse colour clear end");
++      }
++
+       /* logicOpEnable is command-buffer state, not a draw property: a depth-only pass can retain it from an
+        * earlier colour pipeline. It cannot change any output there, so the draw must stay valid. */
+       {
