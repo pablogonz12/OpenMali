@@ -13,7 +13,16 @@
 struct mali_hw_desc { uint32_t w[8]; };   /* one 32-byte hardware descriptor */
 
 /* Hardware packers (CPU side, no GPU). */
-void mali_pack_buffer(unsigned arch, struct mali_hw_desc *d, uint64_t va, uint32_t size);
+/* Shared with dynamic buffers on the per-draw bind path. Initialize
+ * every word so a bytewise comparison also covers the reserved half. */
+static inline void
+mali_pack_buffer(unsigned arch, struct mali_hw_desc *d, uint64_t va, uint32_t size)
+{
+   (void)arch;
+   const struct mali_hw_desc desc = {{9u | (1u << 4), size, (uint32_t)va, (uint32_t)(va >> 32)}};
+   *d = desc;
+}
+
 void mali_pack_plane_linear(unsigned arch, struct mali_hw_desc *d, uint64_t va, unsigned w, unsigned h, uint32_t row_stride);
 void mali_pack_texture_2d_rgba8(unsigned arch, struct mali_hw_desc *d, unsigned w, unsigned h, uint64_t plane_va);
 /* wrap: Mali wrap mode (8 repeat, 9 clamp to edge, 12 mirrored repeat); nearest_*: 1 = nearest filter, 0 = linear. */
@@ -91,7 +100,16 @@ void mali_dset_mark_write(struct mali_dset *set, struct mali_memory *mem);
 void mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_dset *src);
 void mali_dset_update_template(struct mali_dset *set, const struct vk_descriptor_update_template *t, const void *data);
 /* Hardware Buffer descriptor of dynamic buffer i of the set with the dynamic offset applied (written by CmdBindDescriptorSets). */
-void mali_dyn_buf_pack(unsigned arch, struct mali_hw_desc *d, const struct mali_dyn_buf *b, uint32_t dyn_offset);
+static inline void
+mali_dyn_buf_pack(unsigned arch, struct mali_hw_desc *d, const struct mali_dyn_buf *b, uint32_t dyn_offset)
+{
+   if (!b->va) {
+      const struct mali_hw_desc null_desc = {{0}};
+      *d = null_desc;
+      return;
+   }
+   mali_pack_buffer(arch, d, b->va + dyn_offset, (uint32_t)b->size);
+}
 
 /* Entrypoints; M2 wires them into the per-arch dispatch tables (arch comes from the device). */
 VkResult mali_create_descriptor_set_layout(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayoutCreateInfo *ci,

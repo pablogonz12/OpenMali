@@ -16,16 +16,6 @@
 #define PIXFMT_RGBA8 (0u | (187u << 12))   /* pan format: RGB-like, RGBA8 UNORM, identity swizzle (see libkbase KB_PIXFMT_RGBA8) */
 
 void
-mali_pack_buffer(unsigned arch, struct mali_hw_desc *d, uint64_t va, uint32_t size)
-{
-   memset(d, 0, sizeof *d);
-   d->w[0] = 9u | (1u << 4);   /* type Buffer, size in bytes */
-   d->w[1] = size;
-   d->w[2] = (uint32_t)va;
-   d->w[3] = (uint32_t)(va >> 32);
-}
-
-void
 mali_pack_plane_linear(unsigned arch, struct mali_hw_desc *d, uint64_t va, unsigned w, unsigned h, uint32_t row_stride)
 {
    memset(d, 0, sizeof *d);
@@ -607,11 +597,4 @@ void
 mali_update_descriptor_set_with_template(struct vk_device *dev, VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
 {
    mali_dset_update_template(mali_dset_from_handle(set), vk_descriptor_update_template_from_handle(t), data);
-}
-
-void
-mali_dyn_buf_pack(unsigned arch, struct mali_hw_desc *d, const struct mali_dyn_buf *b, uint32_t dyn_offset)
-{
-   if (!b->va) { memset(d, 0, sizeof *d); return; }   /* null dynamic buffer stays a Null Descriptor */
-   mali_pack_buffer(arch, d, b->va + dyn_offset, (uint32_t)(b->size));
 }
