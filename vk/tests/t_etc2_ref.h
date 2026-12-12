@@ -108,7 +108,7 @@ static inline uint16_t e2_r11(const uint8_t *s, int x, int y, int sg)
 {
    int mult = s[1] >> 4, m = e2_mod[s[1] & 15][e2_aidx(s, x, y)], c;
    if (!sg) {
-      c = ((s[0] << 3) | 4) + (mult ? ((m * mult) << 3) : m);
+      c = ((s[0] << 3) | 4) + (mult ? ((m * mult) * 8) : m);
       c = c < 0 ? 0 : c > 2047 ? 2047 : c;
       return (uint16_t)((c << 5) | (c >> 6));
    }

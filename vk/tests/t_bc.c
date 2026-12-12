@@ -400,10 +400,29 @@ static void t_etc1_cross(void)
    CHECK(n > 50000 && bad == 0, "ETC2 port vs Mesa ETC1 decoder: %u blocks, %u differ", n, bad);
 }
 
+/* Table 0, index 0 gives -3. Scaling a negative modifier with a left
+ * shift is undefined in C. Exercise that path even without a host ICD. */
+static void t_eac_r11_modifiers(void)
+{
+   const uint8_t blocks[][8] = {
+      {64, 0x10}, {64, 0x00}, {0, 0xf0}, {255, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+   };
+   /* 64*8+4-3*8, 64*8+4-3, and both saturation endpoints. */
+   const unsigned expected[] = {492, 513, 0, 2047};
+   for (unsigned i = 0; i < sizeof blocks / sizeof blocks[0]; i++) {
+      uint16_t decoded[16];
+      etc2_ref_block(3, blocks[i], (uint8_t *)decoded);
+      const unsigned u = expected[i], want = (u << 5) | (u >> 6);
+      for (unsigned j = 0; j < 16; j++)
+         CHECK(decoded[j] == want, "EAC R11 block %u texel %u: %u != %u", i, j, (unsigned)decoded[j], want);
+   }
+}
+
 static void t_ref(void)
 {
    t_bc1_rgb_endpoints();
    t_etc1_cross();
+   t_eac_r11_modifiers();
    for (int i = 0; i < NEVERY; i++) {
       VkFormat f = every(i);
       /* 2D array + mips, odd sizes */
