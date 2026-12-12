@@ -13,7 +13,8 @@ The IDs are capture-local, not reusable across captures. Find the target
 draw and its corresponding buffer/image in each capture separately.
 This is intentionally a narrow diagnostic for the Fox trace dialect:
 graphics set 1 binding 9 element 3, explicit UBO range, vec4 at byte 64,
-graphics set 2 binding 128 element 0 and indexed multi-draw. It follows
+graphics set 2 binding 128 element 0 and either indexed draw or indexed
+multi-draw. It handles legacy and core/KHR BindBufferMemory2 and QueueSubmit2,
 ordinary descriptor writes and homogeneous uniform-buffer or combined-image-
 sampler update templates (core and KHR forms),
 command-buffer allocation, re-recording, end, reset/free and command-pool
@@ -27,12 +28,22 @@ events. A capture event is not an individual application CPU store; it
 may represent a whole dirty page or an initial trimmed snapshot.
 No game capture, shaders, assets, or device identifiers are distributed.
 
-Limitations: not a general Vulkan state tracker. Use only for traces
-where the relevant descriptor sets and objects are not freed/reused,
-the selected descriptors are not dynamically offset, and no mixed
-templates, descriptor copies, secondary command buffers, push
-descriptors, descriptor-pool resets, queue-submit2 or GPU writes affect the selected
-draw. The diagnostic rejects missing or unsupported template types and inconsistent
+Add `--include-peers` to include other image IDs with the same selected
+buffer, slots and index count. The additional fields are `image`, `target`
+and `image_descriptor_event`. A successful command still requires at least
+one target. Check shader, layout, range and scene separately before treating
+any other image as a control. Ignore partial output on any failure.
+
+With captured descriptor allocation metadata, a successful free, pool reset,
+pool destruction or reallocation retires the old values. An earlier recording
+that uses a retired set fails inspection. Dynamic offsets on a bind touching
+the selected sets and stage-specific binds are rejected conservatively.
+The tool does not infer a dynamic offset from a layout.
+
+Limitations include incomplete lifetime metadata, image/buffer handle reuse,
+mixed templates, descriptor copies, secondary command buffers, push
+descriptors, spill into other bindings and GPU writes.
+The diagnostic rejects missing or unsupported template types and inconsistent
 converted template array counts rather than keeping stale descriptor values.
 For command buffers with captured allocation/lifetime metadata, submission
 requires a completed recording; successful reset/free invalidates the old

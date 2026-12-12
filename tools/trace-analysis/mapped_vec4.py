@@ -9,13 +9,56 @@ import struct
 from pathlib import Path
 
 
-def inspect(trace, buffer_id, image_id, index_count):
+def array(args, field, count):
+    values = args.get(field)
+    if values is None and args.get(count) == 0:
+        return []
+    if not isinstance(values, list) or args.get(count, len(values)) != len(values):
+        raise ValueError(f"invalid {field} or {count}")
+    return values
+
+
+def submitted_buffers(name, args):
+    for sub in array(args, "pSubmits", "submitCount"):
+        if name == "vkQueueSubmit":
+            yield from array(sub, "pCommandBuffers", "commandBufferCount")
+        else:
+            for info in array(sub, "pCommandBufferInfos", "commandBufferInfoCount"):
+                if not isinstance(info, dict) or not info.get("commandBuffer"):
+                    raise ValueError("invalid submit2 command buffer")
+                yield info["commandBuffer"]
+
+
+def inspect(trace, buffer_id, image_id, index_count, *, include_peers=False):
     bindings, templates, descriptors, views, commands = {}, {}, {}, {}, {}
     memory = bytearray()
     memory_id = base = None
     writes = []
-    descriptor_events = {}
+    descriptor_events, keys_by_set = {}, {}
     command_pools, command_states = {}, {}
+    owners, generations = {}, {}
+
+    def record(key, info, event):
+        descriptors[key] = info
+        descriptor_events[key] = event
+        keys_by_set.setdefault(key[0], set()).add(key)
+
+    def retire(ds):
+        owners.pop(ds, None)
+        generations[ds] = generations.get(ds, 0) + 1
+        for key in keys_by_set.pop(ds, ()):
+            descriptors.pop(key)
+            descriptor_events.pop(key)
+
+    def resolve(binding):
+        if binding is None:
+            return None
+        ds, gen, dynamic = binding
+        if generations.get(ds, 0) != gen:
+            raise ValueError("descriptor set lifetime ended before submit")
+        if dynamic:
+            raise ValueError("dynamic offsets in selected descriptor bind")
+        return ds
 
     def invalidate(cb, state):
         commands.pop(cb, None)
@@ -54,9 +97,30 @@ def inspect(trace, buffer_id, image_id, index_count):
             n, a, i = f.get("name"), f.get("args", {}), r.get("index")
             if f.get("return", "VK_SUCCESS") != "VK_SUCCESS":
                 continue
-            if n == "vkBindBufferMemory":
-                bindings[a["buffer"]] = (a["memory"], a["memoryOffset"])
+            if n in ("vkBindBufferMemory", "vkBindBufferMemory2", "vkBindBufferMemory2KHR"):
+                infos = [a] if n == "vkBindBufferMemory" else array(a, "pBindInfos", "bindInfoCount")
+                if not infos:
+                    raise ValueError("empty buffer binding batch")
+                for info in infos:
+                    if (not isinstance(info, dict) or not info.get("buffer") or not info.get("memory")
+                            or type(info.get("memoryOffset")) is not int or info["memoryOffset"] < 0):
+                        raise ValueError("invalid buffer binding")
+                    if info["buffer"] == buffer_id and buffer_id in bindings:
+                        raise ValueError("selected buffer rebound")
+                    if info["buffer"] == buffer_id:
+                        bindings[buffer_id] = (info["memory"], info["memoryOffset"])
+            elif ((n == "vkDestroyBuffer" and a.get("buffer") == buffer_id)
+                  or (n == "vkFreeMemory" and memory_id is not None and a.get("memory") == memory_id)):
+                bindings.pop(buffer_id, None)
+                memory_id, base = None, None
+                memory, writes = bytearray(), []
+                for key in [k for k, v in descriptors.items() if v.get("buffer") == buffer_id]:
+                    descriptors.pop(key)
+                    descriptor_events.pop(key)
+                    keys_by_set[key[0]].discard(key)
             elif n == "InitBufferCommand" and a["buffer_id"] == buffer_id:
+                if buffer_id not in bindings:
+                    raise ValueError("snapshot without a successful buffer binding")
                 memory_id, base = bindings[buffer_id]
                 memory = bytearray(blob(a, a["data_size"]))
                 writes = [(i, n, 0, len(memory))]
@@ -69,6 +133,25 @@ def inspect(trace, buffer_id, image_id, index_count):
                     writes.append((i, n, lo, hi))
             elif n == "vkCreateImageView":
                 views[a["pView"]] = a["pCreateInfo"]["image"]
+            elif n == "vkDestroyImageView":
+                views.pop(a["imageView"], None)
+            elif n in ("vkDestroyDescriptorUpdateTemplate", "vkDestroyDescriptorUpdateTemplateKHR"):
+                templates.pop(a["descriptorUpdateTemplate"], None)
+            elif n == "vkAllocateDescriptorSets":
+                alloc = a["pAllocateInfo"]
+                sets = array(a, "pDescriptorSets", "descriptorSetCount")
+                if alloc.get("descriptorSetCount", len(sets)) != len(sets):
+                    raise ValueError("invalid descriptor allocation")
+                for ds in sets:
+                    retire(ds)
+                    owners[ds] = alloc["descriptorPool"]
+            elif n == "vkFreeDescriptorSets":
+                for ds in array(a, "pDescriptorSets", "descriptorSetCount"):
+                    retire(ds)
+            elif n in ("vkResetDescriptorPool", "vkDestroyDescriptorPool"):
+                for ds, pool in list(owners.items()):
+                    if pool == a["descriptorPool"]:
+                        retire(ds)
             elif n in ("vkCreateDescriptorUpdateTemplate", "vkCreateDescriptorUpdateTemplateKHR"):
                 templates[a["pDescriptorUpdateTemplate"]] = a["pCreateInfo"]["pDescriptorUpdateEntries"]
             elif n in ("vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR"):
@@ -89,16 +172,30 @@ def inspect(trace, buffer_id, image_id, index_count):
                 for e in entries:
                     for j in range(e["descriptorCount"]):
                         key = (a["descriptorSet"], e["dstBinding"], e["dstArrayElement"]+j)
-                        descriptors[key] = infos[k]
-                        descriptor_events[key] = i
+                        record(key, infos[k], i)
                         k += 1
             elif n == "vkUpdateDescriptorSets":
-                for d in a.get("pDescriptorWrites") or []:
-                    for j, info in enumerate(d.get("pImageInfo") or d.get("pBufferInfo") or []):
+                direct = a.get("pDescriptorWrites") or []
+                if a.get("descriptorWriteCount", len(direct)) != len(direct):
+                    raise ValueError("descriptor write count mismatch")
+                for d in direct:
+                    kind = d.get("descriptorType")
+                    if kind is None:  # Older synthetic inputs omit the type.
+                        infos = d.get("pImageInfo") or d.get("pBufferInfo") or []
+                    elif kind in ("VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER", "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC"):
+                        infos = array(d, "pBufferInfo", "descriptorCount")
+                    elif kind in ("VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER", "VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE"):
+                        infos = array(d, "pImageInfo", "descriptorCount")
+                    else:
+                        continue
+                    if d.get("descriptorCount", len(infos)) != len(infos):
+                        raise ValueError("descriptor count mismatch")
+                    for j, info in enumerate(infos):
+                        if kind == "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC":
+                            info = dict(info, dynamic=True)
                         key = (d["dstSet"], d["dstBinding"], d["dstArrayElement"]+j)
-                        descriptors[key] = info
-                        descriptor_events[key] = i
-                if a.get("descriptorCopyCount"):
+                        record(key, info, i)
+                if a.get("descriptorCopyCount") or a.get("pDescriptorCopies"):
                     raise ValueError("descriptor copies not supported")
             elif n == "vkAllocateCommandBuffers":
                 for cb in a["pCommandBuffers"]:
@@ -137,37 +234,50 @@ def inspect(trace, buffer_id, image_id, index_count):
                 commands.pop(cb, None)
                 if cb in command_states:
                     command_states[cb] = "initial"
+            elif n in ("vkCmdBindDescriptorSets2", "vkCmdBindDescriptorSets2KHR"):
+                raise ValueError("unsupported stage-specific descriptor bind")
             elif n == "vkCmdBindDescriptorSets" and a["pipelineBindPoint"] == "VK_PIPELINE_BIND_POINT_GRAPHICS":
                 sets, _ = commands.setdefault(a["commandBuffer"], ({}, []))
-                for j, ds in enumerate(a["pDescriptorSets"]):
-                    sets[a["firstSet"]+j] = ds
-            elif n == "vkCmdDrawMultiIndexedEXT" and any(
-                x["indexCount"] == index_count for x in a.get("pIndexInfo", [])
-            ):
+                dynamic = bool(a.get("dynamicOffsetCount") or a.get("pDynamicOffsets"))
+                for j, ds in enumerate(array(a, "pDescriptorSets", "descriptorSetCount")):
+                    sets[a["firstSet"]+j] = (ds, generations.get(ds, 0), dynamic)
+            elif ((n == "vkCmdDrawIndexed" and a["indexCount"] == index_count)
+                  or (n == "vkCmdDrawMultiIndexedEXT" and any(
+                      x["indexCount"] == index_count for x in a.get("pIndexInfo", [])))):
                 sets, draws = commands.setdefault(a["commandBuffer"], ({}, []))
                 draws.append((i, sets.get(1), sets.get(2)))
-            elif n == "vkQueueSubmit":
-                for sub in a.get("pSubmits") or []:
-                    for cb in sub.get("pCommandBuffers") or []:
-                        if cb in command_states and command_states[cb] != "executable":
-                            raise ValueError(f"command buffer {cb} not executable at submit")
-                        for di, s1, s2 in commands.get(cb, ({}, []))[1]:
-                            sampler = descriptors.get((s2, 128, 0), {})
-                            if views.get(sampler.get("imageView")) != image_id:
-                                continue
-                            u = descriptors.get((s1, 9, 3), {})
-                            if u.get("buffer") != buffer_id:
-                                continue
-                            off = u["offset"] + 64
-                            size = u["range"]
-                            if not isinstance(size, int) or size < 80:
-                                raise ValueError("vec4 outside explicit descriptor range")
-                            if off < 0 or off+16 > len(memory):
-                                raise ValueError("vec4 outside mapped snapshot")
-                            yield {"submit": i, "draw": di, "buffer_offset": off,
-                                   "range": size, "vec4": struct.unpack_from("<4f", memory, off),
-                                   "descriptor_event": descriptor_events[(s1, 9, 3)],
-                                   "mapped_sources": sources(off)}
+            elif n in ("vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR"):
+                for cb in submitted_buffers(n, a):
+                    if cb in command_states and command_states[cb] != "executable":
+                        raise ValueError(f"command buffer {cb} not executable at submit")
+                    for di, s1, s2 in commands.get(cb, ({}, []))[1]:
+                        s2 = resolve(s2)
+                        sampler = descriptors.get((s2, 128, 0), {})
+                        image = views.get(sampler.get("imageView"))
+                        if image is None or (not include_peers and image != image_id):
+                            continue
+                        s1 = resolve(s1)
+                        u = descriptors.get((s1, 9, 3), {})
+                        if u.get("buffer") != buffer_id:
+                            continue
+                        if u.get("dynamic"):
+                            raise ValueError("dynamic uniform descriptor")
+                        if type(u.get("offset")) is not int or u["offset"] < 0:
+                            raise ValueError("invalid uniform offset")
+                        off = u["offset"] + 64
+                        size = u["range"]
+                        if type(size) is not int or size < 80:
+                            raise ValueError("vec4 outside explicit descriptor range")
+                        if off < 0 or off+16 > len(memory):
+                            raise ValueError("vec4 outside mapped snapshot")
+                        result = {"submit": i, "draw": di, "buffer_offset": off,
+                                  "range": size, "vec4": struct.unpack_from("<4f", memory, off),
+                                  "descriptor_event": descriptor_events[(s1, 9, 3)],
+                                  "mapped_sources": sources(off)}
+                        if include_peers:
+                            result.update(image=image, target=image == image_id,
+                                          image_descriptor_event=descriptor_events[(s2, 128, 0)])
+                        yield result
 
 
 def main():
@@ -175,11 +285,13 @@ def main():
     p.add_argument("trace", type=Path)
     for name in ("buffer-id", "image-id", "index-count"):
         p.add_argument("--"+name, type=int, required=True)
+    p.add_argument("--include-peers", action="store_true",
+                   help="include other images matching the same buffer, slots and index count")
     a = p.parse_args()
     count = 0
-    for result in inspect(a.trace, a.buffer_id, a.image_id, a.index_count):
+    for result in inspect(a.trace, a.buffer_id, a.image_id, a.index_count, include_peers=a.include_peers):
         print(json.dumps(result))
-        count += 1
+        count += result.get("target", True)
     if not count:
         p.exit(1, "no matching submitted draws\n")
 
