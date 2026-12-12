@@ -78,6 +78,8 @@ struct mali_dpool {
    VkDescriptorPoolCreateFlags flags;
    struct mali_dset *sets;
    unsigned arch;
+   /* All bytes from dirty_end onward are known zero. */
+   uint32_t dirty_end;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_dpool, base, VkDescriptorPool, VK_OBJECT_TYPE_DESCRIPTOR_POOL)
 

@@ -226,6 +226,29 @@ test_pool_limits(unsigned arch)
    CHECK(mali_dpool_from_handle(p)->nsets == 0 && mali_dpool_from_handle(p)->sets == NULL, "failed request rolled back (nsets %u)", mali_dpool_from_handle(p)->nsets);
    CHECK(alloc_n(p, 1, l, &s[0]) == VK_SUCCESS, "pool still usable after rollback");
 
+   /* Reset a large pool, dirty two sets, release the tail and reuse it.
+    * A second reset must still clear all freed bytes with no live sets. */
+   VkDescriptorPool h = mk_pool(arch, 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128,
+                                VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+   struct mali_dpool *dp = mali_dpool_from_handle(h);
+   VkDescriptorSet tmp[2];
+   memset(dp->cpu, 0xcc, dp->cap);   /* backing storage can arrive dirty */
+   CHECK(mali_reset_descriptor_pool(&g_dev, h) == VK_SUCCESS && !dp->dirty_end &&
+         !dp->cpu[dp->cap - 1], "first reset establishes the clean suffix");
+   CHECK(alloc_n(h, 2, l, tmp) == VK_SUCCESS && dp->dirty_end == 128, "mark two new sets");
+   memset(dp->cpu, 0x37, 128);
+   mali_free_descriptor_sets(&g_dev, h, 1, &tmp[1]);
+   CHECK(alloc_n(h, 1, l, &tmp[1]) == VK_SUCCESS, "reuse tail");
+   uint8_t zero[128] = {0};
+   CHECK(!memcmp(dp->cpu + 64, zero, 64) && dp->cpu[63] == 0x37, "clear only reused set");
+   memset(dp->cpu + 64, 0xcc, 64);
+   mali_free_descriptor_sets(&g_dev, h, 2, tmp);
+   CHECK(dp->dirty_end == 128 && !dp->nsets, "free retains dirty prefix");
+   CHECK(mali_reset_descriptor_pool(&g_dev, h) == VK_SUCCESS && !dp->dirty_end &&
+         !memcmp(dp->cpu, zero, 128), "reset clears freed prefix");
+   CHECK(mali_reset_descriptor_pool(&g_dev, h) == VK_SUCCESS && !dp->dirty_end, "empty reset");
+   mali_destroy_descriptor_pool(&g_dev, h, NULL);
+
    /* double free and freeing into the wrong pool must not corrupt the live list or the count */
    VkDescriptorPool q = mk_pool(arch, 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
    VkDescriptorSet qs = VK_NULL_HANDLE;
