@@ -192,6 +192,39 @@ test_large_wls(void)
  * shared level/layer or a whole-attachment rect writes the wrong mip of the resolve image and overwrites pixels outside
  * the render area, which the app expects to keep. */
 static void
+test_buffer_runs(void)
+{
+   VkBufferCopy2 r[4] = {0};
+   for (unsigned i = 0; i < 4; i++) {
+      r[i].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+      r[i].srcOffset = 4092 + i * 16;
+      r[i].dstOffset = 8184 + i * 16;
+      r[i].size = 16;
+   }
+   VkDeviceSize size;
+   CHECK(mali_meta_buffer_run(r, 4, &size) == 4 && size == 64, "copy across pages");
+   r[2].dstOffset += 4;
+   CHECK(mali_meta_buffer_run(r, 4, &size) == 2 && size == 32, "destination gap");
+   r[2].dstOffset -= 4;
+   r[1].srcOffset += 4;
+   CHECK(mali_meta_buffer_run(r, 4, &size) == 1 && size == 16, "source gap");
+   r[1].srcOffset -= 4;
+   r[3].size = 3;
+   CHECK(mali_meta_buffer_run(r, 4, &size) == 3 && size == 48, "odd tail");
+   r[1].pNext = &r[3];
+   CHECK(mali_meta_buffer_run(r, 2, &size) == 1 && size == 16, "region metadata");
+
+   /* The 32-bit descriptor bound includes the bytes before each start. */
+   r[1].pNext = NULL;
+   r[0].size = UINT32_MAX - 3u - 4092 - 16;
+   r[1].srcOffset = r[0].srcOffset + r[0].size;
+   r[1].dstOffset = r[0].dstOffset + r[0].size;
+   CHECK(mali_meta_buffer_run(r, 2, &size) == 2 && size == r[0].size + 16, "exact descriptor limit");
+   r[1].size += 4;
+   CHECK(mali_meta_buffer_run(r, 2, &size) == 1 && size == r[0].size, "descriptor split");
+}
+
+static void
 test_resolve_region(void)
 {
    struct mali_frame f;
@@ -1808,6 +1841,7 @@ int main(int argc, char **argv)
    test_poly_assemble();
    test_store_op();
    test_stencil_store_stride_baseline();
+   test_buffer_runs();
    test_resolve_region();
    test_resolve_view_formats();
    fill_compiled();

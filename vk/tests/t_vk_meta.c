@@ -214,9 +214,11 @@ case_buf(void)
       for (int i = 0; i < 4096; i++) { pa[i] = (uint8_t)(i * 7 + l); pb[i] = 0xEE; }
       VkCommandBuffer cb = begin_cb();
       CHECK(cb, "cb");
-      /* aligned, unaligned-offset, odd-size and overlapping-free regions */
-      VkBufferCopy r[3] = {{0, 0, 1024}, {1027, 2051, 333}, {2000, 3000, 1}};
-      CmdCopyBuffer(cb, a.b, b.b, 3, r);
+      /* The first four pieces must produce the existing single 1 KiB
+       * dispatch in the command-stream golden. Keep the two byte copies. */
+      VkBufferCopy r[] = {{0, 0, 4}, {4, 4, 252}, {256, 256, 256}, {512, 512, 512},
+                          {1027, 2051, 333}, {2000, 3000, 1}};
+      CmdCopyBuffer(cb, a.b, b.b, sizeof r / sizeof r[0], r);
       CHECK(submit_wait(cb), "copy buffer submit");
       if (!g_fake) {
          for (int i = 0; i < 1024; i++) CHECK(pb[i] == (uint8_t)(i * 7 + l), "r0 byte %d = %d", i, pb[i]);

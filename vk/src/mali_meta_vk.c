@@ -230,6 +230,34 @@ bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubreso
 }
 
 /* ---- copies ---- */
+/* Adjacent regions of one CmdCopyBuffer2 can share a descriptor pair
+ * and dispatch. Keep byte copies separate so a tail cannot turn a
+ * large word copy into one atomic read-modify-write per byte. */
+uint32_t
+mali_meta_buffer_run(const VkBufferCopy2 *r, uint32_t count, VkDeviceSize *size)
+{
+   *size = r->size;
+   if (count == 1 || r->pNext || !*size || ((r->srcOffset | r->dstOffset | *size) & 3))
+      return 1;
+
+   /* bind_surf rounds each range up to a word after a 4 KiB rebase.
+    * Even if both regions fit independently the combined range may not. */
+   VkDeviceSize a = r->srcOffset & 4095, b = r->dstOffset & 4095;
+   VkDeviceSize limit = (UINT32_MAX - 3u) - (a > b ? a : b);
+   uint32_t n = 1;
+   while (n < count) {
+      const VkBufferCopy2 *next = &r[n];
+      if (next->pNext || !next->size || (next->size & 3) ||
+          next->srcOffset < r->srcOffset || next->srcOffset - r->srcOffset != *size ||
+          next->dstOffset < r->dstOffset || next->dstOffset - r->dstOffset != *size ||
+          *size > limit || next->size > limit - *size)
+         break;
+      *size += next->size;
+      n++;
+   }
+   return n;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
 {
@@ -238,12 +266,14 @@ mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_buf(cmd, dst);
-   for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
+   for (uint32_t i = 0; i < ci->regionCount && !r;) {
       const VkBufferCopy2 *g = &ci->pRegions[i];
+      VkDeviceSize size;
+      i += mali_meta_buffer_run(g, ci->regionCount - i, &size);
       struct mali_meta_surf s, d;
       buf_surf(&s, src, g->srcOffset);
       buf_surf(&d, dst, g->dstOffset);
-      r = mali_meta_plan_buffer_copy(&l, &d, &s, g->size);
+      r = mali_meta_plan_buffer_copy(&l, &d, &s, size);
    }
    emit(cmd, &l, r, "CmdCopyBuffer2");
 }
