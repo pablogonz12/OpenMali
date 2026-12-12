@@ -143,6 +143,15 @@ int
 mali_meta_plan_const(struct mali_meta_list *l, const struct mali_meta_surf *dst, uint32_t bpt, uint32_t ex, uint32_t ey, uint32_t ez,
                      const uint32_t cst[4])
 {
+   /* Repeat the low texel across a whole word. Only do this when every
+    * used row starts and ends on a word so no padding or neighbour is hit.
+    * A 4-byte element consumes only cst[0] in both the shader and ref_copy. */
+   if ((bpt == 1 || bpt == 2) && ex && ey && ez && ex % (4 / bpt) == 0 &&
+       !(dst->off & 3) && (ey == 1 || !(dst->row & 3)) && (ez == 1 || !(dst->slice & 3))) {
+      uint32_t word = bpt == 1 ? (cst[0] & 0xffu) * 0x01010101u : (cst[0] & 0xffffu) * 0x00010001u;
+      uint32_t repeated[4] = { word, 0, 0, 0 };
+      return plan_rect(l, dst, NULL, 4, ex / (4 / bpt), ey, ez, repeated);
+   }
    return plan_rect(l, dst, NULL, bpt, ex, ey, ez, cst);
 }
 

@@ -214,7 +214,7 @@ static void t_const(void)
       mali_meta_list_free(&l);
       free(b); free(e);
    }
-   /* 1 and 2 bpt (byte path) */
+   /* Narrow constants, including a halfword row eligible for the word path. */
    for (unsigned bpt = 1; bpt <= 2; bpt++) {
       uint8_t *b = mk(256, 4), *e = malloc(256);
       memcpy(e, b, 256);
@@ -225,10 +225,45 @@ static void t_const(void)
       struct mali_meta_surf d = S(b, 256, 2 * bpt, 40, 0);
       CHECK(mali_meta_plan_const(&l, &d, bpt, 6, 3, 1, c) == 0, "const plan small");
       run(&l);
-      CHECK(!memcmp(b, e, 256), "const bpt %u byte path", bpt);
+      CHECK(!memcmp(b, e, 256), "const bpt %u narrow path", bpt);
       mali_meta_list_free(&l);
       free(b); free(e);
    }
+}
+
+static void t_const_words(void)
+{
+   /* Nonzero unused bytes in c[0] must not leak into adjacent texels. */
+   const uint32_t c[4] = {0xef23817b, 0x52, 0x73, 0x91};
+   const size_t n = 8192;
+   uint8_t *b = mk(n, 99), *e = malloc(n);
+   for (unsigned bs = 1; bs <= 2; bs++) {
+      for (unsigned i = 0; i < 6; i++) {
+         unsigned w = i == 1 ? 67 : 68, h = i == 5 ? 1 : 3, z = i == 5 ? 1 : 2;
+         struct mali_meta_surf d = S(b, n, 4100 + (i == 2 ? bs : 0),
+                                     144 + (i == 3 || i == 5 ? bs : 0), 480 + (i == 4 || i == 5 ? bs : 0));
+         memset(b, 0xa5, n);
+         memcpy(e, b, n);
+         for (unsigned k = 0; k < z; k++)
+            for (unsigned y = 0; y < h; y++)
+               for (unsigned j = 0; j < w * bs; j++)
+                  e[d.off + k * d.slice + y * d.row + j] = (uint8_t)(c[0] >> (8 * (j % bs)));
+         struct mali_meta_list l = { 0 };
+         CHECK(!mali_meta_plan_const(&l, &d, bs, w, h, z, c) && l.n == 1, "const plan %u/%u", bs, i);
+         if (l.n == 1) {
+            const uint32_t *p = l.j[0].push;
+            bool word = i == 0 || i == 5;
+            CHECK(p[10] == (word ? 3u : 2u) && p[9] == (word ? 4u : bs) && p[6] * p[9] == w * bs,
+                  "const path %u/%u", bs, i);
+            if (word)
+               CHECK(p[12] == (bs == 1 ? 0x7b7b7b7bu : 0x817b817bu), "const pattern %u/%u", bs, i);
+            run(&l);
+            CHECK(!memcmp(b, e, n), "const bytes %u/%u", bs, i);
+         }
+         mali_meta_list_free(&l);
+      }
+   }
+   free(b); free(e);
 }
 
 static void mkblit(struct mali_meta_blit *bl, uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst, uint32_t dw, uint32_t dh, unsigned n, bool f32)
@@ -387,6 +422,7 @@ int main(int argc, char **argv)
    t_narrow_rect();
    t_image_copy();
    t_const();
+   t_const_words();
    t_blit();
    t_qcopy();
    CHECK(mali_meta_ref_oob == 0, "reference ran %d out-of-bounds / short-grid accesses", mali_meta_ref_oob);
