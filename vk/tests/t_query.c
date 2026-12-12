@@ -2,6 +2,8 @@
 /* M13 offline test: ops frame CS words (timestamp, availability, event set/reset/wait, flush) + ring dump for decode_stream.py's static
  * rules (async FLUSH_CACHE2/STORE_STATE need WAIT slot 0 before RUN_*). Usage: t_query <out.jsonl> */
 #include <stdio.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../src/mali_event.h"
@@ -12,8 +14,50 @@ static int g_fail;
 
 static unsigned count(const uint64_t *c, unsigned n, unsigned op) { unsigned k = 0; for (unsigned i = 0; i < n; i++) k += OPC(c[i]) == op; return k; }
 
+static void
+test_batches(unsigned arch)
+{
+   enum { N = 1024 };
+   struct mali_op ops[N];
+   int pending = 0;
+   struct mali_env env = { .arch = arch, .sync_va = 0x7f0000009000ull, .light_pending = &pending };
+   uint64_t *cs;
+   unsigned n;
+   /* Include the maximum-size op and every previous growth threshold. */
+   for (unsigned i = 0; i < N; i++) {
+      uint64_t va = 0x7f0000100000ull + 16 * i;
+      ops[i] = (struct mali_op){ MALI_OP_TIMESTAMP, va + 8, va, 0 };
+   }
+   for (unsigned forced = 0; forced < 2; forced++) {
+      if (forced)
+         setenv("MALI_OPS_FLUSH", "1", 1);
+      else
+         unsetenv("MALI_OPS_FLUSH");
+      for (unsigned k = 0; k <= N; k = k ? 2 * k : 1) {
+         int ret = mali_ops_build(&env, ops, k, &cs, &n);
+         CHECK(!ret && n == 4 + 6 * k + 3 * forced, "timestamp length %u (k=%u)", n, k);
+         CHECK(count(cs, n, 40) == k && count(cs, n, 38) == k && count(cs, n, 36) == forced, "timestamp batch");
+         CHECK(mali_ops_take_light(&pending) == !forced, "flush policy");
+         free(cs);
+      }
+   }
+   unsetenv("MALI_OPS_FLUSH");
+   for (unsigned i = 0; i < N; i++) {
+      ops[i].kind = i % 4;
+      if (i % 8 == 1)
+         ops[i].va2 = 0;
+   }
+   CHECK(mali_ops_build(&env, ops, N, &cs, &n) == 0 && n == 7 + 3 * (N + N / 8), "mixed length %u", n);
+   CHECK(count(cs, n, 36) == N / 4 + 1 && count(cs, n, 38) == N / 4 + N / 8 && !pending, "mixed flush/availability");
+   free(cs);
+   CHECK(mali_ops_build(&env, NULL, UINT_MAX, &cs, &n) == -ENOMEM && !cs && !n && !pending, "oversized batch");
+}
+
 int main(int argc, char **argv)
 {
+   test_batches(10);
+   test_batches(11);
+   test_batches(13);
    FILE *jf = argc > 1 ? fopen(argv[1], "w") : NULL;
    for (unsigned arch = 11; arch <= 13; arch += 2) {
       struct mali_env env = { .arch = arch, .sync_va = 0x7f0000009000ull };

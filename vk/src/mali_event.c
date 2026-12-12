@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* M13 ops frame CS builder, see mali_event.h. Encodings from genxml/v10.xml (STORE_STATE 40, SYNC_WAIT32 39, SYNC_SET32 38). */
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -16,20 +17,10 @@ struct regs { unsigned flush_id, addr, val, zero; };
 static const struct regs R11 = { 72, 68, 70, 74 };   /* flush_id / sync_addr / sync_val / (heap-copy regs, unused here) */
 static const struct regs R13 = { 80, 84, 86, 82 };
 
-struct b { uint64_t *v; unsigned n, cap; int err; };
-static void
+struct b { uint64_t *v; unsigned n; };
+static inline void
 E(struct b *b, uint64_t i)
 {
-   if (b->n == b->cap) {
-      unsigned nc = b->cap ? b->cap * 2 : 64;
-      uint64_t *nv = realloc(b->v, nc * sizeof *nv);
-      if (!nv) {
-         b->err = -ENOMEM;
-         return;
-      }
-      b->v = nv;
-      b->cap = nc;
-   }
    b->v[b->n++] = i;
 }
 
@@ -52,11 +43,35 @@ mali_ops_take_light(int *pending)
 int
 mali_ops_build(const struct mali_env *env, const struct mali_op *ops, unsigned nops, uint64_t **out, unsigned *nout)
 {
-   struct b b = { 0 };
    *out = NULL;
    *nout = 0;
    if (env->arch != 10 && env->arch != 11 && env->arch != 13)
       return -EINVAL;
+   /* Size the stream during the light-frame scan. NOP + SYNC_ADD64 sequence
+    * take four words. Each op, optional timestamp availability and tail
+    * flush take three each. Check both the instruction count and byte size. */
+   if (nops > (UINT_MAX - 4u) / 3u)
+      return -ENOMEM;
+   uint64_t words = 4ull + 3ull * nops;
+   bool light = true;
+   for (unsigned i = 0; i < nops; i++) {
+      if (ops[i].kind == MALI_OP_TIMESTAMP) {
+         if (ops[i].va2)
+            words += 3;
+      } else if (ops[i].kind != MALI_OP_AVAIL) {
+         light = false;
+      }
+   }
+   /* A timestamp/availability-only frame can rely on the submit tail's head flush. */
+   light = light && !getenv("MALI_OPS_FLUSH");
+   if (!light)
+      words += 3;
+   if (words > UINT_MAX || words > SIZE_MAX / sizeof(uint64_t))
+      return -ENOMEM;
+   struct b b = { .v = malloc((size_t)words * sizeof(uint64_t)) };
+   if (!b.v)
+      return -ENOMEM;
+
    const struct regs *R = env->arch == 13 ? &R13 : &R11;
    E(&b, kb_cs_nop());
    for (unsigned i = 0; i < nops; i++) {
@@ -88,12 +103,6 @@ mali_ops_build(const struct mali_env *env, const struct mali_op *ops, unsigned n
          break;
       }
    }
-   /* Frames that only store timestamps / availability words need no cache maintenance: nothing was read or written through the
-    * caches except those words, which the clean flush at the head of the queue-submit tail (kbase_submit_signal) makes visible. */
-   bool light = !getenv("MALI_OPS_FLUSH");
-   for (unsigned i = 0; i < nops; i++)
-      if (ops[i].kind != MALI_OP_TIMESTAMP && ops[i].kind != MALI_OP_AVAIL)
-         light = false;
    if (!light)
       flush(&b, R);
    else if (env->light_pending)
@@ -101,10 +110,6 @@ mali_ops_build(const struct mali_env *env, const struct mali_op *ops, unsigned n
    E(&b, kb_cs_move48(R->addr, env->sync_va));
    E(&b, kb_cs_move48(R->val, 1));
    E(&b, kb_cs_sync_add64(R->addr, R->val, KB_CS_SCOPE_SYSTEM));
-   if (b.err) {
-      free(b.v);
-      return b.err;
-   }
    *out = b.v;
    *nout = b.n;
    return 0;
