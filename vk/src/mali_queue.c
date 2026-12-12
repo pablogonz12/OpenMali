@@ -862,9 +862,14 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       }
    }
    double p1 = profile ? prof_now() : 0;
-   if (submit->command_buffer_count && be->host_sync)
+   /* Signal-only submissions have no host synchronization or command
+    * build. Reuse the boundary for stages that did not run. */
+   double ph = p1;
+   if (submit->command_buffer_count && be->host_sync) {
       be->host_sync(dev->kdev);
-   double ph = profile ? prof_now() : 0;
+      if (profile)
+         ph = prof_now();
+   }
    struct mali_cmd_profile build_prof;
    if (profile) {
       /* Includes the pixel histogram. The disabled path never reads it. */
@@ -885,7 +890,7 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          return vk_error(vq, cr);
    }
 
-   double p2 = profile ? prof_now() : 0;
+   double p2 = profile && submit->command_buffer_count ? prof_now() : ph;
    if (profile)
       mali_cmd_profile = NULL;
    int fd = -1;
