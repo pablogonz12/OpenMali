@@ -13,6 +13,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "t_select.h"
+
 #include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
@@ -105,7 +107,8 @@ static struct st_state g_st2;  /* second pipeline (s->pipe2) for the LOAD pass: 
  * an index buffer of its own before the share_idx draws (the point of that case is the exact index-buffer register sequence). */
 enum { MODE_TRI, MODE_IDX16, MODE_IDX32, MODE_CLEARATT, MODE_CLEARQUAD, MODE_SCISSOR, MODE_VPORT, MODE_MVP, MODE_SHAREIDX, MODE_PUSHFS, MODE_TEX, MODE_UBO, MODE_DESCUPD, MODE_MDI, MODE_SETS8, MODE_INDGPU };
 
-#define CASE_ON(n) ((!g_only || !strcmp(g_only, n)) && !case_skipped(n))
+static int only_matched;
+#define CASE_ON(n) (!case_skipped(n) && t_select_case(g_only, (n), &only_matched))
 /* MALI_SKIP_CASES="a,b": cases to leave out (farm --env route: lets one failing case be isolated without a phone shell) */
 static int
 case_skipped(const char *n)
@@ -1645,15 +1648,14 @@ alloc_bytes(void)
 
 /* ---- many draws in ONE frame (10k-50k): arena / CS / heap growth must not run out (was DEVICE_LOST above ~7k draws) ---- */
 static int
-test_many(void)
+test_many(int selected, int nrep)
 {
    int counts[] = {3000, 10000, 50000};
-   if (getenv("MALI_MANY_COUNTS")) {   /* e.g. "3000": only the 3k frame (host profiling) */
+   if (selected) {
       memset(counts, 0, sizeof counts);
-      counts[0] = atoi(getenv("MALI_MANY_COUNTS"));
+      counts[0] = selected;
    }
    alloc_stats_start();
-   const int nrep = getenv("MALI_MANY_REPS") ? atoi(getenv("MALI_MANY_REPS")) : 3;
    /* MALI_MANY_DYN=0: plain push-constant triangles; default: dynamic-UBO offset + DrawIndexed per draw (the bench2 triangle shape) */
    g_dyn = !getenv("MALI_MANY_DYN") || atoi(getenv("MALI_MANY_DYN"));
    struct scene s = {.mode = g_dyn ? MODE_UBO : MODE_TRI};
@@ -1661,8 +1663,17 @@ test_many(void)
    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    CHECK(CreateFence(dev, &fi, NULL, &f) == VK_SUCCESS, "fence");
    if (!scene_create(&s, 0)) return 0;
-   float (*rot)[4] = malloc(50000 * sizeof *rot);
-   for (int i = 0; i < 50000; i++) memcpy(rot[i], ID, sizeof rot[i]);
+   /* Match the requested run, including single-size profiling runs. */
+   const int capacity = selected ? selected : counts[sizeof counts / sizeof *counts - 1];
+   float (*rot)[4] = calloc((size_t)capacity, sizeof *rot);
+   if (!rot) {
+      g_dyn = 0;
+      scene_destroy(&s);
+      DestroyFence(dev, f, NULL);
+      fprintf(stderr, "cannot allocate rotations for %d draws\n", capacity);
+      return 0;
+   }
+   for (int i = 0; i < capacity; i++) memcpy(rot[i], ID, sizeof rot[i]);
    int ok = 1;
    for (unsigned c = 0; ok && c < sizeof counts / sizeof *counts && counts[c]; c++) {
       g_t_rec = g_t_sub = 0;
@@ -3175,6 +3186,16 @@ fx_run(const struct fxcase *c, uint8_t px[4], uint32_t *cov)
 }
 
 static int
+select_fx(void)
+{
+   if (CASE_ON("fx")) return 1;
+   if (!g_only || strncmp(g_only, "fx_", 3)) return 0;
+   for (unsigned i = 0; i < sizeof g_fxcases / sizeof *g_fxcases; i++)
+      if (CASE_ON(g_fxcases[i].name)) return 1;
+   return 0;
+}
+
+static int
 test_fx(void)
 {
    int ok = 1;
@@ -3768,7 +3789,10 @@ main(int argc, char **argv)
    const char *icd = NULL;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
-      else if (!strcmp(argv[i], "--loop") && i + 1 < argc) g_loop = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--loop") && i + 1 < argc) {
+         g_loop = t_positive_count(argv[++i]);
+         if (!g_loop) { fprintf(stderr, "--loop requires a positive decimal count\n"); return 2; }
+      }
       else if (!strcmp(argv[i], "--loop-reset")) g_reset = 1;
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
       else if (!strcmp(argv[i], "--spv-dir") && i + 1 < argc) g_spv = argv[++i];
@@ -3777,6 +3801,17 @@ main(int argc, char **argv)
       else { fprintf(stderr, "usage: t_vk_draw --direct icd.so [--loop N] [--loop-reset] [--only case] [--gs geom.spv] [--topo list|strip]\n"); return 2; }
    }
    if (!icd) { fprintf(stderr, "--direct required\n"); return 2; }
+   int many_count = 0, many_reps = 3;
+   if (g_only && !strcmp(g_only, "many_draws")) {
+      const char *count = getenv("MALI_MANY_COUNTS"), *reps = getenv("MALI_MANY_REPS");
+      if (count) many_count = t_positive_count(count);
+      if (reps) many_reps = t_positive_count(reps);
+      if ((count && !many_count) || !many_reps) {
+         fprintf(stderr, "%s requires a positive decimal count\n",
+                 count && !many_count ? "MALI_MANY_COUNTS" : "MALI_MANY_REPS");
+         return 2;
+      }
+   }
    const char *be = getenv("MALI_BACKEND");
    g_fake = be && !strcmp(be, "fake");
 
@@ -3980,13 +4015,13 @@ main(int argc, char **argv)
    if (ok && CASE_ON("clearatt")) ok &= test_mode("clearatt", MODE_CLEARATT, 0, 0);
    if (ok && CASE_ON("clearquad")) ok &= test_mode("clearquad", MODE_CLEARQUAD, 0, 0);
    if (ok && CASE_ON("clearquad_zs")) { g_clearzs = 1; ok &= test_mode("clearquad_zs", MODE_CLEARQUAD, 0, 0); g_clearzs = 0; }
-   if (ok && (CASE_ON("fx") || (g_only && !strncmp(g_only, "fx_", 3)))) ok &= test_fx();
+   if (ok && select_fx()) ok &= test_fx();
    if (ok && CASE_ON("msaa_resolve4")) ok &= test_msaa("msaa_resolve4", 1);
    if (ok && CASE_ON("msaa_sample_shading")) ok &= test_msaa("msaa_sample_shading", 2);
    if (ok && g_only && CASE_ON("dxvk_frame")) ok &= test_dxvk_frame();   /* explicit only: timing bench */
    if (ok && g_only && CASE_ON("gs_passthrough")) ok &= test_gs_passthrough();
    if (ok && g_only && CASE_ON("gs_reject")) ok &= test_gs_reject();
-   if (ok && g_only && CASE_ON("many_draws")) ok &= test_many();   /* explicit only: 50k-draw frames are too big for the golden dumps */
+   if (ok && g_only && CASE_ON("many_draws")) ok &= test_many(many_count, many_reps);   /* explicit only: 50k-draw frames are too big for the golden dumps */
    if (ok && CASE_ON("share")) ok &= test_share();
    if (ok && CASE_ON("share")) ok &= test_share_dyn();
    if (ok && CASE_ON("share")) ok &= test_share_inst();
@@ -4016,6 +4051,11 @@ main(int argc, char **argv)
    DestroyDevice(dev, NULL);
    DestroyInstance(inst, NULL);
    dlclose(lib);
+   if (g_only && !only_matched) {
+      fprintf(stderr, "unknown or excluded --only draw case: %s\n", g_only);
+      puts("{\"pass\":false}");
+      return 2;
+   }
    printf("{\"pass\":%s}\n", (ok && !g_fail) ? "true" : "false");
    return (ok && !g_fail) ? 0 : 1;
 }

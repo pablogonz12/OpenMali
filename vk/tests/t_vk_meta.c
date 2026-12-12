@@ -12,6 +12,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "t_select.h"
+
 #include "t_etc2_ref.h"
 
 #include <dlfcn.h>
@@ -29,7 +31,8 @@ static int g_fail, g_fake, g_loop = 1, g_ms4 = 1;   /* g_ms4: 4x colour samples 
 static const char *g_only;
 
 
-#define CASE_ON(n) (!g_only || !strcmp(g_only, n))
+static int only_matched;
+#define CASE_ON(n) t_select_case(g_only, (n), &only_matched)
 #define CHECK(c, ...)                                                                              \
    do {                                                                                            \
       if (!(c)) {                                                                                  \
@@ -1110,7 +1113,10 @@ main(int argc, char **argv)
    const char *icd = NULL;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
-      else if (!strcmp(argv[i], "--loop") && i + 1 < argc) g_loop = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--loop") && i + 1 < argc) {
+         g_loop = t_positive_count(argv[++i]);
+         if (!g_loop) { fprintf(stderr, "--loop requires a positive decimal count\n"); return 2; }
+      }
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
       else { fprintf(stderr, "usage: t_vk_meta --direct icd.so [--loop N] [--only case]\n"); return 2; }
    }
@@ -1198,6 +1204,11 @@ main(int argc, char **argv)
    DestroyDevice(dev, NULL);
    DestroyInstance(inst, NULL);
    dlclose(lib);
+   if (g_only && !only_matched) {
+      fprintf(stderr, "unknown or excluded --only meta case: %s\n", g_only);
+      puts("{\"pass\":false}");
+      return 2;
+   }
    printf("{\"pass\":%s}\n", (ok && !g_fail) ? "true" : "false");
    return (ok && !g_fail) ? 0 : 1;
 }

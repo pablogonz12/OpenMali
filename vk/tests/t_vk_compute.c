@@ -13,6 +13,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "t_select.h"
+
 #include <dlfcn.h>
 #include <pthread.h>
 #include <math.h>
@@ -34,10 +36,7 @@ static int only_matched;
 static int
 case_on(const char *name)
 {
-   if (!g_only) return 1;
-   if (strcmp(g_only, name)) return 0;
-   only_matched = 1;
-   return 1;
+   return t_select_case(g_only, name, &only_matched);
 }
 #define CHECK(c, ...)                                                                              \
    do {                                                                                            \
@@ -451,8 +450,14 @@ main(int argc, char **argv)
    const char *icd = NULL;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
-      else if (!strcmp(argv[i], "--loop") && i + 1 < argc) g_loop = atoi(argv[++i]);
-      else if (!strcmp(argv[i], "--groups") && i + 1 < argc) g_groups = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--loop") && i + 1 < argc) {
+         g_loop = t_positive_count(argv[++i]);
+         if (!g_loop) { fprintf(stderr, "--loop requires a positive decimal count\n"); return 2; }
+      }
+      else if (!strcmp(argv[i], "--groups") && i + 1 < argc) {
+         g_groups = t_positive_count(argv[++i]);
+         if (!g_groups) { fprintf(stderr, "--groups requires a positive decimal count\n"); return 2; }
+      }
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
       else if (!strcmp(argv[i], "--spv-dir") && i + 1 < argc) g_spv = argv[++i];
       else { fprintf(stderr, "usage: t_vk_compute --direct icd.so [--loop N] [--only case] [--spv-dir d]\n"); return 2; }
