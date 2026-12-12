@@ -2,7 +2,7 @@
 /* M12/M13 test: meta copies/blits/clears/resolve, events, timestamps through the ICD. Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_compute --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts]
+ *   t_vk_compute --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|blit_word|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -351,6 +351,61 @@ case_blit(void)
    return 1;
 }
 
+/* Odd row length, distinct channel bytes, a mirrored source and a one-pixel
+ * guard on all four sides. The BGRA destination must receive every lane once. */
+static int
+case_blit_word(void)
+{
+   enum { w = 19, h = 13, bytes = w * h * 4 };
+   const VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   struct img a = {0}, b = {0};
+   struct buf up = {0}, down = {0};
+   TRY(mkbuf(&up, 2 * bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+   TRY(mkbuf(&down, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+   TRY(mkimg(&a, VK_FORMAT_R8G8B8A8_UNORM, w, h, u, VK_SAMPLE_COUNT_1_BIT));
+   TRY(mkimg(&b, VK_FORMAT_B8G8R8A8_UNORM, w, h, u, VK_SAMPLE_COUNT_1_BIT));
+   VkImageSubresourceLayers sl = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+   for (int l = 0; l < g_loop; l++) {
+      uint8_t *src = up.p, *dst = down.p;
+      for (unsigned i = 0; i < bytes; i++)
+         src[i] = (uint8_t)(i * 73u + (unsigned)l);
+      memset(src + bytes, 0xa5, bytes);
+      memset(dst, 0xee, bytes);
+      VkCommandBuffer cb = begin_cb();
+      CHECK(cb, "blit_word command buffer");
+      VkBufferImageCopy copy = {.imageSubresource = sl, .imageExtent = {w, h, 1}};
+      const VkImageLayout write = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      layout_tr(cb, a.i, VK_IMAGE_LAYOUT_UNDEFINED, write, VK_IMAGE_ASPECT_COLOR_BIT);
+      layout_tr(cb, b.i, VK_IMAGE_LAYOUT_UNDEFINED, write, VK_IMAGE_ASPECT_COLOR_BIT);
+      CmdCopyBufferToImage(cb, up.b, a.i, write, 1, &copy);
+      copy.bufferOffset = bytes;
+      CmdCopyBufferToImage(cb, up.b, b.i, write, 1, &copy);
+      layout_tr(cb, a.i, write, read, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier_all(cb);
+      VkImageBlit bl = {.srcSubresource = sl, .srcOffsets = {{w - 1, 1, 0}, {1, h - 1, 1}},
+                        .dstSubresource = sl, .dstOffsets = {{1, 1, 0}, {w - 1, h - 1, 1}}};
+      CmdBlitImage(cb, a.i, read, b.i, write, 1, &bl, VK_FILTER_NEAREST);
+      layout_tr(cb, b.i, write, read, VK_IMAGE_ASPECT_COLOR_BIT);
+      copy.bufferOffset = 0;
+      CmdCopyImageToBuffer(cb, b.i, read, down.b, 1, &copy);
+      CHECK(submit_wait(cb), "blit_word submit");
+      if (g_fake)
+         continue;
+      for (unsigned y = 0; y < h; y++) {
+         for (unsigned x = 0; x < w; x++) {
+            const uint8_t *p = src + 4 * (y * w + w - 1 - x);
+            uint8_t want[4] = {p[2], p[1], p[0], p[3]};
+            if (!x || x == w - 1 || !y || y == h - 1)
+               memset(want, 0xa5, sizeof want);
+            CHECK(!memcmp(dst + 4 * (y * w + x), want, sizeof want), "blit_word pixel %u,%u", x, y);
+         }
+      }
+   }
+   rmimg(&a); rmimg(&b); rmbuf(&up); rmbuf(&down);
+   report("blit_word", g_fake ? "results: fake backend" : NULL);
+   return 1;
+}
+
 /* RGBA8 -> E5B9G9R9 blit (the shared-exponent format as a blit destination, dEQP all_formats *.e5b9g9r9_ufloat_pack32 cases).
  * Decoded per Mesa's rgb9e5_to_float3: v = mantissa * 2^(exp - 15 - 9); expected is src/255 within 2 ulps of the largest channel. */
 static int
@@ -373,6 +428,14 @@ case_blit_e5(void)
             uint8_t *t = ps + (y * w + x) * 4;
             t[0] = x * 16 + 7; t[1] = y * 16 + 3; t[2] = (x ^ y) * 9; t[3] = 255;
          }
+      /* Zero plus the seven combinations of unit primaries. These
+       * inputs have an exact shared-exponent encoding, including alpha
+       * being ignored, so check the entire packed word on readback. */
+      for (uint32_t i = 0; i < 8; i++) {
+         for (uint32_t c = 0; c < 3; c++)
+            ps[4 * i + c] = (i & (1u << c)) ? 255 : 0;
+         ps[4 * i + 3] = (uint8_t)(i * 13);
+      }
       memset(pd, 0xEE, w * h * 4);
       VkCommandBuffer cb = begin_cb();
       CHECK(cb, "cb");
@@ -391,6 +454,12 @@ case_blit_e5(void)
       if (!g_fake)
          for (uint32_t i = 0; i < w * h; i++) {
             uint32_t v = pd[i];
+            if (i < 8) {
+               uint32_t exact = i ? 16u << 27 : 0;
+               for (uint32_t c = 0; c < 3; c++)
+                  if (i & (1u << c)) exact |= 256u << (9 * c);
+               CHECK(v == exact, "e5 exact texel %u: %08x want %08x", i, v, exact);
+            }
             int e = (int)(v >> 27);
             float sc = ldexpf(1.0f, e - 15 - 9);
             float got[3] = { (v & 511) * sc, ((v >> 9) & 511) * sc, ((v >> 18) & 511) * sc };
@@ -1170,6 +1239,7 @@ main(int argc, char **argv)
    if (ok && CASE_ON("img")) ok &= case_img(0);
    if (ok && CASE_ON("copyimg")) ok &= case_img(1);
    if (ok && CASE_ON("blit")) ok &= case_blit();
+   if (ok && g_only && CASE_ON("blit_word")) ok &= case_blit_word();
    if (ok && CASE_ON("blit_e5")) ok &= case_blit_e5();
    if (ok && CASE_ON("copybc")) ok &= case_copybc();
    if (ok && CASE_ON("etc2blit")) ok &= case_etc2blit();

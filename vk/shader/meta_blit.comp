@@ -58,17 +58,24 @@ uint cSize(uint w) { return (w >> 8) & 63u; }
 uint cType(uint w) { return (w >> 16) & 7u; }
 uint lowmask(uint size) { return size >= 32u ? 0xffffffffu : ((1u << size) - 1u); }
 
+// Keep the full word index. A 32-bit bit address wraps at 512 MiB.
+// Convert only the low two byte bits and the intra-pixel offset to bits.
+uvec2 bitAddress(uint baseb, uint off) {
+   uint local = (baseb & 3u) * 8u + off;
+   return uvec2((baseb >> 2) + (local >> 5), local & 31u);
+}
+
 uint rdbits(uint baseb, uint off, uint size) {
-   uint bp = baseb * 8u + off;
-   uint w = bp >> 5, sh = bp & 31u;
+   uvec2 pos = bitAddress(baseb, off);
+   uint w = pos.x, sh = pos.y;
    uint v = src.d[w] >> sh;
    if (sh != 0u && sh + size > 32u) v |= src.d[w + 1u] << (32u - sh);
    return v & lowmask(size);
 }
 
 void wrbits(uint baseb, uint off, uint size, uint val) {
-   uint bp = baseb * 8u + off;
-   uint w = bp >> 5, sh = bp & 31u;
+   uvec2 pos = bitAddress(baseb, off);
+   uint w = pos.x, sh = pos.y;
    uint m = lowmask(size);
    val &= m;
    if (size == 32u && sh == 0u) { dst.d[w] = val; return; }
@@ -202,16 +209,15 @@ void gmain(uint ox, uint oy_) {
          v = mix(v, mix(a, b, ay), wz);
       }
    }
-   uint e5 = 0u;
-   bool e5done = false;
+   // RGB9E5 has one shared exponent and three mantissas in a single
+   // word. wrbits also handles a split word on unaligned rows.
+   if (cType(p.dch0) == 7u) {
+      wrbits(o, 0u, 32u, rgb9e5_enc(v.rgb));
+      return;
+   }
    for (uint c = 0u; c < 4u; c++) {
       uint dw = dch(c), t = cType(dw), sz = cSize(dw);
       if (t == 0u) continue;
-      if (t == 7u) {
-         if (!e5done) { e5 = rgb9e5_enc(v.rgb); e5done = true; wrbits(o, 27u, 5u, e5 >> 27); }
-         wrbits(o, cOff(dw), sz, e5 >> cOff(dw));
-         continue;
-      }
       float f = v[c];
       if (c < 3u && (p.gfmt & (1u << 21)) != 0u) f = l2s(clamp(f, 0.0, 1.0));
       uint r;
@@ -262,6 +268,13 @@ void main() {
    uint n = ncomp();
    uint bpp = isf() ? 4u * n : n;
    uint o = p.dst_off + uint(oy) * p.dst_row + uint(ox) * bpp;
+   // An aligned four-byte pixel owns this whole word. Keep the existing
+   // rounding and channel order. All shared words still use put8.
+   if (!isf() && n == 4u && (o & 3u) == 0u) {
+      uvec4 q = uvec4(clamp(v, 0.0, 1.0) * 255.0 + 0.5);
+      dst.d[o >> 2] = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
+      return;
+   }
    for (uint c = 0u; c < n; c++) {
       if (isf()) dst.d[(o >> 2) + c] = floatBitsToUint(v[c]);
       else put8(o + c, uint(clamp(v[c], 0.0, 1.0) * 255.0 + 0.5));
