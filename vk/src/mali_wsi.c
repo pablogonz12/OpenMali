@@ -426,40 +426,58 @@ mali_wsi_get_present_modes(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface
 {
    VK_FROM_HANDLE(vk_physical_device, vk_pdev, physicalDevice);
    struct mali_physical_device *pdev = container_of(vk_pdev, struct mali_physical_device, vk);
-   struct wsi_interface *iface = pdev->wsi.wsi[((VkIcdSurfaceBase *)(uintptr_t)surface)->platform];
-
+   VkIcdSurfaceBase *base = (VkIcdSurfaceBase *)(uintptr_t)surface;
+   struct wsi_interface *iface = pdev->wsi.wsi[base->platform];
    if (!iface)
       return VK_ERROR_SURFACE_LOST_KHR;
-   /* before the list is built: IMMEDIATE goes with the software path */
+
    const bool sw_now = mali_wsi_x11_maybe_sw_surface(pdev, surface);
-   const struct mali_wsi_mode saved = mali_wsi_sw_enter(pdev, (VkIcdSurfaceBase *)(uintptr_t)surface, sw_now);
-   if (!modes) {
-      VkResult r = iface->get_present_modes((VkIcdSurfaceBase *)(uintptr_t)surface, pdev->vk.wsi_device, count, NULL);
+   const struct mali_wsi_mode saved = mali_wsi_sw_enter(pdev, base, sw_now);
+   struct wsi_device *wsi = pdev->vk.wsi_device;
+   /* The selected connection can use SHM even on a dma-buf device.
+    * Only software X11 supplements Mesa's list. */
+   const bool x11 = base->platform == VK_ICD_WSI_PLATFORM_XCB || base->platform == VK_ICD_WSI_PLATFORM_XLIB;
+   if (!x11 || !wsi->sw) {
+      VkResult r = iface->get_present_modes(base, wsi, count, modes);
       mali_wsi_sw_leave(pdev, saved);
-      if (r == VK_SUCCESS && pdev->wsi.sw && *count < UINT32_MAX)
-         (*count)++;   /* upper bound: the enumeration below decides whether IMMEDIATE is really missing */
       return r;
    }
-   /* Enumerate, then return the list unchanged except for IMMEDIATE appended on the software path. */
-   VkPresentModeKHR all[8];
-   uint32_t n = 8;
-   VkResult r = iface->get_present_modes((VkIcdSurfaceBase *)(uintptr_t)surface, pdev->vk.wsi_device, &n, all);
+
+   /* Count and fill must agree even if Mesa already offers IMMEDIATE.
+    * A fill can use the caller's storage directly. If Mesa truncates
+    * its own list, the combined list is necessarily incomplete too. */
+   VkPresentModeKHR local[8];
+   VkPresentModeKHR *list = modes ? modes : local;
+   const uint32_t capacity = modes ? *count : 0;
+   uint32_t n = modes ? capacity : sizeof(local) / sizeof(local[0]);
+   VkResult r = iface->get_present_modes(base, wsi, &n, list);
+   if (!modes && r == VK_INCOMPLETE) {
+      /* Future WSI lists larger than the current set of Vulkan modes. */
+      r = iface->get_present_modes(base, wsi, &n, NULL);
+      if (r == VK_SUCCESS) {
+         list = calloc(n, sizeof *list);
+         r = list ? iface->get_present_modes(base, wsi, &n, list) : VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+   }
    mali_wsi_sw_leave(pdev, saved);
-   if (r != VK_SUCCESS && r != VK_INCOMPLETE)
-      return r;
-   const bool x11 = ((VkIcdSurfaceBase *)(uintptr_t)surface)->platform == VK_ICD_WSI_PLATFORM_XCB ||
-                    ((VkIcdSurfaceBase *)(uintptr_t)surface)->platform == VK_ICD_WSI_PLATFORM_XLIB;
-   if (pdev->wsi.sw && x11) {   /* X11 only: Wayland's driver (wsi_common_wayland) has its own list */
+   if (r == VK_SUCCESS) {
       bool has = false;
       for (uint32_t i = 0; i < n; i++)
-         has |= all[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
-      if (!has && n < 8)
-         all[n++] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+         has |= list[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
+      if (!has) {
+         if (!modes)
+            n++;
+         else if (n < capacity)
+            modes[n++] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+         else
+            r = VK_INCOMPLETE;
+      }
    }
-   const uint32_t out = MIN2(*count, n);
-   memcpy(modes, all, out * sizeof(*modes));
-   *count = out;
-   return out < n ? VK_INCOMPLETE : VK_SUCCESS;
+   if (!modes && list != local)
+      free(list);
+   if (r == VK_SUCCESS || (modes && r == VK_INCOMPLETE))
+      *count = n;
+   return r;
 }
 
 /* Mesa's wsi_device->sw is device-wide, but the no-DRI3 fallback is an X11 decision (see the long note in
