@@ -83,16 +83,24 @@ plan_rect(struct mali_meta_list *l, const struct mali_meta_surf *dst, const stru
    int r = bind_surf(dst, dend, &doff, &db);
    if (r)
       return r;
-   bool word = !(doff & 3) && !(bpt & 3) && (ey == 1 || !(dst->row & 3)) && (ez == 1 || !(dst->slice & 3));
+   bool aligned = !(doff & 3) && (ey == 1 || !(dst->row & 3)) && (ez == 1 || !(dst->slice & 3));
    if (!cst) {
       uint64_t send = src->off + (uint64_t)(ez - 1) * src->slice + (uint64_t)(ey - 1) * src->row + (uint64_t)ex * bpt;
       r = bind_surf(src, send, &soff, &sb);
       if (r)
          return r;
-      word = word && !(soff & 3) && (ey == 1 || !(src->row & 3)) && (ez == 1 || !(src->slice & 3));
+      aligned = aligned && !(soff & 3) && (ey == 1 || !(src->row & 3)) && (ez == 1 || !(src->slice & 3));
+      /* Group adjacent narrow texels only when each used row starts and ends on a word.
+       * Keep the original byte spans, pitches and rebase. No word can touch padding.
+       * Constants still need their per-texel pattern and must keep the original bpt. */
+      if (aligned && (bpt == 1 || bpt == 2) && ex % (4 / bpt) == 0) {
+         ex /= 4 / bpt;
+         bpt = 4;
+      }
    } else {
       sb = db;   /* unused second binding of a constant fill: any valid memory */
    }
+   bool word = aligned && !(bpt & 3);
    struct mali_meta_job *j = list_add(l, MALI_META_COPY);
    if (!j)
       return -ENOMEM;
