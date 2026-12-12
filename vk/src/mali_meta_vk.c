@@ -505,6 +505,27 @@ blit_one(struct mali_meta_list *l, const struct mali_image *si, const struct mal
    if (b.clamp[2] <= b.clamp[0] || b.clamp[3] <= b.clamp[1])
       return 0;
 
+   /* Ordinary same-format nearest blits with only an XY translation preserve every byte.
+    * A pitched copy can cover all array layers in one job. Leave view reinterpretation,
+    * decoded shadows, filtering, mirrors, clipping and 3D slice selection to the blit path. */
+   if (!resolve_mode && filter == VK_FILTER_NEAREST && !si->bc &&
+       src_view == VK_FORMAT_UNDEFINED && dst_view == VK_FORMAT_UNDEFINED &&
+       si->lay.d.type == VK_IMAGE_TYPE_2D && di->lay.d.type == VK_IMAGE_TYPE_2D &&
+       (si->lay.d.format == VK_FORMAT_R8G8B8A8_UNORM || si->lay.d.format == VK_FORMAT_B8G8R8A8_UNORM) &&
+       si->lay.d.format == di->lay.d.format && ss.layerCount == ds.layerCount &&
+       sp->array_stride <= UINT32_MAX && dp->array_stride <= UINT32_MAX &&
+       b.s[0] >= 0 && b.s[1] >= 0 && b.s[2] > b.s[0] && b.s[3] > b.s[1] &&
+       (uint32_t)b.s[2] <= sw && (uint32_t)b.s[3] <= sh && !memcmp(b.d, b.clamp, sizeof b.d) &&
+       b.s[2] - b.s[0] == b.d[2] - b.d[0] && b.s[3] - b.s[1] == b.d[3] - b.d[1]) {
+      s.off += (uint64_t)b.s[1] * s.row + (uint64_t)b.s[0] * 4;
+      d.off += (uint64_t)b.d[1] * d.row + (uint64_t)b.d[0] * 4;
+      int r = mali_meta_plan_copy(l, &d, &s, 4, b.s[2] - b.s[0], b.s[3] - b.s[1], ss.layerCount);
+      /* A combined binding may exceed the descriptor range even when each layer fits.
+       * plan_copy returns -ERANGE before appending a job, so per-layer planning is safe. */
+      if (r != -ERANGE)
+         return r;
+   }
+
    unsigned sn, dn;
    bool sf, df, sbgra, dbgra;
    enum pipe_format sfmt = src_view == VK_FORMAT_UNDEFINED ? sp->pipe : vk_format_to_pipe_format(src_view);
