@@ -235,7 +235,8 @@ mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
 {
    CMD(h);
    struct vk_buffer *src = vk_buffer_from_handle(ci->srcBuffer), *dst = vk_buffer_from_handle(ci->dstBuffer);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, ci->regionCount);
    int r = 0;
    mark_dst_buf(cmd, dst);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -254,7 +255,8 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(di->crc_state, CRC_DEAD_COPY);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -298,7 +300,8 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
    struct vk_buffer *buf = vk_buffer_from_handle(ci->srcBuffer);
    struct mali_image *img = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(img->crc_state, CRC_DEAD_COPY);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, img);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -328,7 +331,8 @@ mali_CmdCopyImageToBuffer2(VkCommandBuffer h, const VkCopyImageToBufferInfo2 *ci
    CMD(h);
    struct mali_image *img = mali_image_from_handle(ci->srcImage);
    struct vk_buffer *buf = vk_buffer_from_handle(ci->dstBuffer);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, ci->regionCount);
    int r = 0;
    mark_dst_buf(cmd, buf);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -356,7 +360,8 @@ mali_CmdFillBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkDeviceSize
 {
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(b);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, 1);
    struct mali_meta_surf d;
    mark_dst_buf(cmd, buf);   /* M15: the fill is a GPU write; an unmarked BO reads back stale after the fence wait */
    if (size == VK_WHOLE_SIZE)
@@ -371,7 +376,8 @@ mali_CmdUpdateBuffer(VkCommandBuffer h, VkBuffer b, VkDeviceSize off, VkDeviceSi
 {
    CMD(h);
    struct vk_buffer *buf = vk_buffer_from_handle(b);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, 1);
    struct mali_meta_surf d;
    mark_dst_buf(cmd, buf);   /* M15: same as vkCmdFillBuffer: the update writes the BO on the GPU */
    buf_surf(&d, buf, off);
@@ -597,7 +603,8 @@ mali_meta_blit_views(VkCommandBuffer h, const VkBlitImageInfo2 *ci, VkFormat src
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(di->crc_state, CRC_DEAD_BLIT);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++)
@@ -619,7 +626,8 @@ mali_CmdResolveImage2(VkCommandBuffer h, const VkResolveImageInfo2 *ci)
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(di->crc_state, CRC_DEAD_RESOLVE);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++)
@@ -661,7 +669,8 @@ mali_meta_CmdClearColorImage(VkCommandBuffer h, VkImage image, VkImageLayout lo,
    CMD(h);
    struct mali_image *img = mali_image_from_handle(image);
    mali_crc_kill(img->crc_state, CRC_DEAD_CLEAR);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, n);
    int err = 0;
    const struct mali_plane_layout *p = mali_image_plane_for_aspect(&img->lay, VK_IMAGE_ASPECT_COLOR_BIT);
    uint32_t cst[4] = { 0 };
@@ -680,7 +689,8 @@ mali_meta_CmdClearDepthStencilImage(VkCommandBuffer h, VkImage image, VkImageLay
 {
    CMD(h);
    struct mali_image *img = mali_image_from_handle(image);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_scratch scratch;
+   struct mali_meta_list l = mali_meta_list_local(&scratch, n);
    int err = 0;
    for (uint32_t i = 0; i < n && !err; i++) {
       for (unsigned a = 0; a < 2 && !err; a++) {

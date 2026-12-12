@@ -374,6 +374,39 @@ static void t_qcopy(void)
    }
 }
 
+static void t_local_list(void)
+{
+   struct mali_meta_scratch scratch;
+   uint32_t data[8], dst[32] = {0};
+   for (unsigned i = 0; i < 8; i++) data[i] = 100 + i;
+   struct mali_meta_surf d = S(dst, sizeof dst, 0, 0, 0);
+   struct mali_meta_list l = mali_meta_list_local(&scratch, 1);
+   CHECK(!mali_meta_plan_fill(&l, &d, 4, 17) && l.j == scratch.jobs && l.n == 1, "local fill");
+   run(&l);
+   mali_meta_list_free(&l);
+   CHECK(!l.j && !l.cap && !l.n && !l.borrowed && dst[0] == 17, "local release");
+
+   l = mali_meta_list_local(&scratch, 1);
+   CHECK(!mali_meta_plan_update(&l, &d, sizeof data, data) && l.j == scratch.jobs && l.n == 1, "local update");
+   memset(data, 0, sizeof data);
+   for (unsigned i = 8; i < 31; i++) {
+      d.off = i * 4;
+      CHECK(!mali_meta_plan_fill(&l, &d, 4, 100 + i), "grow at %u", i);
+      if (i == 8) CHECK(l.j == scratch.jobs && l.n == 2, "second local job");
+   }
+   CHECK(l.j != scratch.jobs && !l.borrowed && l.n == 24, "promoted list");
+   run(&l);
+   for (unsigned i = 0; i < 31; i++)
+      CHECK(dst[i] == 100 + i, "job changed after growth at %u", i);
+   CHECK(dst[31] == 0, "tail overwritten");
+   mali_meta_list_free(&l);
+
+   l = mali_meta_list_local(&scratch, 3);
+   CHECK(!mali_meta_plan_fill(&l, &d, 4, 1) && !l.borrowed && l.j != scratch.jobs, "known large batch");
+   mali_meta_list_free(&l);
+   mali_meta_list_free(&l);
+}
+
 int main(int argc, char **argv)
 {
    struct timespec t0, t1;
@@ -389,6 +422,7 @@ int main(int argc, char **argv)
    t_const();
    t_blit();
    t_qcopy();
+   t_local_list();
    CHECK(mali_meta_ref_oob == 0, "reference ran %d out-of-bounds / short-grid accesses", mali_meta_ref_oob);
    mali_meta_set_dev(NULL);
    clock_gettime(CLOCK_MONOTONIC, &t1);

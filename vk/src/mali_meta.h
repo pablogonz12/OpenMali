@@ -40,7 +40,27 @@ struct mali_meta_job {
    uint32_t inline_len;
 };
 
-struct mali_meta_list { struct mali_meta_job *j; unsigned n, cap; };
+struct mali_meta_list {
+   struct mali_meta_job *j;
+   unsigned n, cap;
+   bool borrowed;   /* only the initial job array, never the job's inline_data */
+};
+
+/* Short-lived CPU planning only. The caller keeps these slots alive
+ * until emit consumes the list. Skip promotion for known larger batches. */
+struct mali_meta_scratch { struct mali_meta_job jobs[2]; };
+
+static inline struct mali_meta_list
+mali_meta_list_local(struct mali_meta_scratch *scratch, unsigned regions)
+{
+   if (regions > 2) {
+      struct mali_meta_list heap = { NULL, 0, 0, false };
+      return heap;
+   }
+   struct mali_meta_list local = { scratch->jobs, 0, 2, true };
+   return local;
+}
+
 void mali_meta_list_free(struct mali_meta_list *l);
 
 /* A linear surface: byte `off` from `va` is the first texel, rows `row` bytes apart, slices (z or array layer) `slice` bytes apart.

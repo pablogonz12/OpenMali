@@ -20,8 +20,10 @@ void
 mali_meta_list_free(struct mali_meta_list *l)
 {
    for (unsigned i = 0; i < l->n; i++)
-      free(l->j[i].inline_data);
-   free(l->j);
+      if (l->j[i].inline_data)
+         free(l->j[i].inline_data);
+   if (!l->borrowed)
+      free(l->j);
    memset(l, 0, sizeof *l);
 }
 
@@ -29,10 +31,16 @@ static struct mali_meta_job *
 list_add(struct mali_meta_list *l, enum mali_meta_shader sh)
 {
    if (l->n == l->cap) {
-      unsigned nc = l->cap ? l->cap * 2 : 8;
-      struct mali_meta_job *nj = realloc(l->j, nc * sizeof *nj);
+      unsigned nc = l->cap && !l->borrowed ? l->cap * 2 : 8;
+      struct mali_meta_job *nj = realloc(l->borrowed ? NULL : l->j, nc * sizeof *nj);
       if (!nj)
          return NULL;
+      if (l->borrowed) {
+         /* Move both jobs and any owned update payloads only after
+          * allocation succeeds. Failure leaves the original list intact. */
+         memcpy(nj, l->j, l->n * sizeof *nj);
+         l->borrowed = false;
+      }
       l->j = nj;
       l->cap = nc;
    }
