@@ -60,6 +60,16 @@ run "loader v13"         0 $LOADER_ENV MALI_BACKEND=fake MALI_FAKE_GPU=v13 "$OUT
 run "direct v11"         0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/t_icd" --direct "$OUT/libvulkan_mali.so" --expect-name "Mali-G615"
 run "direct v13"         0 MALI_BACKEND=fake MALI_FAKE_GPU=v13 "$OUT/t_icd" --direct "$OUT/libvulkan_mali.so" --expect-name "Mali-G925"
 run "refuse unknown compute case" 2 MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --only buf
+for t in t_vk_draw t_vk_feat t_vk_meta t_queue; do
+   run "reject unknown $t case" 2 MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/$t" --direct "$OUT/libvulkan_mali.so" --only __absent_case__
+done
+run "reject unknown fx case" 2 MALI_BACKEND=fake MALI_FAKE_GPU=v11 "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --only fx_absent
+run "reject excluded explicit case" 2 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_SKIP_CASES=triangle "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --only triangle
+for t in t_vk_draw t_vk_compute t_vk_meta; do
+   run "reject zero $t loops" 2 "$OUT/$t" --direct "$OUT/libvulkan_mali.so" --loop 0
+done
+run "reject partial queue count" 2 "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --submits 7x
+run "reject overflow group count" 2 "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --groups 2147483648
 run "direct no backend"  0 -u MALI_BACKEND "$OUT/t_icd" --direct "$OUT/libvulkan_mali.so" --expect-none
 run "direct bad fake gpu" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v99 "$OUT/t_icd" --direct "$OUT/libvulkan_mali.so" --expect-none
 for g in v11 v13; do run "vk_info $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_info" --direct "$OUT/libvulkan_mali.so"; done

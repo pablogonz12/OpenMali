@@ -10,6 +10,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "t_select.h"
+
 #include <dirent.h>
 #include <dlfcn.h>
 #include <poll.h>
@@ -27,7 +29,8 @@ static int g_fail;
 static const char *g_only;
 static int g_burst = 300; /* --burst N: unwaited submits of the idle case */
 
-#define CASE_ON(n) (!g_only || !strcmp(g_only, n))
+static int only_matched;
+#define CASE_ON(n) t_select_case(g_only, (n), &only_matched)
 #define CHECK(c, ...)                                                                              \
    do {                                                                                            \
       if (!(c)) {                                                                                  \
@@ -1101,9 +1104,15 @@ main(int argc, char **argv)
    int submits = 10000;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--direct") && i + 1 < argc) icd = argv[++i];
-      else if (!strcmp(argv[i], "--submits") && i + 1 < argc) submits = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--submits") && i + 1 < argc) {
+         submits = t_positive_count(argv[++i]);
+         if (!submits) { fprintf(stderr, "--submits requires a positive decimal count\n"); return 2; }
+      }
       else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
-      else if (!strcmp(argv[i], "--burst") && i + 1 < argc) g_burst = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--burst") && i + 1 < argc) {
+         g_burst = t_positive_count(argv[++i]);
+         if (!g_burst) { fprintf(stderr, "--burst requires a positive decimal count\n"); return 2; }
+      }
       else { fprintf(stderr, "usage: t_queue --direct icd.so [--submits N] [--only case]\n"); return 2; }
    }
    if (!icd) { fprintf(stderr, "--direct required\n"); return 2; }
@@ -1175,21 +1184,23 @@ main(int argc, char **argv)
    if (ok && CASE_ON("binary")) ok &= test_binary();
    if (ok && CASE_ON("timeline")) ok &= test_timeline(500);
    if (ok && CASE_ON("syncfile")) ok &= test_syncfile();
-   if (ok && g_only && !strcmp(g_only, "extwait")) ok &= test_extwait();
-   if (ok && g_only && !strncmp(g_only, "extgate-", 8) && g_only[8] >= 'a' && g_only[8] <= 'e' && !g_only[9])
+   if (ok && g_only && CASE_ON("extwait")) ok &= test_extwait();
+   if (ok && g_only && !strncmp(g_only, "extgate-", 8) && g_only[8] >= 'a' && g_only[8] <= 'e' && !g_only[9]) {
+      only_matched = 1;
       ok &= test_extgate(g_only[8]);
-   if (ok && g_only && !strcmp(g_only, "poll0")) ok &= test_poll0();
-   if (ok && g_only && !strcmp(g_only, "gpufence")) ok &= test_gpufence();
-   if (ok && g_only && !strcmp(g_only, "order")) ok &= test_order(getenv("MALI_PRESENT_FENCE") && atoi(getenv("MALI_PRESENT_FENCE")));
+   }
+   if (ok && g_only && CASE_ON("poll0")) ok &= test_poll0();
+   if (ok && g_only && CASE_ON("gpufence")) ok &= test_gpufence();
+   if (ok && g_only && CASE_ON("order")) ok &= test_order(getenv("MALI_PRESENT_FENCE") && atoi(getenv("MALI_PRESENT_FENCE")));
    if (ok && CASE_ON("submits")) ok &= test_submits(submits);
-   if (ok && g_only && !strcmp(g_only, "fault")) ok &= test_fault();
-   if (ok && g_only && !strcmp(g_only, "wsifd")) ok &= test_wsifd();
-   if (ok && g_only && !strcmp(g_only, "syncexport")) ok &= test_syncexport();
-   if (ok && g_only && !strcmp(g_only, "wsiimg")) ok &= test_wsiimg();
-   if (ok && g_only && !strcmp(g_only, "failsignal")) ok &= test_failsignal();
-   if (ok && g_only && !strcmp(g_only, "nofence")) ok &= test_nofence();
+   if (ok && g_only && CASE_ON("fault")) ok &= test_fault();
+   if (ok && g_only && CASE_ON("wsifd")) ok &= test_wsifd();
+   if (ok && g_only && CASE_ON("syncexport")) ok &= test_syncexport();
+   if (ok && g_only && CASE_ON("wsiimg")) ok &= test_wsiimg();
+   if (ok && g_only && CASE_ON("failsignal")) ok &= test_failsignal();
+   if (ok && g_only && CASE_ON("nofence")) ok &= test_nofence();
 
-   int td = g_only && !strcmp(g_only, "teardown");
+   int td = g_only && CASE_ON("teardown");
    if (ok && td) ok &= test_teardown();
    if (!td) DeviceWaitIdle(dev);
    struct timespec t0, t1;
@@ -1208,6 +1219,11 @@ main(int argc, char **argv)
    }
    int fds1 = count_fds();
    if (td && fds1 != fds0) { printf("{\"fail\":\"teardown fds %d -> %d\"}\n", fds0, fds1); g_fail = 1; }
+   if (g_only && !only_matched) {
+      fprintf(stderr, "unknown or excluded --only queue case: %s\n", g_only);
+      puts("{\"pass\":false}");
+      return 2;
+   }
    printf("{\"fds\":[%d,%d],\"pass\":%s}\n", fds0, fds1, (ok && !g_fail) ? "true" : "false");
    return (ok && !g_fail) ? 0 : 1;
 }

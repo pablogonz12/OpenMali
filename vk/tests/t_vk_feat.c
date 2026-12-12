@@ -11,6 +11,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "t_select.h"
+
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <math.h>
@@ -54,7 +56,8 @@ static const void *g_rs_next;   /* pNext of the rasterization state (line-state 
 static int g_expect_xfb_fail;   /* make_pipe: a transform-feedback shader must be refused, with a message naming TF */
 static VkBool32 g_lr_rect, g_lr_bres, g_lr_smooth, g_lr_stip_rect, g_lr_stip_bres, g_lr_stip_smooth;   /* VK_EXT_line_rasterization features */
 
-#define CASE_ON(n) (!g_only || !strcmp(g_only, n))
+static int only_matched;
+#define CASE_ON(n) t_select_case(g_only, (n), &only_matched)
 #define CHECK(c, ...)                                                                              \
    do {                                                                                            \
       if (!(c)) {                                                                                  \
@@ -4368,6 +4371,11 @@ main(int argc, char **argv)
    DestroyDevice(dev, NULL);
    DestroyInstance(inst, NULL);
    dlclose(lib);
+   if (g_only && !only_matched) {
+      fprintf(stderr, "unknown or excluded --only feat case: %s\n", g_only);
+      puts("{\"pass\":false}");
+      return 2;
+   }
    printf("{\"pass\":%s}\n", (ok && !g_fail) ? "true" : "false");
    return (ok && !g_fail) ? 0 : 1;
 }
