@@ -239,6 +239,8 @@ mali_create_descriptor_pool(struct vk_device *dev, unsigned arch, const VkDescri
    struct mali_dpool *p = vk_object_zalloc(dev, alloc, sizeof *p, VK_OBJECT_TYPE_DESCRIPTOR_POOL);
    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
    p->cap = (uint32_t)bytes;
+   /* Make no assumptions about a custom allocator's initial contents. */
+   p->dirty_end = p->cap;
    p->max_sets = ci->maxSets;
    p->flags = ci->flags;
    p->arch = arch;
@@ -287,7 +289,8 @@ mali_reset_descriptor_pool(struct vk_device *dev, VkDescriptorPool h)
 {
    struct mali_dpool *p = mali_dpool_from_handle(h);
    pool_clear(dev, p);
-   if (p->cpu) memset(p->cpu, 0, p->cap);
+   if (p->dirty_end) memset(p->cpu, 0, p->dirty_end);
+   p->dirty_end = 0;
    return VK_SUCCESS;
 }
 
@@ -337,7 +340,15 @@ alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struc
    s->cpu = p->cpu ? p->cpu + at : NULL;
    s->va = p->va + at;
    s->arch = p->arch;
-   if (bytes) memset(s->cpu, 0, bytes);   /* zero-capacity pool: s->cpu is NULL (memset(NULL, 0, 0) is UB) */
+   if (bytes) {
+      /* A reset already cleared new slots. Clear reused holes before
+       * installing immutable samplers and inline block headers. Never
+       * lower the watermark on free or failed-batch rollback. */
+      if (at < p->dirty_end)
+         memset(s->cpu, 0, bytes);
+      if (at + bytes > p->dirty_end)
+         p->dirty_end = at + bytes;
+   }
    write_immutable(s);
    for (uint32_t n = 0; n < l->nbindings; n++) {
       const struct mali_lbinding *b = &l->b[n];
