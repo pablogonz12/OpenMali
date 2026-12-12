@@ -196,6 +196,44 @@ alloc_n(VkDescriptorPool pool, uint32_t n, struct mali_dsl *l, VkDescriptorSet *
 }
 
 static void
+test_pool_first_fit(unsigned arch)
+{
+   VkDescriptorSetLayoutBinding b = { .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL };
+   struct mali_dsl *one = mk_layout(arch, 1, &b);
+   b.descriptorCount = 2;
+   struct mali_dsl *two = mk_layout(arch, 1, &b);
+   struct mali_dsl *empty = mk_layout(arch, 0, NULL);
+   VkDescriptorPool h = mk_pool(arch, 10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6,
+                                VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+   struct mali_dpool *p = mali_dpool_from_handle(h);
+   VkDescriptorSet s[8] = {0};
+   CHECK(alloc_n(h, 3, one, s) == VK_SUCCESS && p->packed_tail == mali_dset_from_handle(s[2]),
+         "dense allocation extends prefix");
+   CHECK(alloc_n(h, 2, two, &s[3]) == VK_ERROR_OUT_OF_POOL_MEMORY && !s[3] && !s[4] &&
+         p->nsets == 3 && p->packed_tail == mali_dset_from_handle(s[2]), "rollback restores prefix");
+   mali_free_descriptor_sets(&g_dev, h, 1, &s[1]);
+   CHECK(alloc_n(h, 1, two, &s[3]) == VK_SUCCESS && mali_dset_from_handle(s[3])->off == 96,
+         "two slots skip a one-slot hole");
+   CHECK(alloc_n(h, 1, one, &s[4]) == VK_SUCCESS && mali_dset_from_handle(s[4])->off == 32,
+         "skipped hole wins over space at end");
+   CHECK(alloc_n(h, 1, one, &s[5]) == VK_SUCCESS && mali_dset_from_handle(s[5])->off == 160 &&
+         p->packed_tail == mali_dset_from_handle(s[5]), "packed prefix recovered");
+   CHECK(alloc_n(h, 1, empty, &s[6]) == VK_SUCCESS && p->sets == mali_dset_from_handle(s[6]) &&
+         p->sets->off == 0, "zero-byte set enters at head of full pool");
+   mali_free_descriptor_sets(&g_dev, h, 2, &s[5]);
+   CHECK(alloc_n(h, 1, one, &s[7]) == VK_SUCCESS && mali_dset_from_handle(s[7])->off == 160,
+         "reuse released tail");
+   CHECK(mali_reset_descriptor_pool(&g_dev, h) == VK_SUCCESS && !p->packed_tail, "reset prefix");
+   CHECK(alloc_n(h, 1, two, s) == VK_SUCCESS && mali_dset_from_handle(s[0])->off == 0,
+         "restart after pool reset");
+   mali_destroy_descriptor_pool(&g_dev, h, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &empty->vk);
+   vk_descriptor_set_layout_unref(&g_dev, &two->vk);
+   vk_descriptor_set_layout_unref(&g_dev, &one->vk);
+}
+
+static void
 test_pool_limits(unsigned arch)
 {
    printf("pool limits, v%u\n", arch);
@@ -663,6 +701,7 @@ main(int argc, char **argv)
    test_bytes(13);
    test_pool();
    for (unsigned a = 11; a <= 13; a += 2) {
+      test_pool_first_fit(a);
       test_pool_limits(a);
       test_write_copy(a);
       test_inline_template_imm(a);

@@ -269,6 +269,7 @@ pool_clear(struct vk_device *dev, struct mali_dpool *p)
       dset_free(dev, p->sets);
       p->sets = n;
    }
+   p->packed_tail = NULL;
    p->nsets = 0;
 }
 
@@ -315,7 +316,15 @@ alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struc
    if (p->nsets >= p->max_sets) return VK_ERROR_OUT_OF_POOL_MEMORY;
    struct mali_dset **link = &p->sets;
    uint32_t at = 0;
+   /* A positive-sized set cannot fit inside the packed prefix. Keep
+    * zero-byte sets at the list head, even when the pool is full. */
+   if (bytes && p->packed_tail) {
+      at = p->packed_tail->off + p->packed_tail->bytes;
+      link = &p->packed_tail->next;
+   }
+   bool packed = true;
    while (*link && (*link)->off - at < bytes) {
+      if ((*link)->off != at) packed = false;  /* skipped a smaller hole */
       at = (*link)->off + (*link)->bytes;
       link = &(*link)->next;
    }
@@ -348,6 +357,7 @@ alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struc
    }
    s->next = *link;
    *link = s;
+   if (bytes && packed) p->packed_tail = s;
    p->nsets++;
    *out = s;
    return VK_SUCCESS;
@@ -357,6 +367,7 @@ VkResult
 mali_allocate_descriptor_sets(struct vk_device *dev, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out)
 {
    struct mali_dpool *p = mali_dpool_from_handle(ai->descriptorPool);
+   struct mali_dset *old_tail = p->packed_tail;
    uint32_t i;
    VkResult r = VK_SUCCESS;
    for (i = 0; i < ai->descriptorSetCount; i++) {
@@ -367,6 +378,7 @@ mali_allocate_descriptor_sets(struct vk_device *dev, const VkDescriptorSetAlloca
    }
    if (r != VK_SUCCESS) {   /* all or nothing; failed sets become VK_NULL_HANDLE */
       mali_free_descriptor_sets(dev, ai->descriptorPool, i, out);
+      p->packed_tail = old_tail;  /* rollback restored the original list */
       for (uint32_t k = 0; k < ai->descriptorSetCount; k++) out[k] = VK_NULL_HANDLE;
    }
    return r;
@@ -383,6 +395,9 @@ mali_free_descriptor_sets(struct vk_device *dev, VkDescriptorPool h, uint32_t n,
       while (*l && *l != s) l = &(*l)->next;
       if (!*l) continue;   /* not a live set of this pool (already freed, or another pool's): nothing to unlink or free */
       *l = s->next;
+      /* Rebuild the prefix on the next first-fit search. Zero-byte
+       * sets are never cached and removing one cannot create a gap. */
+      if (s->bytes) p->packed_tail = NULL;
       p->nsets--;
       dset_free(dev, s);
    }

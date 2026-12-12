@@ -77,6 +77,8 @@ struct mali_dpool {
    uint8_t *cpu; uint64_t va; uint32_t cap, max_sets, nsets;
    VkDescriptorPoolCreateFlags flags;
    struct mali_dset *sets;
+   /* Last known set in a gap-free prefix starting at byte zero. */
+   struct mali_dset *packed_tail;
    unsigned arch;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_dpool, base, VkDescriptorPool, VK_OBJECT_TYPE_DESCRIPTOR_POOL)
