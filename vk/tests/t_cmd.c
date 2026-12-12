@@ -238,6 +238,93 @@ test_resolve_region(void)
 }
 
 static void
+test_translated_blit(void)
+{
+   struct mali_image src = {0}, dst = {0};
+   struct mali_image_desc d = {.format = VK_FORMAT_R8G8B8A8_UNORM, .type = VK_IMAGE_TYPE_2D,
+      .extent = {64, 32, 1}, .levels = 2, .layers = 5, .samples = 1};
+   CHECK(!mali_image_layout_init(ARCH, &d, &src.lay), "translated source layout");
+   d.extent.width = 48;
+   CHECK(!mali_image_layout_init(ARCH, &d, &dst.lay), "translated destination layout");
+   src.va = 0x100000;
+   dst.va = 0x200000;
+   VkImageBlit2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 3},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 3},
+      .srcOffsets = {{3, 2, 0}, {20, 11, 1}}, .dstOffsets = {{7, 5, 0}, {24, 14, 1}}};
+   struct mali_meta_list l = {0};
+   int err = mali_meta_plan_blit_views(&l, &src, &dst, &r, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+   CHECK(!err && l.n == 1, "translated blit needs one copy job, got %u (err %d)", l.n, err);
+   if (!err && l.n == 1) {
+      const struct mali_meta_job *j = l.j;
+      const struct mali_plane_layout *s = src.lay.plane, *t = dst.lay.plane;
+      CHECK(j->sh == MALI_META_COPY && j->push_bytes == 64 && j->push[6] == 17 && j->push[7] == 9 &&
+            j->push[8] == 3 && j->push[9] == 4 && j->push[10] == 1, "translated copy shape");
+      CHECK(j->bind[0].va + j->push[0] == src.va + s->offset + s->array_stride + s->slice[1].offset +
+            2 * s->slice[1].row_stride + 12 && j->push[2] == s->array_stride, "translated source addressing");
+      CHECK(j->bind[1].va + j->push[3] == dst.va + t->offset + 2 * t->array_stride + t->slice[0].offset +
+            5 * t->slice[0].row_stride + 28 && j->push[5] == t->array_stride, "translated destination addressing");
+   }
+   mali_meta_list_free(&l);
+
+   for (unsigned i = 0; i < 4; i++) {
+      VkImageBlit2 f = r;
+      if (i == 0) f.srcOffsets[1].x++;
+      if (i == 1) { f.dstOffsets[0].x = 24; f.dstOffsets[1].x = 7; }
+      if (i == 2) { f.srcOffsets[0].y = 11; f.srcOffsets[1].y = 2; }
+      if (i == 3) { /* Valid array layers that cannot share one 32-bit descriptor. */
+         src.lay.plane[0].array_stride = 1ull << 31;
+         src.lay.size = 5 * src.lay.plane[0].array_stride;
+      }
+      err = mali_meta_plan_blit_views(&l, &src, &dst, &f, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+      CHECK(!err && l.n == 3 && l.j[0].sh == MALI_META_BLIT && l.j[1].sh == MALI_META_BLIT &&
+            l.j[2].sh == MALI_META_BLIT, "blit fallback %u", i);
+      mali_meta_list_free(&l);
+   }
+}
+
+static void
+test_translated_volume(void)
+{
+   struct mali_image src = {0}, dst = {0};
+   struct mali_image_desc d = {.format = VK_FORMAT_R8_UNORM, .type = VK_IMAGE_TYPE_3D,
+      .extent = {160, 80, 16}, .levels = 2, .layers = 1, .samples = 1};
+   CHECK(!mali_image_layout_init(ARCH, &d, &src.lay), "volume source layout");
+   d.extent = (VkExtent3D){120, 35, 10};
+   CHECK(!mali_image_layout_init(ARCH, &d, &dst.lay), "volume destination layout");
+   src.va = 0x100000;
+   dst.va = 0x300000;
+   VkImageBlit2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .srcOffsets = {{3, 2, 1}, {20, 11, 5}}, .dstOffsets = {{7, 5, 3}, {24, 14, 7}}};
+   struct mali_meta_list l = {0};
+   int err = mali_meta_plan_blit_views(&l, &src, &dst, &r, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+   CHECK(!err && l.n == 1, "translated volume needs one job, got %u (err %d)", l.n, err);
+   if (!err && l.n == 1) {
+      const struct mali_meta_job *j = l.j;
+      const struct mali_slice *s = &src.lay.plane[0].slice[1], *t = &dst.lay.plane[0].slice[0];
+      CHECK(j->sh == MALI_META_COPY && j->push[6] == 17 && j->push[7] == 9 &&
+            j->push[8] == 4 && j->push[9] == 1, "R8 volume copy shape");
+      CHECK(j->bind[0].va + j->push[0] == src.va + src.lay.plane[0].offset + s->offset +
+            s->surface_stride + 2 * s->row_stride + 3 && j->push[2] == s->surface_stride, "source mip pitch");
+      CHECK(j->bind[1].va + j->push[3] == dst.va + dst.lay.plane[0].offset + t->offset +
+            3 * t->surface_stride + 5 * t->row_stride + 7 && j->push[5] == t->surface_stride, "destination slice");
+   }
+   mali_meta_list_free(&l);
+   for (unsigned i = 0; i < 3; i++) {
+      VkImageBlit2 f = r;
+      if (i == 0) f.srcOffsets[1].z++;
+      if (i == 1) { f.srcOffsets[0].z = 5; f.srcOffsets[1].z = 1; }
+      if (i == 2) src.lay.plane[0].slice[1].surface_stride = 1ull << 31;
+      err = mali_meta_plan_blit_views(&l, &src, &dst, &f, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+      CHECK(!err && l.n == 4 && l.j[0].sh == MALI_META_BLIT && l.j[3].sh == MALI_META_BLIT,
+            "volume fallback %u", i);
+      mali_meta_list_free(&l);
+   }
+}
+
+static void
 test_resolve_view_formats(void)
 {
    struct mali_image src = {0}, dst = {0};
@@ -1810,6 +1897,8 @@ int main(int argc, char **argv)
    test_stencil_store_stride_baseline();
    test_resolve_region();
    test_resolve_view_formats();
+   test_translated_blit();
+   test_translated_volume();
    fill_compiled();
    if (setup_kb())
       return 1;

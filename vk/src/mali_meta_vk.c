@@ -505,6 +505,40 @@ blit_one(struct mali_meta_list *l, const struct mali_image *si, const struct mal
    if (b.clamp[2] <= b.clamp[0] || b.clamp[3] <= b.clamp[1])
       return 0;
 
+   /* Nearest, same-format translations preserve the stored bytes. In
+    * particular an sRGB decode and encode of the same single texel
+    * round-trips the original code. Do not copy filtered samples or
+    * reinterpretations. Use the actual slice pitch for the selected mip. */
+   const bool array_copy = si->lay.d.type == VK_IMAGE_TYPE_2D && di->lay.d.type == VK_IMAGE_TYPE_2D &&
+                           ss.layerCount == ds.layerCount && sp->array_stride <= UINT32_MAX && dp->array_stride <= UINT32_MAX;
+   const bool volume_copy = s3 && d3 && zmap && sdz == ddz && sdz > 0 &&
+                            so[0].z >= 0 && dof[0].z >= 0 &&
+                            (uint32_t)so[1].z <= lvl(si->lay.d.extent.depth, ss.mipLevel) &&
+                            (uint32_t)dof[1].z <= lvl(di->lay.d.extent.depth, ds.mipLevel) &&
+                            sp->slice[ss.mipLevel].surface_stride <= UINT32_MAX &&
+                            dp->slice[ds.mipLevel].surface_stride <= UINT32_MAX;
+   const VkFormat format = si->lay.d.format;
+   if (!resolve_mode && filter == VK_FILTER_NEAREST && !si->bc && (array_copy || volume_copy) &&
+       src_view == VK_FORMAT_UNDEFINED && dst_view == VK_FORMAT_UNDEFINED &&
+       (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
+        format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8_SRGB) &&
+       format == di->lay.d.format &&
+       b.s[0] >= 0 && b.s[1] >= 0 && b.s[2] > b.s[0] && b.s[3] > b.s[1] &&
+       (uint32_t)b.s[2] <= sw && (uint32_t)b.s[3] <= sh && !memcmp(b.d, b.clamp, sizeof b.d) &&
+       b.s[2] - b.s[0] == b.d[2] - b.d[0] && b.s[3] - b.s[1] == b.d[3] - b.d[1]) {
+      s.off += (uint64_t)b.s[1] * s.row + (uint64_t)b.s[0] * sp->bs;
+      d.off += (uint64_t)b.d[1] * d.row + (uint64_t)b.d[0] * dp->bs;
+      if (volume_copy) {
+         s.off += (uint64_t)so[0].z * s.slice;
+         d.off += (uint64_t)dof[0].z * d.slice;
+      }
+      int r = mali_meta_plan_copy(l, &d, &s, sp->bs, b.s[2] - b.s[0], b.s[3] - b.s[1], volume_copy ? nz : ss.layerCount);
+      /* A combined binding may exceed the descriptor range even when each layer fits.
+       * plan_copy returns -ERANGE before appending a job, so per-layer planning is safe. */
+      if (r != -ERANGE)
+         return r;
+   }
+
    unsigned sn, dn;
    bool sf, df, sbgra, dbgra;
    enum pipe_format sfmt = src_view == VK_FORMAT_UNDEFINED ? sp->pipe : vk_format_to_pipe_format(src_view);
