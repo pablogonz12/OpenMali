@@ -135,6 +135,62 @@ struct fakegpu { struct ent *e; unsigned polls, done_at; };
 static int fake_poll(void *u) { struct fakegpu *g = u; if (++g->polls == g->done_at) { g->e->v = 77; __atomic_store_n(&g->e->avail, 1, __ATOMIC_RELEASE); } return g->polls > 1000 ? MALI_QWAIT_TIMEOUT : 0; }
 static int dead_poll(void *u) { (void)u; return MALI_QWAIT_LOST; }
 
+struct sequence { struct ent *e; unsigned step; int stop; };
+
+static int
+sequence_poll(void *u)
+{
+   struct sequence *s = u;
+   switch (++s->step) {
+   case 1:
+      s->e[2] = (struct ent){ 1, 0, 33 };  /* later query ready first */
+      break;
+   case 2:
+      s->e[0].avail = 0;                    /* reset behind the wait cursor */
+      s->e[1] = (struct ent){ 1, 0, 22 };
+      break;
+   case 3:
+      s->e[0] = (struct ent){ 1, 0, 11 };
+      break;
+   default:
+      return MALI_QWAIT_LOST;
+   }
+   return s->stop;
+}
+
+static int
+deadline_poll(void *u)
+{
+   struct ent *e = u;
+   *e = (struct ent){ 1, 0, 55 };
+   return MALI_QWAIT_TIMEOUT;
+}
+
+static void
+t_wait_range(void)
+{
+   struct ent e[5] = { { 0 }, { 1, 0, 99 }, { 0 }, { 0 }, { 0 } };
+   struct mali_qpool p = mkpool(e, 5, MALI_QT_OCCLUSION);
+   struct sequence s = { &e[1], 0, 0 };
+   uint64_t out[9];
+   memset(out, 0xff, sizeof out);
+   unsigned flags = MALI_QF_64BIT | MALI_QF_WAIT | MALI_QF_AVAIL;
+   CHECK(mali_qpool_get_results_wait(&p, 1, 3, sizeof out, out, 24, flags, sequence_poll, &s) == 0 &&
+         s.step == 3, "revalidate earlier entries after waiting");
+   for (unsigned i = 0; i < 3; i++)
+      CHECK(out[3*i] == 11 * (i+1) && out[3*i+1] == 1 && out[3*i+2] == UINT64_MAX, "strided result %u", i);
+
+   memset(out, 0xff, sizeof out);
+   e[2].avail = e[3].avail = 0;
+   s = (struct sequence){ &e[1], 0, MALI_QWAIT_TIMEOUT };
+   CHECK(mali_qpool_get_results_wait(&p, 1, 3, sizeof out, out, 24, flags, sequence_poll, &s) == MALI_QWAIT_TIMEOUT &&
+         s.step == 1, "deadline with one missing entry");
+   CHECK(out[0] == 11 && out[1] == 1 && out[3] == UINT64_MAX && out[4] == 0 &&
+         out[6] == 33 && out[7] == 1, "deadline reports all available results");
+   CHECK(mali_qpool_get_results_wait(&p, 2, 1, 16, out, 16, flags, deadline_poll, &e[2]) == 0 &&
+         out[0] == 55 && out[1] == 1, "completion on deadline");
+}
+
 static void t_wait(void)
 {
    struct ent e[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
@@ -161,6 +217,7 @@ int main(int argc, char **argv)
    clock_gettime(CLOCK_MONOTONIC, &a);
    t_host();
    t_wait();
+   t_wait_range();
    t_reset();
    t_lifecycle();
    CHECK(mali_meta_ref_oob == 0, "oob %d", mali_meta_ref_oob);
