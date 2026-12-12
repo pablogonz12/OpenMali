@@ -1252,7 +1252,15 @@ run_xcb(int argc, char **argv)
       setenv("MALI_WSI_SHM_HOLD", "0", 1);
       CK(CreateSemaphore(dev, &sci_probe, NULL, &probe_sem));
       hidx = ~0u;
-      VkResult h3 = AcquireNextImageKHR(dev, sc, 1000000000ull, probe_sem, VK_NULL_HANDLE, &hidx);
+      /* Exercise the other public acquire path after the legacy function
+       * has exhausted all free images. Only draining the replies can help. */
+      PFN_vkAcquireNextImage2KHR acquire2 = (PFN_vkAcquireNextImage2KHR)GetDeviceProcAddr(dev, "vkAcquireNextImage2KHR");
+      REQ(acquire2, "vkAcquireNextImage2KHR missing");
+      const VkAcquireNextImageInfoKHR ai = {
+         .sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
+         .swapchain = sc, .timeout = 1000000000ull, .semaphore = probe_sem, .deviceMask = 1,
+      };
+      VkResult h3 = acquire2(dev, &ai, &hidx);
       DestroySemaphore(dev, probe_sem, NULL);
       printf("gate lifted: acquire -> %d image %u\n", (int)h3, hidx);
       if (h3 != VK_SUCCESS && h3 != VK_SUBOPTIMAL_KHR) {

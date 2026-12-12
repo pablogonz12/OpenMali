@@ -1106,31 +1106,41 @@ mali_x11_shm_wait_gate(struct mali_x11_shm *st, uint64_t timeout_ns)
       return 0;
    xcb_connection_t *c = (xcb_connection_t *)st->conn;
    const int fd = xcb_get_file_descriptor(c);
-   uint64_t budget = timeout_ns == UINT64_MAX ? 1000000000ull : timeout_ns;   /* ns */
-   if (budget > 1000000000ull)
-      budget = 1000000000ull;   /* one call never sleeps longer than this; the caller repeats it against its own timeout */
+   if (fd < 0 || xcb_connection_has_error(c))
+      return -1;
+   const uint32_t pending = st->gate_count;
+   uint64_t budget = timeout_ns > 1000000000ull ? 1000000000ull : timeout_ns;
    struct timespec t0;
    clock_gettime(CLOCK_MONOTONIC, &t0);
+   /* A different XCB reader may already have moved the reply from the
+    * socket into XCB's queue during the failed acquire probe. Check there
+    * before sleeping. If it races poll(), recheck promptly, backing off
+    * to the old 20 ms cap when the server really is stalled. */
+   unsigned slice_ms = 1;
    while (st->gate_count > 0) {
+      mali_x11_shm_drain(st, false);
+      if (xcb_connection_has_error(c))
+         return -1;
+      if (st->gate_count < pending)
+         return 1;
+
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       const uint64_t spent = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000000ull +
                              (uint64_t)(now.tv_nsec - t0.tv_nsec);
       if (spent >= budget)
          break;
-      uint64_t left_ms = (budget - spent + 999999) / 1000000;   /* never more than what is left */
-      if (left_ms > 20)
-         left_ms = 20;
-      if (xcb_connection_has_error(c))
-         return -1;
+      uint64_t left_ms = (budget - spent + 999999) / 1000000;
+      if (left_ms > slice_ms)
+         left_ms = slice_ms;
       struct pollfd p = {.fd = fd, .events = POLLIN};
       const int pr = poll(&p, 1, (int)left_ms);
-      if (pr < 0 && errno != EINTR)
+      if ((pr < 0 && errno != EINTR) || (pr > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL))))
          return -1;
-      /* EINTR is not an answer and not free: the clock, not a fixed 20 ms, accounts for it (CR thread, :1103). */
-      mali_x11_shm_drain(st, false);
+      if (pr == 0 && slice_ms < 20)
+         slice_ms = slice_ms < 10 ? slice_ms * 2 : 20;
    }
-   return st->gate_count == 0 ? 1 : 0;
+   return 0;
 #else
    (void)st; (void)timeout_ns;
    return 0;
@@ -1219,22 +1229,20 @@ mali_wsi_acquire_next_image2(VkDevice device, const VkAcquireNextImageInfoKHR *i
 {
    VK_FROM_HANDLE(mali_device, dev, device);
    struct mali_physical_device *pdev = mali_device_pdev(dev);
-   return wsi_common_acquire_next_image2(chain_wsi_device(pdev, info->swapchain), device, info, image_index);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-mali_wsi_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
-                            VkFence fence, uint32_t *image_index)
-{
-   VK_FROM_HANDLE(mali_device, dev, device);
-   struct mali_physical_device *pdev = mali_device_pdev(dev);
-   static uint64_t seq;
-   uint64_t n = p_atomic_inc_return(&seq);
-   bool acq_sw = pdev->wsi.sw;
-   (void)mali_wsi_x11_chain_mode(swapchain, &acq_sw);   /* the chain's creation mode: acquire itself needs none (N4) */
-   if (mali_wsi_debug())
+   VkAcquireNextImageInfoKHR ai = *info;   /* preserve pNext, device mask and sync handles across probes */
+   const VkSwapchainKHR swapchain = ai.swapchain;
+   const uint64_t timeout = ai.timeout;
+   const struct wsi_device *wsi = chain_wsi_device(pdev, swapchain);
+   const bool debug = mali_wsi_debug();
+   uint64_t n = 0;
+   if (debug) {
+      static uint64_t seq;
+      n = p_atomic_inc_return(&seq);
+      bool acq_sw = pdev->wsi.sw;
+      (void)mali_wsi_x11_chain_mode(swapchain, &acq_sw);
       fprintf(stderr, "mali_vk: wsi acquire #%llu: timeout=%llu sem=%d fence=%d sw=%d\n", (unsigned long long)n,
-              (unsigned long long)timeout, semaphore != VK_NULL_HANDLE, fence != VK_NULL_HANDLE, (int)acq_sw);
+              (unsigned long long)timeout, ai.semaphore != VK_NULL_HANDLE, ai.fence != VK_NULL_HANDLE, (int)acq_sw);
+   }
    /* No mode and no lock: vkAcquireNextImageKHR blocks for the whole `timeout` (UINT64_MAX for an app that waits),
     * and a mode is only consulted when images are created (wsi_common_x11.c:2654/2665) or presented (2101, 2807) -
     * never by acquire. Holding the process-wide wsi lock across it starved every other thread of the same device:
@@ -1242,26 +1250,20 @@ mali_wsi_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t 
     * which on a multi-threaded client (Steam's client + web helper) looks like a frozen UI (CR #323 N4). */
    struct mali_x11_shm *st = mali_x11_shm_find(swapchain);
    mali_x11_shm_drain(st, false);   /* release what the server has already read: never blocks */
-   VkAcquireNextImageInfoKHR ai = {
-      .sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
-      .swapchain = swapchain,
-      .timeout = timeout,
-      .semaphore = semaphore,
-      .fence = fence,
-      .deviceMask = 0,
-   };
    /* A pending gate means an image may be about to come free through the server's reply, and Mesa's own acquire
     * queue is only refilled by wsi's release_images - a GetGeometry reply alone does not refill it. Entering that
     * wait with every image gated would therefore block for the whole `timeout` (forever for UINT64_MAX) and never
     * reach the gate wait that frees one. So probe with timeout 0 first and wait on the gates instead (CR thread,
     * vk/src/mali_wsi.c:1233). */
    const bool gated = st && st->gate_count && timeout != 0;
-   if (gated)
+   struct timespec t0 = {0};
+   if (gated) {
+      if (timeout != UINT64_MAX)
+         clock_gettime(CLOCK_MONOTONIC, &t0);
       ai.timeout = 0;
-   VkResult r = mali_wsi_acquire_next_image2(device, &ai, image_index);
+   }
+   VkResult r = wsi_common_acquire_next_image2(wsi, device, &ai, image_index);
    if (gated && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
-      struct timespec t0;
-      clock_gettime(CLOCK_MONOTONIC, &t0);
       for (;;) {
          uint64_t remain = UINT64_MAX;
          if (timeout != UINT64_MAX) {
@@ -1281,7 +1283,7 @@ mali_wsi_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t 
          if (wr < 0)
             return VK_ERROR_SURFACE_LOST_KHR;
          ai.timeout = 0;
-         r = mali_wsi_acquire_next_image2(device, &ai, image_index);
+         r = wsi_common_acquire_next_image2(wsi, device, &ai, image_index);
          if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
             break;
          if (!(r == VK_NOT_READY || r == VK_TIMEOUT))
@@ -1290,10 +1292,25 @@ mali_wsi_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t 
             break;   /* nothing left to wait for: hand Mesa's own answer back */
       }
    }
-   if (mali_wsi_debug())
+   if (debug)
       fprintf(stderr, "mali_vk: wsi acquire #%llu -> %s image=%u\n", (unsigned long long)n,
               vk_Result_to_str(r), r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR ? *image_index : 0);
    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+mali_wsi_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
+                            VkFence fence, uint32_t *image_index)
+{
+   const VkAcquireNextImageInfoKHR ai = {
+      .sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
+      .swapchain = swapchain,
+      .timeout = timeout,
+      .semaphore = semaphore,
+      .fence = fence,
+      .deviceMask = 1,
+   };
+   return mali_wsi_acquire_next_image2(device, &ai, image_index);
 }
 
 /* The swapchain image of a VkPresentInfoKHR entry as our object (NULL for a swapchain we do not know, or an
