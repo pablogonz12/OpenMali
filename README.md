@@ -149,7 +149,7 @@ Plans: `R3-PLAN.md` (ICD milestones M1-M14), `R4-PLAN.md` (Vulkan 1.3 and the DX
 | DXVK-required features | 3 of 49 still false on main (`check.sh`, `DXVK_MISSING=3`): shaderCullDistance, descriptorIndexing (full), geometryShader (rejected on purpose until R5) |
 | EXT/KHR_line_rasterization | `rectangularLines` only (Bresenham and smooth lines not advertised); `t_vk_feat linerast` |
 | dualSrcBlend, multiViewport (state only, viewport 0 used), inlineUniformBlock, depth clamp/clip, custom border colour (the `VK_EXT_border_color_swizzle` swizzle is only groundwork in `mali_sampler.c`, not advertised), dynamic vertex binding stride (`BindVertexBuffers2` `pStrides`), `KHR_shader_expect_assume`, calibrated timestamps | Done, each backed by a `t_vk_feat`/`t_vk_draw` test |
-| MSAA (4x draws; `sampleRateShading` itself is advertised, 1-sample no-op) | Experimental: only with `MALI_EXPERIMENTAL_MSAA=1`, off by default (the 4x `a2r10g10b10` case still flakes) |
+| MSAA (4x draws) | Experimental and enabled by default for supported formats. Set `MALI_EXPERIMENTAL_MSAA=0` for 1x only. The driver advertises `sampleRateShading` in both modes. |
 | Static logicOp | Advertised; implemented through the blend shader (`t_vk_draw fx_logic_*`); dynamic logicOp remains unsupported |
 | geometry/tessellation, GPL, Bresenham/smooth lines | Not done / not advertised |
 
@@ -259,7 +259,7 @@ driver-pair zip. `verify-zip.sh` checks a zip. Import and selection steps: `vk/p
 
 - Not conformant: dEQP numbers above are a sample, 27 sample cases fail on the v13 run. The committed `vk/deqp/ours-daily-sample-*.tsv` baselines are older (301-302 pass) and are refreshed by `farm bless`.
 - v13 coverage is thinner than v11. A geometry-buffer size regression broke v13 draws and was fixed, so recheck draws on every change.
-- MSAA is experimental and off by default (`MALI_EXPERIMENTAL_MSAA=1`; the 4x `a2r10g10b10` case still flakes), no geometry or tessellation shaders, no GPL, no robustness2 bounds clamping.
+- The 4x MSAA `a2r10g10b10` case can still fail intermittently. To isolate a rendering regression, compare the default run with `MALI_EXPERIMENTAL_MSAA=0` on the same build. Geometry and tessellation shaders, GPL and robustness2 bounds clamping remain unsupported.
 - Firmware support is a fixed list (uAPI 1.21 and 1.30). Other versions are refused on purpose.
 - Games were not yet run end to end through DXVK. That is the R4 gate.
 - The licence of the project itself is not yet decided: see `LICENSE-NOTES.md`.
