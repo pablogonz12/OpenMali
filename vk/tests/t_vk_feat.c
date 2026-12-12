@@ -3023,7 +3023,7 @@ test_demote(void)
  * pixel centre. Shader uses the `sample` qualifier, gl_SampleID and gl_SamplePosition (SPIR-V SampleRateShading). Red = ok. */
 /* Every query that can tell an app which sample counts exist must agree with the advertised limits (and with each
  * other): the physical-device limits and vkGetPhysicalDeviceImageFormatProperties(2).sampleCounts per attachment format,
- * and vkCreateImage itself. On a fleet build (no MALI_EXPERIMENTAL_MSAA) 4x is not advertised, so an attachment format
+ * and vkCreateImage itself. With MALI_EXPERIMENTAL_MSAA=0 the driver only advertises 1x, so an attachment format
  * must report 1x and creating a 4x attachment must fail - otherwise zink/CEF can make a 4x stencil attachment and begin
  * a pass with it (the CMF Steam compositing failure, notes/ms-stencil-load.md). */
 static int
