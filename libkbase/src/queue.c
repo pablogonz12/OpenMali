@@ -133,6 +133,8 @@ bool kb_queue_faulted(const struct kb_queue *q) { return q->ctx->group_faulted[q
 
 int kb_queue_submit(struct kb_queue *q, const uint64_t *ins, size_t n, enum kb_kick how)
 {
+	if (!n || n >= q->ring_size / sizeof *ins)
+		return -EINVAL;
 	size_t total = (n * 8 + 63) & ~(size_t)63; /* pad to 64 bytes: the firmware prefetches in 64-byte units */
 	if (!total || total >= q->ring_size)
 		return -EINVAL;
@@ -142,11 +144,23 @@ int kb_queue_submit(struct kb_queue *q, const uint64_t *ins, size_t n, enum kb_k
 	if (q->insert + total - ext >= q->ring_size)
 		return -EAGAIN;
 	uint64_t *ring = q->ring.cpu;
-	size_t mask = q->ring_size - 1;
-	for (size_t i = 0; i < total / 8; i++) {
-		uint64_t w = i < n ? ins[i] : kb_cs_nop();
-		ring[((q->insert + i * 8) & mask) / 8] = w;
+	const size_t words = q->ring_size / sizeof *ring;
+	const size_t mask = words - 1;
+	const size_t at = (q->insert / sizeof *ring) & mask;
+	/* The stream is shorter than one lap. Split only if its payload
+	 * wraps, so the common case is a single sequential copy. */
+	if ((uintptr_t)ins - (uintptr_t)ring < q->ring_size) {
+		/* Preserve forward-copy semantics for an in-ring source. */
+		for (size_t i = 0; i < n; i++)
+			ring[(at + i) & mask] = ins[i];
+	} else {
+		size_t first = n < words - at ? n : words - at;
+		memcpy(ring + at, ins, first * sizeof *ring);
+		if (first < n)
+			memcpy(ring, ins + first, (n - first) * sizeof *ring);
 	}
+	for (size_t i = n; i < total / sizeof *ring; i++)
+		ring[(at + i) & mask] = kb_cs_nop();
 	q->insert += total;
 	DMB(); /* ring contents before CS_INSERT */
 	*q->cs_insert = q->insert;
