@@ -741,8 +741,13 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    double deps_ext_ms = 0, deps_own_ms = 0, deps_max_ms = 0;
    bool cpu_reads = false;
    if (dev->async_ext_wait)
-      for (uint32_t i = 0; i < submit->command_buffer_count; i++)
-         cpu_reads |= mali_cmd_has_cpu_reads(mali_cmd_buffer_from_vk(submit->command_buffers[i]));
+      for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+         if (mali_cmd_has_cpu_reads(mali_cmd_buffer_from_vk(submit->command_buffers[i]))) {
+            cpu_reads = true;
+            break;
+         }
+      }
+   const bool can_gate = dev->async_ext_wait && !cpu_reads && be->submit_ext_gate;
    /* CPU-wait dependencies unless the in-order shortcut applies.
     * An imported sync_file has fd >= 0 and owner == NULL: mali_sync_import_sync_file
     * (mali_sync.c) clears owner; our queue's signal import below sets owner to vq.
@@ -759,14 +764,16 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          same_queue = ws->fd >= 0 && ws->owner == vq;
          if (queue_prof || (ext && dev->async_ext_wait)) {
             already = ws->fd < 0 && ws->signaled;
-            if (ws->fd >= 0) {
+            /* A readiness probe only informs profiling and the optional GPU
+             * gate. The CPU wait below already checks its own fence. */
+            if (ws->fd >= 0 && (queue_prof || can_gate)) {
                struct pollfd pf = { .fd = ws->fd, .events = POLLIN };
                already = poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN);
             }
          }
          /* Async candidate: a foreign fence that has not signalled yet. Duplicate under the lock so the fd outlives
           * a concurrent reset of the sync; the kernel takes its own reference to the fence at enqueue. */
-         if (ext && !already && dev->async_ext_wait && !cpu_reads && be->submit_ext_gate)
+         if (ext && !already && can_gate)
             gate_fd = fcntl(ws->fd, F_DUPFD_CLOEXEC, 0);
          pthread_mutex_unlock(&dev->sync_lock);
       }
