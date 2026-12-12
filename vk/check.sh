@@ -68,6 +68,10 @@ run "reject excluded explicit case" 2 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_S
 for t in t_vk_draw t_vk_compute t_vk_meta; do
    run "reject zero $t loops" 2 "$OUT/$t" --direct "$OUT/libvulkan_mali.so" --loop 0
 done
+for setting in MALI_MANY_COUNTS=0 MALI_MANY_COUNTS=3x MALI_MANY_REPS=0 MALI_MANY_REPS=-1 MALI_MANY_REPS=2147483648; do
+   run "reject $setting" 2 "$setting" "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --only many_draws
+done
+run "custom draw count" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_MANY_COUNTS=7 MALI_MANY_REPS=2 "$OUT/t_vk_draw" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only many_draws
 run "reject partial queue count" 2 "$OUT/t_queue" --direct "$OUT/libvulkan_mali.so" --submits 7x
 run "reject overflow group count" 2 "$OUT/t_vk_compute" --direct "$OUT/libvulkan_mali.so" --groups 2147483648
 run "direct no backend"  0 -u MALI_BACKEND "$OUT/t_icd" --direct "$OUT/libvulkan_mali.so" --expect-none

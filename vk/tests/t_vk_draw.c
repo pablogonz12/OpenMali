@@ -1648,15 +1648,14 @@ alloc_bytes(void)
 
 /* ---- many draws in ONE frame (10k-50k): arena / CS / heap growth must not run out (was DEVICE_LOST above ~7k draws) ---- */
 static int
-test_many(void)
+test_many(int selected, int nrep)
 {
    int counts[] = {3000, 10000, 50000};
-   if (getenv("MALI_MANY_COUNTS")) {   /* e.g. "3000": only the 3k frame (host profiling) */
+   if (selected) {
       memset(counts, 0, sizeof counts);
-      counts[0] = atoi(getenv("MALI_MANY_COUNTS"));
+      counts[0] = selected;
    }
    alloc_stats_start();
-   const int nrep = getenv("MALI_MANY_REPS") ? atoi(getenv("MALI_MANY_REPS")) : 3;
    /* MALI_MANY_DYN=0: plain push-constant triangles; default: dynamic-UBO offset + DrawIndexed per draw (the bench2 triangle shape) */
    g_dyn = !getenv("MALI_MANY_DYN") || atoi(getenv("MALI_MANY_DYN"));
    struct scene s = {.mode = g_dyn ? MODE_UBO : MODE_TRI};
@@ -1664,8 +1663,17 @@ test_many(void)
    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    CHECK(CreateFence(dev, &fi, NULL, &f) == VK_SUCCESS, "fence");
    if (!scene_create(&s, 0)) return 0;
-   float (*rot)[4] = malloc(50000 * sizeof *rot);
-   for (int i = 0; i < 50000; i++) memcpy(rot[i], ID, sizeof rot[i]);
+   /* Match the requested run, including single-size profiling runs. */
+   const int capacity = selected ? selected : counts[sizeof counts / sizeof *counts - 1];
+   float (*rot)[4] = calloc((size_t)capacity, sizeof *rot);
+   if (!rot) {
+      g_dyn = 0;
+      scene_destroy(&s);
+      DestroyFence(dev, f, NULL);
+      fprintf(stderr, "cannot allocate rotations for %d draws\n", capacity);
+      return 0;
+   }
+   for (int i = 0; i < capacity; i++) memcpy(rot[i], ID, sizeof rot[i]);
    int ok = 1;
    for (unsigned c = 0; ok && c < sizeof counts / sizeof *counts && counts[c]; c++) {
       g_t_rec = g_t_sub = 0;
@@ -3793,6 +3801,17 @@ main(int argc, char **argv)
       else { fprintf(stderr, "usage: t_vk_draw --direct icd.so [--loop N] [--loop-reset] [--only case] [--gs geom.spv] [--topo list|strip]\n"); return 2; }
    }
    if (!icd) { fprintf(stderr, "--direct required\n"); return 2; }
+   int many_count = 0, many_reps = 3;
+   if (g_only && !strcmp(g_only, "many_draws")) {
+      const char *count = getenv("MALI_MANY_COUNTS"), *reps = getenv("MALI_MANY_REPS");
+      if (count) many_count = t_positive_count(count);
+      if (reps) many_reps = t_positive_count(reps);
+      if ((count && !many_count) || !many_reps) {
+         fprintf(stderr, "%s requires a positive decimal count\n",
+                 count && !many_count ? "MALI_MANY_COUNTS" : "MALI_MANY_REPS");
+         return 2;
+      }
+   }
    const char *be = getenv("MALI_BACKEND");
    g_fake = be && !strcmp(be, "fake");
 
@@ -4002,7 +4021,7 @@ main(int argc, char **argv)
    if (ok && g_only && CASE_ON("dxvk_frame")) ok &= test_dxvk_frame();   /* explicit only: timing bench */
    if (ok && g_only && CASE_ON("gs_passthrough")) ok &= test_gs_passthrough();
    if (ok && g_only && CASE_ON("gs_reject")) ok &= test_gs_reject();
-   if (ok && g_only && CASE_ON("many_draws")) ok &= test_many();   /* explicit only: 50k-draw frames are too big for the golden dumps */
+   if (ok && g_only && CASE_ON("many_draws")) ok &= test_many(many_count, many_reps);   /* explicit only: 50k-draw frames are too big for the golden dumps */
    if (ok && CASE_ON("share")) ok &= test_share();
    if (ok && CASE_ON("share")) ok &= test_share_dyn();
    if (ok && CASE_ON("share")) ok &= test_share_inst();
