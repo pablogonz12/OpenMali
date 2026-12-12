@@ -397,7 +397,6 @@ slot_at(struct mali_dset *s, uint32_t slot)
    return (struct mali_hw_desc *)(s->cpu + (size_t)slot * MALI_DESC_SLOT_SIZE);
 }
 
-/* write one element `idx` (already resolved to binding b) */
 /* M15: storage resources are the buffers/images the GPU writes behind the driver's back. Recorded per set and
  * handed to the command buffer when the set is bound. Over-marking only costs one extra CSYNC at the next wait. */
 void
@@ -414,11 +413,43 @@ mali_dset_mark_write(struct mali_dset *s, struct mali_memory *mem)
       s->wrote_full = true;
 }
 
+/* Resolve a run of slices once per consecutive buffer handle. The base address
+ * and buffer size are invariant within this call. Each descriptor still has
+ * its own offset and range. Never retain a handle across updates. */
 static void
-write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, VkDescriptorType type, const VkDescriptorImageInfo *ii,
-          const VkDescriptorBufferInfo *bi, const VkBufferView *bv)
+write_buffers(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx,
+              const VkDescriptorBufferInfo *info, uint32_t count)
 {
-   if (!g_res) return;
+   VkBuffer last = VK_NULL_HANDLE;
+   uint64_t va = 0, size = 0;
+   for (uint32_t j = 0; j < count; j++, idx++) {
+      const VkDescriptorBufferInfo *bi = &info[j];
+      if (!bi->buffer) {
+         last = VK_NULL_HANDLE;
+         if (b->stride) *slot_at(s, b->slot + idx) = (struct mali_hw_desc){0};
+         else s->dyn[b->dyn_idx + idx] = (struct mali_dyn_buf){0};
+         continue;
+      }
+      if (bi->buffer != last) {
+         if (g_res->buffer(bi->buffer, &va, &size)) {
+            last = VK_NULL_HANDLE;
+            continue;
+         }
+         last = bi->buffer;
+      }
+      uint64_t range = bi->range == VK_WHOLE_SIZE ? size - bi->offset : bi->range;
+      if (b->stride)
+         mali_pack_buffer(s->arch, slot_at(s, b->slot + idx), va + bi->offset, (uint32_t)range);
+      else
+         s->dyn[b->dyn_idx + idx] = (struct mali_dyn_buf){ va + bi->offset, range };
+   }
+}
+
+static void
+write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, const VkWriteDescriptorSet *w, uint32_t i)
+{
+   VkDescriptorType type = w->descriptorType;
+   const VkDescriptorImageInfo *ii;
    struct mali_hw_desc hw;
    /* robustness2 nullDescriptor: a VK_NULL_HANDLE resource writes the hardware Null Descriptor (Type field = 0, i.e. all zero;
     * Valhall v10+ genxml "Null Descriptor", 8 bytes). Reads then return zero and writes are dropped by the hardware. */
@@ -427,12 +458,14 @@ write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, VkDe
    uint32_t base = b->slot + idx * b->stride;
    switch (type) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
+      ii = &w->pImageInfo[i];
       if (b->imm_off == MALI_NO_IMM_SAMPLER) {
          if (ii->sampler && g_res->sampler(ii->sampler, &hw) == 0) *slot_at(s, base) = hw;
          else if (!ii->sampler) *slot_at(s, base) = null_hw;
       }
       break;
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      ii = &w->pImageInfo[i];
       if (b->ycbcr_planes) {   /* [luma texture, chroma texture, sampler]; the sampler is immutable (written at allocation) */
          struct mali_hw_desc pl[2];
          if (!ii->imageView) {
@@ -452,36 +485,19 @@ write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, VkDe
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      ii = &w->pImageInfo[i];
       if (!ii->imageView)
          *slot_at(s, base) = null_hw;
       else if (g_res->image_view(ii->imageView, type, &hw) == 0)
          *slot_at(s, base) = hw;
       break;
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      if (!*bv)
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+      VkBufferView view = w->pTexelBufferView[i];
+      if (!view)
          *slot_at(s, base) = null_hw;
-      else if (g_res->buffer_view(*bv, &hw) == 0)
+      else if (g_res->buffer_view(view, &hw) == 0)
          *slot_at(s, base) = hw;
-      break;
-   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
-      uint64_t va = 0, size = 0;
-      if (!bi->buffer) {
-         if (b->stride) *slot_at(s, b->slot + idx) = null_hw;
-         else s->dyn[b->dyn_idx + idx] = (struct mali_dyn_buf){ 0, 0 };
-      } else if (g_res->buffer(bi->buffer, &va, &size) == 0) {
-         uint64_t range = bi->range == VK_WHOLE_SIZE ? size - bi->offset : bi->range;
-         va += bi->offset;
-         if (b->stride) {
-            mali_pack_buffer(s->arch, &hw, va, (uint32_t)range);
-            *slot_at(s, b->slot + idx) = hw;
-         } else {
-            s->dyn[b->dyn_idx + idx] = (struct mali_dyn_buf){ va, range };
-         }
-      }
       break;
    }
    default: break;
@@ -501,7 +517,8 @@ mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
       memcpy(s->cpu + (size_t)(b->slot + 1) * MALI_DESC_SLOT_SIZE + elem, ib->pData, w->descriptorCount);
       return;
    }
-   for (uint32_t i = 0; i < w->descriptorCount; i++) {
+   if (!g_res) return;
+   for (uint32_t i = 0; i < w->descriptorCount;) {
       /* spec: writes spill into the following bindings */
       while (binding < l->nbindings && elem >= l->b[binding].count && l->b[binding].type != MALI_DT_NONE) {
          elem -= l->b[binding].count;
@@ -510,10 +527,22 @@ mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
       if (binding >= l->nbindings) return;
       const struct mali_lbinding *b = &l->b[binding];
       if (b->type == MALI_DT_NONE) return;
-      write_one(s, b, elem, w->descriptorType,
-                w->pImageInfo ? &w->pImageInfo[i] : NULL, w->pBufferInfo ? &w->pBufferInfo[i] : NULL,
-                w->pTexelBufferView ? &w->pTexelBufferView[i] : NULL);
-      elem++;
+      uint32_t n = b->count - elem;
+      if (n > w->descriptorCount - i) n = w->descriptorCount - i;
+      switch (w->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         write_buffers(s, b, elem, &w->pBufferInfo[i], n);
+         break;
+      default:
+         for (uint32_t j = 0; j < n; j++)
+            write_one(s, b, elem + j, w, i + j);
+         break;
+      }
+      elem += n;
+      i += n;
    }
 }
 
