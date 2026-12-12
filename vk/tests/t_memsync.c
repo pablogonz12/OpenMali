@@ -157,10 +157,55 @@ static int test_profile_wait_lock(void)
    return fails != 0;
 }
 
+/* CPU-only ring with memory-backed queue registers. Compare every
+ * aligned start and payload length against the scalar wrap rule. */
+static bool
+test_ring_copy(void)
+{
+   enum { WORDS = 512 };
+   uint64_t ring[WORDS], ref[WORDS], src[WORDS], ext, ins;
+   uint32_t bell;
+   struct kb_queue q = { .ring.cpu = ring, .ring_size = sizeof ring,
+      .cs_extract = &ext, .cs_insert = &ins, .doorbell = &bell };
+   for (unsigned i = 0; i < WORDS; i++)
+      src[i] = 0xabcd000000000001ull + i;
+   for (unsigned at = 0; at < WORDS; at += 8) {
+      for (unsigned n = 0; n <= WORDS; n++) {
+         const unsigned padded = (n + 7) & ~7u;
+         const bool valid = n && padded < WORDS;
+         memset(ring, 0x5a, sizeof ring);
+         memcpy(ref, ring, sizeof ring);
+         ext = ins = q.insert = 3 * sizeof ring + at * 8;
+         bell = 0;
+         if (valid)
+            for (unsigned j = 0; j < padded; j++)
+               ref[(at + j) % WORDS] = j < n ? src[j] : 0;
+         int r = kb_queue_submit(&q, src, n, KB_KICK_DOORBELL);
+         if (r != (valid ? 0 : -EINVAL) || ins != ext + (valid ? padded * 8 : 0) ||
+             q.insert != ins || bell != (unsigned)valid || memcmp(ring, ref, sizeof ring))
+            return false;
+      }
+   }
+   /* A full queue must leave even the first word and registers alone. */
+   ext = 0;
+   ins = q.insert = sizeof ring - 64;
+   bell = 0;
+   if (kb_queue_submit(&q, src, 1, KB_KICK_DOORBELL) != -EAGAIN ||
+       ins != sizeof ring - 64 || q.insert != ins || bell || memcmp(ring, ref, sizeof ring))
+      return false;
+   memcpy(ring, src, sizeof ring);
+   memcpy(ref, src, sizeof ref);
+   ext = ins = q.insert = 64;
+   for (unsigned j = 0; j < 24; j++)
+      ref[8 + j] = ref[j];
+   return !kb_queue_submit(&q, ring, 24, KB_KICK_DOORBELL) && !memcmp(ring, ref, sizeof ring);
+}
+
 int main(int argc, char **argv)
 {
    if (argc == 2 && !strcmp(argv[1], "--profile-wait-lock"))
       return test_profile_wait_lock();
+   EXPECT(test_ring_copy(), "command ring payload, wrap, NOP padding and full queue");
    const struct mali_backend_ops *b = &mali_backend_kbase;
    struct mali_gpu_info gi = {.arch_major = 11, .uapi_major = 1, .uapi_minor = 21, .core_count = 2};
    struct mali_kdev *k;
