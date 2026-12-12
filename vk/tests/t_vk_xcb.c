@@ -1188,7 +1188,7 @@ run_xcb(int argc, char **argv)
                                            .pWaitSemaphores = &acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1,
                                            .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &done[idx]},
                      fence));
-      VkResult pres = VK_SUCCESS;
+      VkResult pres = VK_NOT_READY; /* success must come from the per-chain result */
       const uint64_t pid = (uint64_t)f + 1;
       VkPresentIdKHR pids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = NULL, .swapchainCount = 1,
                              .pPresentIds = &pid};
