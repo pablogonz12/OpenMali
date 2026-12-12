@@ -698,16 +698,26 @@ gate_completed(struct mali_kdev *k)
 static int
 wait_ring_space(struct mali_kdev *k, size_t bytes)
 {
-   struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
+   struct mali_gate_budget budget = {0};
+   bool waiting = false;
    for (;;) {
       if (k->lost)
          return -EIO;
       kbase_pump_events(k);
       bool faulted = kb_queue_faulted(&k->queue);
       bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
+      /* A fault takes priority even on a ring with space. Only a
+       * blocked submission needs the gate counters or timeout clock. */
+      if (!faulted && space)
+         return 0;
       uint64_t target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
       uint64_t gate = gate_completed(k);
-      bool expired = mali_gate_budget_expired(&budget, gate_budget_clock_ms(), 10000, gate, target);
+      uint64_t now = gate_budget_clock_ms();
+      if (!waiting) {
+         budget.start_ms = now;
+         waiting = true;
+      }
+      bool expired = mali_gate_budget_expired(&budget, now, 10000, gate, target);
       int decision = mali_ring_wait_decide(faulted, space, expired, gate, target);
       if (decision != -EAGAIN)
          return decision;
@@ -1135,12 +1145,12 @@ out:
 static int
 kbase_wait_counter(struct mali_kdev *k, const volatile uint64_t *c, uint64_t target, int timeout_ms)
 {
-   struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
+   struct mali_gate_budget budget = {0};
    for (unsigned spin = 0;; spin++) {
-      if (*c >= target) {
-         mem_sync_all(k, 2);
-         return 0;
-      }
+      if (*c >= target)
+         break;
+      if (!spin && timeout_ms > 0)
+         budget.start_ms = gate_budget_clock_ms();
       if (pthread_mutex_trylock(&k->wait_lock) == 0) {
          struct kb_event ev;
          while (kb_event_read(k->ctx, &ev, 0) > 0) {
@@ -1157,14 +1167,22 @@ kbase_wait_counter(struct mali_kdev *k, const volatile uint64_t *c, uint64_t tar
       }
       if (spin > 100)
          usleep(50);
-      uint64_t gate_target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
-      uint64_t gate = gate_completed(k);
-      bool expired = timeout_ms == 0 ||
-         (timeout_ms > 0 && mali_gate_budget_expired(&budget, gate_budget_clock_ms(),
-                                                    (unsigned)timeout_ms, gate, gate_target));
-      if (expired)
-         return *c >= target ? 0 : -ETIMEDOUT;
+      if (timeout_ms < 0)
+         continue;
+      if (timeout_ms > 0) {
+         uint64_t gate_target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
+         uint64_t gate = gate_completed(k);
+         if (!mali_gate_budget_expired(&budget, gate_budget_clock_ms(), (unsigned)timeout_ms, gate, gate_target))
+            continue;
+      }
+      /* The counter can advance during the final poll. A late success
+       * needs the same device-to-host visibility as an immediate one. */
+      if (*c < target)
+         return -ETIMEDOUT;
+      break;
    }
+   mem_sync_all(k, 2);
+   return 0;
 }
 
 static int

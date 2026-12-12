@@ -37,6 +37,7 @@ extern int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t le
 /* Only the focused test thread uses a synthetic clock or injects synthetic lock time. */
 #define WAIT_LOCK_PROFILE_TICK_NS 17u
 #define WAIT_LOCK_PROFILE_DELAY_NS 250000u
+static _Thread_local volatile uint64_t *complete_on_expiry;
 static _Thread_local bool profile_clock_enabled, profile_capture_next_lock;
 static _Thread_local uint64_t profile_clock_ns, profile_lock_entry_ns, profile_next_lock_delay_ns;
 
@@ -45,6 +46,11 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
 {
    if (!profile_clock_enabled || clock != CLOCK_MONOTONIC)
       return __real_clock_gettime(clock, ts);
+   if (complete_on_expiry && profile_clock_ns) {
+      *complete_on_expiry = 1;
+      complete_on_expiry = NULL;
+      profile_clock_ns += 2000000;   /* cross the one-ms deadline on the second sample */
+   }
    profile_clock_ns += WAIT_LOCK_PROFILE_TICK_NS;
    ts->tv_sec = profile_clock_ns / 1000000000u;
    ts->tv_nsec = profile_clock_ns % 1000000000u;
@@ -354,6 +360,19 @@ int main(int argc, char **argv)
       b->bo_free(k, &ex);
    }
 
+   if (!getenv("MALI_PROF")) {
+      volatile uint64_t done = 1, pending = 0;
+      profile_clock_ns = 0;
+      profile_clock_enabled = true;
+      int submit = b->submit_cs(k, cs, 8);
+      int ready = b->wait_counter(k, &done, 1, 100);
+      int probe = b->wait_counter(k, &pending, 1, 0);
+      profile_clock_enabled = false;
+      EXPECT(!submit && !ready && probe == -ETIMEDOUT && !profile_clock_ns,
+             "ready ring, completed wait and timeout-zero poll skip budget clocks (%llu ns)",
+             (unsigned long long)profile_clock_ns);
+   }
+
    /* ---- M15: per-BO write tracking for the fence wait (MALI_SYNC_TRACK, MALI_SYNC_ALL) ---- */
    {
       enum { NB = 5 };
@@ -407,6 +426,23 @@ int main(int argc, char **argv)
       unsigned q0 = kb_fake_memsync_count(wb[1].gpu_va);
       b->wait_counter(k, &c3, 1, 100);
       EXPECT(kb_fake_memsync_count(wb[1].gpu_va) == q0, "already-synced BO is not CSYNCed again by the next wait");
+
+      /* Signal after the first counter load, exactly when the timeout
+       * expires. Success must make a previously invisible GPU write visible. */
+      volatile uint64_t late = 0;
+      uint32_t last = 0x4ab3ee30;
+      EXPECT(!kb_fake_gpu_write(wb[3].gpu_va, 0, &last, sizeof last), "fake deadline write");
+      b->bo_wrote(k, &wb[3]);
+      unsigned sync0 = kb_fake_memsync_count(wb[3].gpu_va);
+      profile_clock_ns = 0;
+      complete_on_expiry = &late;
+      profile_clock_enabled = true;
+      int late_rc = b->wait_counter(k, &late, 1, 1);
+      profile_clock_enabled = false;
+      complete_on_expiry = NULL;
+      memcpy(&seen, wb[3].cpu, sizeof seen);
+      EXPECT(!late_rc && late && seen == last && kb_fake_memsync_count(wb[3].gpu_va) == sync0 + 1,
+             "success on final counter check syncs the GPU write exactly once (0x%08x)", seen);
 
       /* (f) front end could not place a write (bo_wrote(NULL)): one full sweep, then back to tracking */
       kb_fake_gpu_write(wb[2].gpu_va, 0, &gpu_val, sizeof gpu_val);
