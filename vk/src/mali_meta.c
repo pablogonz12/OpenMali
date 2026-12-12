@@ -595,7 +595,7 @@ mali_meta_materialize(const struct mali_meta_job *j, struct mali_meta_mem *mem, 
 #define PRE_SLOT_Z_MS  (MALI_PRELOAD_KINDS + 3)   /* depth, per sample */
 #define PRE_SLOT_S_MS  (MALI_PRELOAD_KINDS + 4)   /* stencil, per sample */
 #define PRE_SLOT_ZS_MS (MALI_PRELOAD_KINDS + 5)   /* depth+stencil, per sample */
-#define PRE_SLOTS      (MALI_PRELOAD_KINDS + 6)
+#define PRE_SLOTS      MALI_PRELOAD_FS_SLOTS
 
 static struct { bool ok; struct mali_compiled vs, fs; uint64_t vs_va, fs_va; } g_pre[PRE_SLOTS];
 static struct { bool ok; struct mali_compiled vs; uint64_t vs_va; } g_pre_vs;
