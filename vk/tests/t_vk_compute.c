@@ -22,6 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "t_bounded_wait.h"
+
 #define W 256
 #define H 256
 
@@ -222,7 +224,7 @@ run_case(const char *name, int kind, const char *spv, unsigned local, unsigned g
       VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
       CHECK(ResetFences(dev, 1, &f) == VK_SUCCESS, "reset fence");
       CHECK(QueueSubmit(queue, 1, &si, f) == VK_SUCCESS, "submit");
-      VkResult wr = WaitForFences(dev, 1, &f, VK_TRUE, 20000000000ull);
+      VkResult wr = t_wait_one(WaitForFences, dev, f, 20000000000ull, __func__);
       CHECK(wr == VK_SUCCESS, "wait = %d", wr);
 
       if (!g_fake) {
@@ -338,7 +340,7 @@ run_dyn(void)
    CHECK(CreateFence(dev, &fi, NULL, &f) == VK_SUCCESS, "fence");
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    CHECK(QueueSubmit(queue, 1, &si, f) == VK_SUCCESS, "submit");
-   CHECK(WaitForFences(dev, 1, &f, VK_TRUE, 20000000000ull) == VK_SUCCESS, "wait");
+   CHECK(t_wait_one(WaitForFences, dev, f, 20000000000ull, __func__) == VK_SUCCESS, "wait");
    if (!g_fake) {
       unsigned bad = 0, first = 0;
       for (unsigned i = 0; i < N; i++)

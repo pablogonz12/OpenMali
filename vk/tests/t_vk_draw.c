@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "t_bounded_wait.h"
+
 #define W 256
 #define H 256
 
@@ -967,7 +969,7 @@ scene_draw(struct scene *s, int n, const float (*rot)[4], VkFence fence)
    VkResult r = QueueSubmit(queue, 1, &si, fence);
    g_t_sub += now_us() - t_sub0;
    CHECK(r == VK_SUCCESS, "submit = %d", r);
-   r = WaitForFences(dev, 1, &fence, VK_TRUE, 20000000000ull);
+   r = t_wait_one(WaitForFences, dev, fence, 20000000000ull, __func__);
    CHECK(r == VK_SUCCESS, "wait = %d", r);
    ResetFences(dev, 1, &fence);
    if (!g_reset)
@@ -1475,9 +1477,8 @@ test_blitreplay(void)
          VkSubmitInfo si2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = ncb, .pCommandBuffers = cbs2};
          if (QueueSubmit(queue, 1, &si2, f) != VK_SUCCESS) { g_fail = 1; ok = 0; goto row_out; }
          /* bounded like scene_draw: a failed wait must not be reset and must not be followed by a pixel read */
-         const VkResult wr = WaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull);
+         const VkResult wr = t_wait_one(WaitForFences, dev, f, 2000000000ull, __func__);
          if (wr != VK_SUCCESS) {
-            if (wr == VK_TIMEOUT) WaitForFences(dev, 1, &f, VK_TRUE, UINT64_MAX);
             g_fail = 1; ok = 0; goto row_out;
          }
          if (ResetFences(dev, 1, &f) != VK_SUCCESS) { g_fail = 1; ok = 0; goto row_out; }
@@ -1788,7 +1789,7 @@ test_dxvk_frame(void)
       VkResult r = QueueSubmit(queue, 1, &si, f);
       double ts = now_us();
       CHECK(r == VK_SUCCESS, "submit = %d", r);
-      CHECK(WaitForFences(dev, 1, &f, VK_TRUE, 20000000000ull) == VK_SUCCESS, "wait");
+      CHECK(t_wait_one(WaitForFences, dev, f, 20000000000ull, __func__) == VK_SUCCESS, "wait");
       ResetFences(dev, 1, &f);
       FreeCommandBuffers(dev, s.pool, 1, &cb);
       if (rep >= 0) { t_rec += tr - t0; t_sub += ts - tr; t_all += ts - t0; }
@@ -2985,7 +2986,7 @@ test_fl_bound(void)
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    VkResult r = QueueSubmit(queue, 1, &si, f);
    CHECK(r == VK_SUCCESS, "submit = %d", r);
-   CHECK(WaitForFences(dev, 1, &f, VK_TRUE, 20000000000ull) == VK_SUCCESS, "wait");
+   CHECK(t_wait_one(WaitForFences, dev, f, 20000000000ull, __func__) == VK_SUCCESS, "wait");
    ResetFences(dev, 1, &f);
    if (!g_fake)
       printf("{\"test\":\"fl_bound\",\"frames\":5,\"submissions\":5,\"ok\":true}\n");
@@ -3290,7 +3291,7 @@ test_occ(void)
       CHECK(EndCommandBuffer(cb) == VK_SUCCESS, "end");
       VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
       CHECK(QueueSubmit(queue, 1, &si, f) == VK_SUCCESS, "submit");
-      CHECK(WaitForFences(dev, 1, &f, VK_TRUE, 20000000000ull) == VK_SUCCESS, "wait");
+      CHECK(t_wait_one(WaitForFences, dev, f, 20000000000ull, __func__) == VK_SUCCESS, "wait");
       ResetFences(dev, 1, &f);
       FreeCommandBuffers(dev, s.pool, 1, &cb);
       if (g_fake) continue;
@@ -3355,7 +3356,7 @@ test_ring(void)
          CHECK(QueueSubmit(queue, 1, &si, f[k]) == VK_SUCCESS, "submit ring %d", k);
       }
       for (int k = 0; k < 3; k++) {
-         CHECK(WaitForFences(dev, 1, &f[k], VK_TRUE, 20000000000ull) == VK_SUCCESS, "wait ring %d", k);
+         CHECK(t_wait_one(WaitForFences, dev, f[k], 20000000000ull, __func__) == VK_SUCCESS, "wait ring %d", k);
          ResetFences(dev, 1, &f[k]);
       }
       FreeCommandBuffers(dev, s.pool, 3, cb);
