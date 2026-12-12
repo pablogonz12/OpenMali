@@ -27,7 +27,7 @@ queue_prof_init(void)
 
 /* Process-wide, rather than thread-local: different submit threads belong to
  * one process and must contribute to the same pixel budget. */
-static pthread_mutex_t pixels_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t queue_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
    uint64_t submits, passes, area, fb, loads, clears, dontcare, msaa;
    unsigned big_w, big_h, fb_w, fb_h;
@@ -468,14 +468,20 @@ hw_submit_multi(void *u, const uint64_t *cs, unsigned n, unsigned nframes)
       uint64_t done = *(volatile uint64_t *)h->sync.cpu;
       mali_fprof_kick(&h->fp, h->dev, h->expected + nframes, h->expected > done ? (unsigned)(h->expected - done) : 0);
    }
-   double q0 = prof_now();
+   /* Frame profiling can run without MALI_PROF. Never sample a clock on
+    * behalf of either profiler when both are disabled. */
+   const bool profile_kick = getenv("MALI_PROF") != NULL;
+   double q0 = (profile_kick || h->fp.on) ? prof_now() : 0;
    int r = be->submit_cs(h->dev->kdev, cs, n);
+   double kick_ms = (profile_kick || (h->fp.on && !r)) ? prof_now() - q0 : 0;
    if (h->fp.on && r == 0)
-      mali_fprof_kicked(&h->fp, prof_now() - q0);
-   if (getenv("MALI_PROF")) {
+      mali_fprof_kicked(&h->fp, kick_ms);
+   if (profile_kick) {
       static double acc; static unsigned cnt;
-      acc += prof_now() - q0;
+      pthread_mutex_lock(&queue_stats_lock);
+      acc += kick_ms;
       if (++cnt % 200 == 0) fprintf(stderr, "PROF/hw_submit submit_cs avg %.3f ms (n=%u instr)\n", acc / cnt, n);
+      pthread_mutex_unlock(&queue_stats_lock);
    }
    if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: submit_cs n=%u arena off=%zx start=%zx rc=%d\n", n, h->ar.off, h->ar.start, r);
    if (r)
@@ -510,9 +516,17 @@ hw_submit_multi(void *u, const uint64_t *cs, unsigned n, unsigned nframes)
       h->nfl++;
       return 0;
    }
-   double w0 = prof_now();
+   double w0 = profile_kick ? prof_now() : 0;
    int wr = hw_wait(h, h->expected);
-   if (getenv("MALI_PROF")) { static double acc[2]; static unsigned cnt; acc[0] += prof_now() - w0; if (++cnt % 100 == 0) fprintf(stderr, "PROF/syncwait frame GPU latency avg %.3f ms (n=%u instr)\n", acc[0] / cnt, n); }
+   if (profile_kick) {
+      static double acc; static unsigned cnt;
+      double elapsed = prof_now() - w0;
+      pthread_mutex_lock(&queue_stats_lock);
+      acc += elapsed;
+      if (++cnt % 100 == 0)
+         fprintf(stderr, "PROF/syncwait frame GPU latency avg %.3f ms (n=%u instr)\n", acc / cnt, n);
+      pthread_mutex_unlock(&queue_stats_lock);
+   }
    if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk:   wait rc=%d counter=%llu expected=%llu\n", wr, (unsigned long long)*(volatile uint64_t *)h->sync.cpu, (unsigned long long)h->expected);
    return wr;
 }
@@ -735,8 +749,9 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    if (vk_queue_submit_has_bind(submit))
       return vk_error(vq, VK_ERROR_FEATURE_NOT_PRESENT); /* sparse: not supported */
 
-   double p0 = prof_now();
    pthread_once(&queue_prof_once, queue_prof_init);
+   const bool profile = queue_prof;
+   double p0 = profile ? prof_now() : 0;
    unsigned deps_ext = 0, deps_own = 0, deps_already = 0, deps_async = 0, deps_fallback = 0;
    double deps_ext_ms = 0, deps_own_ms = 0, deps_max_ms = 0;
    bool cpu_reads = false;
@@ -751,13 +766,13 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       const struct vk_sync_wait *w = &submit->waits[i];
       bool ext = false, same_queue = false, already = false;
       int gate_fd = -1;
-      if ((queue_prof || dev->async_ext_wait || mali_present_fence_ok(dev)) &&
+      if ((profile || dev->async_ext_wait || mali_present_fence_ok(dev)) &&
           w->sync->type == &mali_sync_type) {
          struct mali_sync *ws = container_of(w->sync, struct mali_sync, vk);
          pthread_mutex_lock(&dev->sync_lock);
          ext = ws->fd >= 0 && ws->owner == NULL;
          same_queue = ws->fd >= 0 && ws->owner == vq;
-         if (queue_prof || (ext && dev->async_ext_wait)) {
+         if (profile || (ext && dev->async_ext_wait)) {
             already = ws->fd < 0 && ws->signaled;
             if (ws->fd >= 0) {
                struct pollfd pf = { .fd = ws->fd, .events = POLLIN };
@@ -770,7 +785,7 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
             gate_fd = fcntl(ws->fd, F_DUPFD_CLOEXEC, 0);
          pthread_mutex_unlock(&dev->sync_lock);
       }
-      if (queue_prof) {
+      if (profile) {
          deps_ext += ext;
          deps_own += !ext;
          deps_already += already;
@@ -808,10 +823,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       if (same_queue && mali_present_fence_ok(dev))
          continue;
       struct mali_wait_prof before = {0};
-      if (queue_prof) before = mali_wait_prof;
-      double wait_start = queue_prof ? prof_now() : 0;
+      if (profile) before = mali_wait_prof;
+      double wait_start = profile ? prof_now() : 0;
       VkResult r = vk_sync_wait(&dev->vk, w->sync, w->wait_value, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-      if (queue_prof) {
+      if (profile) {
          double elapsed = prof_now() - wait_start;
          if (ext) deps_ext_ms += elapsed; else deps_own_ms += elapsed;
          if (elapsed > deps_max_ms) deps_max_ms = elapsed;
@@ -846,13 +861,21 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          return vk_queue_set_lost(vq, "CPU-read gate drain failed: %d", r);
       }
    }
-   double p1 = prof_now();
-   if (submit->command_buffer_count && be->host_sync)
+   double p1 = profile ? prof_now() : 0;
+   /* Signal-only submissions have no host synchronization or command
+    * build. Reuse the boundary for stages that did not run. */
+   double ph = p1;
+   if (submit->command_buffer_count && be->host_sync) {
       be->host_sync(dev->kdev);
-   double ph = queue_prof ? prof_now() : 0;
-   struct mali_cmd_profile build_prof = {0};
-   if (queue_prof)
+      if (profile)
+         ph = prof_now();
+   }
+   struct mali_cmd_profile build_prof;
+   if (profile) {
+      /* Includes the pixel histogram. The disabled path never reads it. */
+      memset(&build_prof, 0, sizeof build_prof);
       mali_cmd_profile = &build_prof;
+   }
    /* Recorded frames: each is built, submitted and retired in order (mali_cmd_submit -> hw_submit). */
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       VkResult cr = mali_cmd_submit(submit->command_buffers[i]);
@@ -867,8 +890,8 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
          return vk_error(vq, cr);
    }
 
-   double p2 = prof_now();
-   if (queue_prof)
+   double p2 = profile && submit->command_buffer_count ? prof_now() : ph;
+   if (profile)
       mali_cmd_profile = NULL;
    int fd = -1;
    /* The fence is only consumed through submit->signals (VkFence, semaphores, QueueWaitIdle and present all signal), so a
@@ -919,9 +942,9 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
       if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: queue signal import failed: %d\n", res);
       return vk_queue_set_lost(vq, "queue signal import failed: %d", res); /* GPU work is in flight, its fence is lost */
    }
-   if (queue_prof) {
+   if (profile) {
       double p3 = prof_now();
-      pthread_mutex_lock(&pixels_lock);
+      pthread_mutex_lock(&queue_stats_lock);
       if (!pixels.submits) pixels.start_ms = p0;
       pixels.submits++;
       pixels.passes += build_prof.pixel_passes;
@@ -988,12 +1011,13 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
                  (unsigned long long)pixels.hist.other_count,
                  pixels.area ? 100.0 * pixels.hist.other_px/pixels.area : 0.0);
       }
-      pthread_mutex_unlock(&pixels_lock);
+      /* The submit averages are process-wide too. */
       prof_acc[0] += p1 - p0; prof_acc[1] += p2 - p1; prof_acc[2] += p3 - p2;
       prof_acc[3] += ph - p1; prof_acc[4] += p2 - ph;
       if (++prof_n % 200 == 0) {
          fprintf(stderr, "PROF/submit(avg ms of %u): waits %.3f cmd_submit %.3f host_sync %.3f cmd_build %.3f signal+import %.3f\n", prof_n, prof_acc[0] / prof_n, prof_acc[1] / prof_n, prof_acc[3] / prof_n, prof_acc[4] / prof_n, prof_acc[2] / prof_n);
       }
+      pthread_mutex_unlock(&queue_stats_lock);
       static _Thread_local unsigned dep_n;
       static _Thread_local double dep_waits, dep_ext, dep_own, dep_already, dep_ext_ms, dep_own_ms, dep_max, dep_async, dep_fallback;
       dep_n++;
