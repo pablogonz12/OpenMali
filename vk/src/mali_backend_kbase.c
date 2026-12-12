@@ -681,6 +681,17 @@ kbase_bo_export(struct mali_kdev *k, const struct mali_bo *bo)
  * with CS_INSERT - CS_EXTRACT == size the firmware raises CS_CONFIG_FAULT (status 0x40, sideband 0)
  * as soon as it looks at the queue (CMF, arch 11; R3-PLAN.md M4). A 4096-byte ring therefore holds
  * 63 empty submissions. */
+uint64_t mali_qstat_ring_n, mali_qstat_ring_ns;   /* mali_backend.h (MALI_QUEUE_STATS): defined by their writer */
+
+static void
+ring_wait_done(struct timespec t0)
+{
+   struct timespec t1;
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   __atomic_add_fetch(&mali_qstat_ring_n, 1, __ATOMIC_RELAXED);
+   __atomic_add_fetch(&mali_qstat_ring_ns, (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)), __ATOMIC_RELAXED);
+}
+
 static uint64_t
 gate_budget_clock_ms(void)
 {
@@ -699,18 +710,30 @@ static int
 wait_ring_space(struct mali_kdev *k, size_t bytes)
 {
    struct mali_gate_budget budget = {.start_ms = gate_budget_clock_ms()};
+   struct timespec t0 = {0, 0};
+   bool blocked = false;
    for (;;) {
-      if (k->lost)
-         return -EIO;
-      kbase_pump_events(k);
-      bool faulted = kb_queue_faulted(&k->queue);
-      bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
-      uint64_t target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
-      uint64_t gate = gate_completed(k);
-      bool expired = mali_gate_budget_expired(&budget, gate_budget_clock_ms(), 10000, gate, target);
-      int decision = mali_ring_wait_decide(faulted, space, expired, gate, target);
-      if (decision != -EAGAIN)
+      int decision;
+      if (k->lost) {
+         decision = -EIO;
+      } else {
+         kbase_pump_events(k);
+         bool faulted = kb_queue_faulted(&k->queue);
+         bool space = k->queue.insert - kb_queue_extract(&k->queue) + bytes + 64 <= k->queue.ring_size;
+         uint64_t target = __atomic_load_n(&k->gate_target, __ATOMIC_ACQUIRE);
+         uint64_t gate = gate_completed(k);
+         bool expired = mali_gate_budget_expired(&budget, gate_budget_clock_ms(), 10000, gate, target);
+         decision = mali_ring_wait_decide(faulted, space, expired, gate, target);
+      }
+      if (decision != -EAGAIN) {
+         if (blocked)
+            ring_wait_done(t0);
          return decision;
+      }
+      if (!blocked) {
+         clock_gettime(CLOCK_MONOTONIC, &t0);
+         blocked = true;
+      }
       usleep(50);
    }
 }
