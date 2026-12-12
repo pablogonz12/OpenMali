@@ -474,6 +474,32 @@ adopt_explicit_pitch(struct mali_image_layout *lay, uint64_t pitch, bool is_bc)
    return 0;
 }
 
+/* Use the same modifier selection for creation and maintenance5 queries.
+ * An explicit LINEAR plane can have exporter-supplied padding. */
+static VkResult
+image_modifier(const VkImageCreateInfo *ci, const VkSubresourceLayout **plane)
+{
+   *plane = NULL;
+   if (ci->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+      return VK_SUCCESS;
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *me =
+      vk_find_struct_const(ci->pNext, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (me) {
+      if (me->drmFormatModifier != mali_wsi_modifier || me->drmFormatModifierPlaneCount != 1 ||
+          !me->pPlaneLayouts || me->pPlaneLayouts[0].offset != 0)
+         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      *plane = me->pPlaneLayouts;
+      return VK_SUCCESS;
+   }
+   const VkImageDrmFormatModifierListCreateInfoEXT *ml =
+      vk_find_struct_const(ci->pNext, IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+   if (ml)
+      for (uint32_t i = 0; i < ml->drmFormatModifierCount; i++)
+         if (ml->pDrmFormatModifiers[i] == mali_wsi_modifier)
+            return VK_SUCCESS;
+   return VK_ERROR_FORMAT_NOT_SUPPORTED;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *alloc, VkImage *out)
 {
@@ -481,36 +507,17 @@ mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationC
    struct mali_image_layout lay;
    struct mali_bc_layout bc;
    bool is_bc;
-   bool has_explicit = false;
-   uint64_t explicit_pitch = 0;   /* VkImageDrmFormatModifierExplicitCreateInfoEXT row pitch (must be non-zero when has_explicit) */
-   if (ci->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
-      /* Linear is the only modifier (mali_wsi_modifier): the request must allow it, and an explicit layout must
-       * describe a single plane we can honour (offset 0; row pitch is the layout's, so a different one is refused). */
-      const VkImageDrmFormatModifierListCreateInfoEXT *ml =
-         vk_find_struct_const(ci->pNext, IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
-      const VkImageDrmFormatModifierExplicitCreateInfoEXT *me =
-         vk_find_struct_const(ci->pNext, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
-      if (me) {
-         if (me->drmFormatModifier != mali_wsi_modifier || me->drmFormatModifierPlaneCount != 1 ||
-             me->pPlaneLayouts[0].offset != 0)
-            return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
-         explicit_pitch = me->pPlaneLayouts[0].rowPitch;
-         has_explicit = true;
-      } else {
-         bool ok = false;
-         if (ml)
-            for (uint32_t i = 0; i < ml->drmFormatModifierCount; i++)
-               ok |= ml->pDrmFormatModifiers[i] == mali_wsi_modifier;
-         if (!ok) return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
-      }
-   }
+   const VkSubresourceLayout *plane;
+   VkResult result = image_modifier(ci, &plane);
+   if (result != VK_SUCCESS)
+      return vk_error(dev, result);
    struct mali_image *img = vk_image_create(&dev->vk, ci, alloc, sizeof *img);
    if (!img) return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    if (image_layout(dev_arch(dev), ci, &lay, &bc, &img->sh_lay, &is_bc) != 0) {
       vk_image_destroy(&dev->vk, alloc, &img->vk);
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
-   if (has_explicit && adopt_explicit_pitch(&lay, explicit_pitch, is_bc) != 0) {
+   if (plane && adopt_explicit_pitch(&lay, plane->rowPitch, is_bc) != 0) {
       vk_image_destroy(&dev->vk, alloc, &img->vk);
       return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
    }
@@ -696,7 +703,13 @@ mali_GetDeviceImageSubresourceLayout(VkDevice _dev, const VkDeviceImageSubresour
    struct mali_image_layout lay;
    struct mali_bc_layout bc;
    bool is_bc;
-   if (image_layout(dev_arch(dev), info->pCreateInfo, &lay, &bc, NULL, &is_bc) != 0) { memset(&o->subresourceLayout, 0, sizeof o->subresourceLayout); return; }
+   const VkSubresourceLayout *plane;
+   if (image_modifier(info->pCreateInfo, &plane) != VK_SUCCESS ||
+       image_layout(dev_arch(dev), info->pCreateInfo, &lay, &bc, NULL, &is_bc) != 0 ||
+       (plane && adopt_explicit_pitch(&lay, plane->rowPitch, is_bc) != 0)) {
+      memset(&o->subresourceLayout, 0, sizeof o->subresourceLayout);
+      return;
+   }
    subres_layout(&lay, &info->pSubresource->imageSubresource, &o->subresourceLayout);
 }
 
