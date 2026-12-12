@@ -428,6 +428,14 @@ case_blit_e5(void)
             uint8_t *t = ps + (y * w + x) * 4;
             t[0] = x * 16 + 7; t[1] = y * 16 + 3; t[2] = (x ^ y) * 9; t[3] = 255;
          }
+      /* Zero plus the seven combinations of unit primaries. These
+       * inputs have an exact shared-exponent encoding, including alpha
+       * being ignored, so check the entire packed word on readback. */
+      for (uint32_t i = 0; i < 8; i++) {
+         for (uint32_t c = 0; c < 3; c++)
+            ps[4 * i + c] = (i & (1u << c)) ? 255 : 0;
+         ps[4 * i + 3] = (uint8_t)(i * 13);
+      }
       memset(pd, 0xEE, w * h * 4);
       VkCommandBuffer cb = begin_cb();
       CHECK(cb, "cb");
@@ -446,6 +454,12 @@ case_blit_e5(void)
       if (!g_fake)
          for (uint32_t i = 0; i < w * h; i++) {
             uint32_t v = pd[i];
+            if (i < 8) {
+               uint32_t exact = i ? 16u << 27 : 0;
+               for (uint32_t c = 0; c < 3; c++)
+                  if (i & (1u << c)) exact |= 256u << (9 * c);
+               CHECK(v == exact, "e5 exact texel %u: %08x want %08x", i, v, exact);
+            }
             int e = (int)(v >> 27);
             float sc = ldexpf(1.0f, e - 15 - 9);
             float got[3] = { (v & 511) * sc, ((v >> 9) & 511) * sc, ((v >> 18) & 511) * sc };
