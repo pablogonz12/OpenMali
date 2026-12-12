@@ -92,6 +92,15 @@ type_ok(VkDescriptorType t)
    return t <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT || t == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
 }
 
+/* Vulkan ignores pImmutableSamplers entirely for non-sampler bindings. */
+static bool
+has_immutable_samplers(const VkDescriptorSetLayoutBinding *b)
+{
+   return (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+          b->descriptorCount && b->pImmutableSamplers;
+}
+
 /* inlineUniformBlock: descriptorCount is a byte size (multiple of 4, <= MALI_MAX_INLINE_BYTES). The binding is one UBO descriptor
  * (slot) pointing at the data stored in the following slots of the set memory. */
 #define MALI_MAX_INLINE_BYTES 256u
@@ -114,8 +123,9 @@ mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayou
    for (uint32_t i = 0; i < ci->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &ci->pBindings[i];
       if (!type_ok(b->descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;   /* inline uniform, accel structs: not supported */
+      if (b->binding == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
       nb = MAX2(nb, b->binding + 1);
-      if (b->pImmutableSamplers) nimm += b->descriptorCount;
+      if (has_immutable_samplers(b)) nimm += b->descriptorCount;
    }
    struct mali_dsl *d = vk_descriptor_set_layout_zalloc(dev, sizeof *d, ci);
    if (!d) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -130,13 +140,16 @@ mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayou
    d->nbindings = nb;
    for (uint32_t i = 0; i < nb; i++)
       d->b[i].type = MALI_DT_NONE;
-   /* Slots are assigned in binding-number order so that the layout does not depend on the order in pBindings. */
+   /* Index the input once using the zeroed slot field as a temporary
+    * one-based index. Assign real slots in binding order so the hash and
+    * dynamic offsets remain independent of pBindings order. */
+   for (uint32_t i = 0; i < ci->bindingCount; i++)
+      d->b[ci->pBindings[i].binding].slot = i + 1;
    for (uint32_t n = 0; n < nb; n++) {
-      const VkDescriptorSetLayoutBinding *src = NULL;
-      for (uint32_t i = 0; i < ci->bindingCount; i++)
-         if (ci->pBindings[i].binding == n) src = &ci->pBindings[i];
-      if (!src) continue;
       struct mali_lbinding *b = &d->b[n];
+      if (!b->slot) continue;
+      const VkDescriptorSetLayoutBinding *src = &ci->pBindings[b->slot - 1];
+      b->slot = 0;
       b->type = src->descriptorType;
       b->count = src->descriptorCount;
       b->stride = mali_desc_stride(b->type);
@@ -149,6 +162,7 @@ mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayou
          b->inline_bytes = src->descriptorCount;
          b->count = 1;
          b->stride = 1 + inline_slots(src->descriptorCount);
+         if (b->inline_bytes) d->inline_end = n + 1;
       }
       b->imm_off = MALI_NO_IMM_SAMPLER;
       /* Immutable samplers with a YCbCr conversion: the element holds one texture descriptor per image plane, then the sampler. */
@@ -177,7 +191,7 @@ mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayou
          b->dyn_idx = d->dyn_count;
          d->dyn_count += b->count;
       }
-      if (src->pImmutableSamplers) {
+      if (has_immutable_samplers(src)) {
          b->imm_off = d->imm_count;
          for (uint32_t k = 0; k < b->count; k++)
             d->imm[d->imm_count++] = src->pImmutableSamplers[k];
@@ -295,9 +309,10 @@ static void
 write_immutable(struct mali_dset *s)
 {
    const struct mali_dsl *l = s->layout;
+   if (!l->imm_count || !g_res) return;
    for (uint32_t n = 0; n < l->nbindings; n++) {
       const struct mali_lbinding *b = &l->b[n];
-      if (b->type == MALI_DT_NONE || b->imm_off == MALI_NO_IMM_SAMPLER || !g_res) continue;
+      if (b->type == MALI_DT_NONE || b->imm_off == MALI_NO_IMM_SAMPLER) continue;
       for (uint32_t k = 0; k < b->count; k++) {
          unsigned sub = b->type == MALI_DT_COMBINED_IMAGE_SAMPLER ? (b->ycbcr_planes ? b->ycbcr_planes : 1) : 0;
          struct mali_hw_desc hw;
@@ -339,7 +354,7 @@ alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struc
    s->arch = p->arch;
    if (bytes) memset(s->cpu, 0, bytes);   /* zero-capacity pool: s->cpu is NULL (memset(NULL, 0, 0) is UB) */
    write_immutable(s);
-   for (uint32_t n = 0; n < l->nbindings; n++) {
+   for (uint32_t n = 0; n < l->inline_end; n++) {
       const struct mali_lbinding *b = &l->b[n];
       if (b->type == MALI_DT_NONE || !b->inline_bytes) continue;
       struct mali_hw_desc hw;

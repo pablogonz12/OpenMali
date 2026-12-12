@@ -146,6 +146,37 @@ test_bytes(unsigned arch)
 }
 
 static void
+test_material_layout(unsigned arch)
+{
+   VkSampler decoy[2] = { (VkSampler)(uintptr_t)7, (VkSampler)(uintptr_t)9 };
+   VkDescriptorSetLayoutBinding b[] = {
+      { .binding = 31, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 2,
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .pImmutableSamplers = decoy },
+      { .binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2,
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .pImmutableSamplers = decoy },
+      { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .pImmutableSamplers = decoy },
+   };
+   struct mali_dsl *l = mk_layout(arch, 3, b);
+   VkDescriptorSetLayoutBinding canonical[] = { b[2], b[1], b[0] };
+   for (unsigned i = 0; i < 3; i++)
+      canonical[i].pImmutableSamplers = NULL;
+   struct mali_dsl *ref = mk_layout(arch, 3, canonical);
+   CHECK(l->imm_count == 0 && l->slot_count == 4 && l->dyn_count == 1, "ignored sampler pointers");
+   CHECK(!memcmp(l->b, ref->b, 32 * sizeof *l->b) && !memcmp(l->vk.blake3, ref->vk.blake3, sizeof l->vk.blake3),
+         "material layout and key independent of ignored pointers and input order");
+   CHECK(l->b[9].slot == 0 && l->b[31].slot == 2 && l->b[2].slot == 0 && l->b[2].dyn_idx == 0,
+         "binding-number slot order");
+   VkDescriptorPool pool;
+   struct mali_dset *s = mali_dset_from_handle(mk_set(arch, l, &pool));
+   uint8_t zero[4 * MALI_DESC_SLOT_SIZE] = {0};
+   CHECK(!memcmp(s->cpu, zero, sizeof zero), "no sampler bytes in uninitialized buffer or image slots");
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &ref->vk);
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+}
+
+static void
 test_pool(void)
 {
    printf("pool: first fit, free, reuse, exhaustion\n");
@@ -661,6 +692,9 @@ main(int argc, char **argv)
    clock_gettime(CLOCK_MONOTONIC, &a);
    test_bytes(11);
    test_bytes(13);
+   test_material_layout(10);
+   test_material_layout(11);
+   test_material_layout(13);
    test_pool();
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
