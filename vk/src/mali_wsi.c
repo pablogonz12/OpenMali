@@ -74,7 +74,6 @@ VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchai
 struct mali_x11_shm;
 static void mali_x11_shm_destroy(VkSwapchainKHR sc);
 static struct mali_x11_shm *mali_x11_shm_find(VkSwapchainKHR sc);
-static bool mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index, bool *gated);
 static void mali_x11_shm_drain(struct mali_x11_shm *st, bool force);
 
 #define MALI_DRM_FORMAT_MOD_LINEAR 0ull
@@ -1035,7 +1034,7 @@ present_wait_submit_fence(struct mali_device *dev, uint32_t image_index)
    const long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
    if (wr != 0) {
       /* The frame's submit never completed (device lost or a fault): copying its buffer would present a partial
-       * frame as success. Let wsi's own path report the error. */
+       * frame as success. Do not retry a consumed present wait. */
       fprintf(stderr, "mali_vk: wsi present: image %u submit fence wait %d, not copying\n", image_index, wr);
       return false;
    }
@@ -1137,30 +1136,49 @@ mali_x11_shm_wait_gate(struct mali_x11_shm *st, uint64_t timeout_ns)
 #endif
 }
 
-/* Present one image through the shared segment. Returns false when the image cannot be copied (no CPU map), in
- * which case the caller falls back to wsi's PutImage present. */
+/* Resolve the complete request before consuming any binary semaphore.
+ * A missing map or unsuitable segment must delegate the original, untouched
+ * request. Once waiting starts we may no longer fall through to Mesa. */
+struct mali_shm_copy {
+   struct mali_x11_shm *st;
+   struct wsi_image *img;
+   size_t bytes, off;
+};
+
 static bool
-mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index, bool *gated)
+mali_shm_prepare(struct mali_shm_copy *copy, struct mali_x11_shm *st,
+                 struct wsi_swapchain *chain, uint32_t idx)
 {
-   if (gated)
-      *gated = false;
-#if !defined(VK_USE_PLATFORM_XCB_KHR)
-   (void)chain; (void)image_index;
-   return false;   /* built without XCB: wsi_common_x11's PutImage present handles it */
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+   if (!st || !chain || idx >= st->n_images || idx >= chain->image_count || !st->stride || !st->height)
+      return false;
+   struct wsi_image *img = chain->get_wsi_image(chain, idx);
+   if (!img || !img->cpu_map || img->row_pitches[0] != st->stride)
+      return false;
+   uint64_t bytes = (uint64_t)st->stride * st->height;
+   if (bytes > st->size || idx > (st->size - bytes) / bytes || idx * bytes > UINT32_MAX)
+      return false;
+   *copy = (struct mali_shm_copy){ st, img, (size_t)bytes, (size_t)(idx * bytes) };
+   return true;
 #else
-   struct mali_x11_shm *st = mali_x11_shm_find((VkSwapchainKHR)(uintptr_t)chain);
-   if (!st || !st->active)
-      return false;
-   struct wsi_image *img = chain->get_wsi_image(chain, image_index);
-   if (!img || !img->cpu_map)
-      return false;
-   const size_t off = (size_t)st->stride * st->height * image_index;
-   if (off + (size_t)st->stride * st->height > st->size)
-      return false;
-   if (!present_wait_submit_fence(dev, image_index))
-      return false;
+   (void)copy; (void)st; (void)chain; (void)idx;
+   return false;
+#endif
+}
+
+static void
+mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint32_t image_index,
+                     const struct mali_shm_copy *copy, bool *gated)
+{
+   *gated = false;
+#if !defined(VK_USE_PLATFORM_XCB_KHR)
+   (void)dev; (void)chain; (void)image_index; (void)copy;
+#else
+   struct mali_x11_shm *st = copy->st;
+   struct wsi_image *img = copy->img;
+   const size_t off = copy->off;
    present_image_cpu_sync(dev, mali_image_from_handle(img->image), image_index);
-   memcpy((uint8_t *)st->addr + off, img->cpu_map, (size_t)st->stride * st->height);
+   memcpy((uint8_t *)st->addr + off, img->cpu_map, copy->bytes);
    /* total_width is the *segment* pitch (the server reads rows of that width); src width/height are the image. */
    const uint16_t total_w = (uint16_t)(st->stride / 4);
    xcb_shm_put_image((xcb_connection_t *)st->conn, st->window, st->gc, total_w, st->height, 0, 0, st->width, st->height,
@@ -1195,7 +1213,6 @@ mali_x11_shm_present(struct mali_device *dev, struct wsi_swapchain *chain, uint3
          *gated = true;
    }
    xcb_flush((xcb_connection_t *)st->conn);
-   return true;
 #endif
 }
 
@@ -1782,17 +1799,19 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
       if (sc)
          mali_wsi_present_trace(dev, info->pSwapchains[i], sc, info->pImageIndices[i]);
    }
-   /* Release the images of the previous presents whose GetGeometry reply has arrived: never blocks (design-shm.md A). */
-   for (uint32_t i = 0; i < info->swapchainCount; i++)
-      mali_x11_shm_drain(mali_x11_shm_find(info->pSwapchains[i]), false);
-   /* Software present through our own shared segment: memcpy + XShmPutImage, no image bytes on the socket. */
+   /* Swapchains in a present are distinct. Bound stack space by the
+    * number of registered SHM slots and still drain every mixed batch. */
    {
-      bool all_shm = info->swapchainCount > 0;
-      for (uint32_t i = 0; i < info->swapchainCount; i++)
-         if (!mali_x11_shm_find(info->pSwapchains[i])) {
-            all_shm = false;      /* not all of them are in our segment: let wsi present normally */
-            break;
+      struct mali_shm_copy copies[sizeof mali_x11_shm_slots / sizeof mali_x11_shm_slots[0]];
+      bool all_shm = info->swapchainCount && info->swapchainCount <= sizeof copies / sizeof copies[0];
+      for (uint32_t i = 0; i < info->swapchainCount; i++) {
+         struct mali_x11_shm *st = mali_x11_shm_find(info->pSwapchains[i]);
+         mali_x11_shm_drain(st, false);
+         if (all_shm) {
+            VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
+            all_shm = mali_shm_prepare(&copies[i], st, sc, info->pImageIndices[i]);
          }
+      }
       /* The shortcut copies the image itself and returns before wsi's present, so the app's present semaphores
        * would never be waited on: do it here, with the same CPU-wait semantics the queue submit uses
        * (mali_queue.c:618), and only for the shortcut (the dma-buf path hands the semaphores to wsi). */
@@ -1808,29 +1827,37 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
             const uint64_t val = (tl && tl->pWaitSemaphoreValues) ? tl->pWaitSemaphoreValues[i] : 0;
             VkResult wr = vk_sync_wait(&qdev->vk, vk_semaphore_get_active_sync(sem), val,
                                        VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-            if (wr != VK_SUCCESS)
+            if (wr != VK_SUCCESS) {
+               if (info->pResults)
+                  for (uint32_t j = 0; j < info->swapchainCount; j++)
+                     info->pResults[j] = wr;
                return wr;
+            }
             /* wsi_QueuePresentKHR would have consumed a binary semaphore; this shortcut returns before it, so reset
              * it here or the next submit that waits on it would see a still-signalled semaphore. */
             if (sem->type == VK_SEMAPHORE_TYPE_BINARY)
                vk_semaphore_reset_temporary(&qdev->vk, sem);
          }
       }
+      /* The last submit fence belongs to the queue, not an image. Wait
+       * once after the app semaphores, before copying any part of the batch.
+       * Each copied BO still gets its own device-to-CPU cache maintenance. */
+      if (all_shm && !present_wait_submit_fence(dev, info->pImageIndices[0])) {
+         if (info->pResults)
+            for (uint32_t i = 0; i < info->swapchainCount; i++)
+               info->pResults[i] = VK_ERROR_DEVICE_LOST;
+         return VK_ERROR_DEVICE_LOST;
+      }
       for (uint32_t i = 0; all_shm && i < info->swapchainCount; i++) {
          VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
          const uint32_t idx = info->pImageIndices[i];
-         bool gated = false;
-         const bool shm = sc && mali_x11_shm_find(info->pSwapchains[i]) &&
-                          mali_x11_shm_present(dev, sc, idx, &gated);
-         if (mali_wsi_debug() && sc)
-            mali_wsi_debug_present(dev, sc, idx, shm ? (gated ? "shm+gated" : "shm") : "dma-buf", VK_SUCCESS);
-         if (!shm) {
-            all_shm = false;
-            break;
-         }
+         bool gated;
+         mali_x11_shm_present(dev, sc, idx, &copies[i], &gated);
+         if (mali_wsi_debug())
+            mali_wsi_debug_present(dev, sc, idx, gated ? "shm+gated" : "shm", VK_SUCCESS);
          if (gated)
             continue;   /* released by mali_x11_shm_drain() once the server has read the region (design-shm.md A) */
-         struct wsi_image *img = sc->get_wsi_image(sc, idx);
+         struct wsi_image *img = copies[i].img;
          img->acquired = false;
          img->present_serial = ++sc->present_serial;
          if (sc->release_images)
