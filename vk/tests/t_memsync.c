@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include "mali_backend.h"
+#include "mali_meta_upload.h"
 #include "mali_crc.h"
 #include "internal.h"
 #include "kbase_uapi.h"
@@ -72,6 +73,50 @@ int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
 
 static int fails;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static int
+fail_exec_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo *out)
+{
+   (void)k; (void)size; (void)flags; (void)out;
+   return -ENOMEM;
+}
+
+static void
+test_meta_uploads(const struct mali_backend_ops *b, struct mali_kdev *k)
+{
+   enum { N = MALI_META_NSHADERS + MALI_PRELOAD_FS_SLOTS + 1 };
+   struct mali_meta_uploads cache = {0};
+   struct mali_backend_ops fail = *b;
+   fail.bo_alloc = fail_exec_alloc;
+   uint8_t bin[32] = {0};
+   uint64_t va[N], got = 0;
+   bool ok = true;
+   for (unsigned i = 0; i < N; i++) {
+      bin[0] = i;
+      if (i == N - 1)
+         EXPECT(mali_meta_upload(&cache, &fail, k, bin, sizeof bin, &got) == -ENOMEM && cache.count == i,
+                "failed meta allocation leaves the last slot reusable");
+      if (mali_meta_upload(&cache, b, k, bin, sizeof bin, &va[i]) || cache.count != i + 1 ||
+          memcmp(cache.bo[i].cpu, bin, sizeof bin)) {
+         ok = false;
+         break;
+      }
+   }
+   EXPECT(ok, "all %u distinct meta shader uploads fit", (unsigned)N);
+   if (ok) {
+      bin[0] = N;
+      EXPECT(mali_meta_upload(&cache, b, k, bin, sizeof bin, &got) == -ENOMEM && cache.count == N,
+             "extra distinct binary rejected at capacity");
+      for (unsigned i = N; i-- > 0;) {
+         bin[0] = i;
+         if (mali_meta_upload(&cache, &fail, k, bin, sizeof bin, &got) || got != va[i] || cache.count != N)
+            ok = false;
+      }
+      EXPECT(ok, "full meta cache reuses existing GPU addresses without allocating");
+   }
+   mali_meta_uploads_finish(&cache, b, k);
+   EXPECT(cache.count == 0, "meta cache released");
+}
 
 struct race_ctx {
    const struct mali_backend_ops *b;
@@ -166,6 +211,7 @@ int main(int argc, char **argv)
    struct mali_kdev *k;
    if (b->device_create(&gi, &k)) { printf("FAIL  device_create\n"); return 1; }
 
+   test_meta_uploads(b, k);
    struct mali_bo exp, expc, hl, imp, internal, src;
    int r = 0;
    r |= b->bo_alloc(k, 65536, MALI_BO_EXPORT, &exp);

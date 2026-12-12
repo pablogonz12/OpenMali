@@ -49,6 +49,7 @@ static struct {
 #include "mali_cmd.h"
 #include "mali_event.h"
 #include "mali_meta.h"
+#include "mali_meta_upload.h"
 #include "mali_soft.h"
 #include "vk_command_buffer.h"
 
@@ -99,8 +100,7 @@ struct mali_hwctx {
    struct mali_heap heap;
    uint64_t expected;             /* retire counter value after the last submitted frame */
    unsigned wait_ms;              /* MALI_FRAME_TIMEOUT_MS, default 10000 */
-   struct mali_bo meta_sh[16];    /* M12: uploaded meta shader binaries, freed at device teardown */
-   unsigned n_meta_sh;
+   struct mali_meta_uploads uploads;
    /* async submit: frames in flight (retire counter value + arena range), oldest first */
    struct { uint64_t expected; size_t start; } fl[MALI_MAX_INFLIGHT];
    unsigned nfl;
@@ -115,7 +115,6 @@ struct mali_hwctx {
    unsigned n_pool;
    size_t pool_bytes;
    size_t ovf_off, ovf_last;
-   uint32_t meta_sz[16];          /* byte size of each meta_sh[] upload (dedupe on re-bind) */
    int light_pending;             /* see mali_env.light_pending */
    struct mali_hw hw;             /* what mali_cmd/mali_meta singletons are bound to while this device is the current one */
    struct mali_meta_dev md;
@@ -207,21 +206,7 @@ static int
 meta_upload_shader(void *u, const uint8_t *bin, uint32_t size, uint64_t *va)
 {
    struct mali_hwctx *h = u;
-   if (h->n_meta_sh >= 16)
-      return -ENOMEM;
-   for (unsigned i = 0; i < h->n_meta_sh; i++)   /* re-bind after another device was destroyed: reuse the identical upload */
-      if (h->meta_sz[i] == size && !memcmp(h->meta_sh[i].cpu, bin, size)) {
-         *va = h->meta_sh[i].gpu_va;
-         return 0;
-      }
-   struct mali_bo *bo = &h->meta_sh[h->n_meta_sh];
-   h->meta_sz[h->n_meta_sh] = size;
-   if (mali_device_pdev(h->dev)->backend->bo_alloc(h->dev->kdev, size, MALI_BO_EXEC, bo))
-      return -ENOMEM;
-   h->n_meta_sh++;
-   memcpy(bo->cpu, bin, size);
-   *va = bo->gpu_va;
-   return 0;
+   return mali_meta_upload(&h->uploads, mali_device_pdev(h->dev)->backend, h->dev->kdev, bin, size, va);
 }
 
 static uint64_t g_alloc_bytes;   /* test statistic: bytes asked of hw_alloc (MALI_ALLOC_STATS=<file> writes the running total at each submit) */
@@ -556,8 +541,7 @@ mali_hw_finish(struct mali_device *dev)
          }
    }
    pthread_mutex_unlock(&g_bind_lock);
-   for (unsigned i = 0; i < h->n_meta_sh; i++)
-      be->bo_free(dev->kdev, &h->meta_sh[i]);
+   mali_meta_uploads_finish(&h->uploads, be, dev->kdev);
    if (h->heap_live)
       be->heap_destroy(dev->kdev, &h->heap);
    mali_fprof_finish(&h->fp);
