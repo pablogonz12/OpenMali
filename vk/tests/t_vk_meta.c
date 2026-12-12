@@ -22,6 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "t_bounded_wait.h"
+
 #define W 64
 #define H 64
 
@@ -132,7 +134,7 @@ submit_wait(VkCommandBuffer cb)
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    ResetFences(dev, 1, &fence);
    if (QueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return 0;
-   if (WaitForFences(dev, 1, &fence, VK_TRUE, 20ull * 1000000000ull) != VK_SUCCESS) return 0;
+   if (t_wait_one(WaitForFences, dev, fence, 20ull * 1000000000ull, __func__) != VK_SUCCESS) return 0;
    FreeCommandBuffers(dev, pool, 1, &cb);
    return 1;
 }
@@ -775,7 +777,7 @@ case_inpass(void)
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    ResetFences(dev, 1, &fence);
    CHECK(QueueSubmit(queue, 1, &si, fence) == VK_SUCCESS, "submit");
-   CHECK(WaitForFences(dev, 1, &fence, VK_TRUE, 20ull * 1000000000ull) == VK_SUCCESS, "fence");
+   CHECK(t_wait_one(WaitForFences, dev, fence, 20ull * 1000000000ull, __func__) == VK_SUCCESS, "fence");
    FreeCommandBuffers(dev, pool, 1, &cb);
    if (!g_fake)
       for (int i = 0; i < 256; i += 4) {
@@ -881,7 +883,7 @@ case_argb8srgb(void)
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    ResetFences(dev, 1, &fence);
    CHECK(QueueSubmit(queue, 1, &si, fence) == VK_SUCCESS, "submit");
-   CHECK(WaitForFences(dev, 1, &fence, VK_TRUE, 20ull * 1000000000ull) == VK_SUCCESS, "fence");
+   CHECK(t_wait_one(WaitForFences, dev, fence, 20ull * 1000000000ull, __func__) == VK_SUCCESS, "fence");
    FreeCommandBuffers(dev, pool, 1, &cb);
    if (!g_fake) {
       /* bytes: R,G,B,A; the clear colour is linear, an sRGB target stores the encoded value: 0.5 -> ~0xbc */
@@ -950,7 +952,7 @@ case_view3d2d(void)
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    ResetFences(dev, 1, &fence);
    CHECK(QueueSubmit(queue, 1, &si, fence) == VK_SUCCESS, "submit");
-   CHECK(WaitForFences(dev, 1, &fence, VK_TRUE, 20ull * 1000000000ull) == VK_SUCCESS, "fence");
+   CHECK(t_wait_one(WaitForFences, dev, fence, 20ull * 1000000000ull, __func__) == VK_SUCCESS, "fence");
    FreeCommandBuffers(dev, pool, 1, &cb);
    if (!g_fake) {
       const uint8_t *p = (const uint8_t *)rd.p;

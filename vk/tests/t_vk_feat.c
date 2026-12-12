@@ -19,6 +19,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "t_bounded_wait.h"
+
 #define W 256
 #define H 256
 
@@ -244,7 +246,7 @@ cb_submit(struct tgt *t, VkCommandBuffer cb)
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
    VkResult r = QueueSubmit(queue, 1, &si, t->fence);
    CHECK(r == VK_SUCCESS, "submit = %d", r);
-   r = WaitForFences(dev, 1, &t->fence, VK_TRUE, 20000000000ull);
+   r = t_wait_one(WaitForFences, dev, t->fence, 20000000000ull, __func__);
    CHECK(r == VK_SUCCESS, "wait = %d", r);
    g_rf(dev, 1, &t->fence);
    return 1;
