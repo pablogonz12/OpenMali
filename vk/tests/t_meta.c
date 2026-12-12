@@ -99,6 +99,53 @@ static void t_buffer_copy(void)
    }
 }
 
+/* Check both the chosen shader path and every byte, including row and slice padding.
+ * Both surfaces cross the 4 KiB descriptor rebase. Pitches only matter on axes in use. */
+static void t_copy_words(void)
+{
+   static const struct {
+      uint32_t bs, w, h, z, so, d0, sr, dr, ss, ds;
+      bool word;
+   } cases[] = {
+      { 1, 128, 3, 2, 4, 8, 136, 144, 448, 480, true },
+      { 2,  66, 3, 2, 4, 8, 136, 144, 448, 480, true },
+      { 1, 128, 1, 1, 4, 8, 133, 139, 441, 459, true },
+      { 1, 127, 3, 2, 4, 8, 136, 144, 448, 480, false },
+      { 2,  65, 3, 2, 4, 8, 136, 144, 448, 480, false },
+      { 1, 128, 3, 2, 1, 8, 136, 144, 448, 480, false },
+      { 2,  64, 3, 2, 4, 2, 136, 144, 448, 480, false },
+      { 1, 128, 3, 2, 4, 8, 137, 144, 448, 480, false },
+      { 2,  64, 3, 2, 4, 8, 136, 146, 448, 480, false },
+      { 1, 128, 3, 2, 4, 8, 136, 144, 449, 480, false },
+      { 2,  64, 3, 2, 4, 8, 136, 144, 448, 482, false },
+   };
+   const size_t n = 8192;
+   uint8_t *a = mk(n, 1), *b = mk(n, 99), *e = malloc(n);
+   for (size_t j = 0; j < n; j++) a[j] ^= (uint8_t)(j >> 8);
+   for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+      const uint32_t bs = cases[i].bs, w = cases[i].w, h = cases[i].h, z = cases[i].z;
+      struct mali_meta_surf s = S(a, n, 4096 + cases[i].so, cases[i].sr, cases[i].ss);
+      struct mali_meta_surf d = S(b, n, 4096 + cases[i].d0, cases[i].dr, cases[i].ds);
+      struct mali_meta_list l = { 0 };
+      memset(b, 0x55, n);
+      memcpy(e, b, n);
+      for (uint32_t k = 0; k < z; k++)
+         for (uint32_t y = 0; y < h; y++)
+            memcpy(e + d.off + k * d.slice + y * d.row, a + s.off + k * s.slice + y * s.row, w * bs);
+      CHECK(!mali_meta_plan_copy(&l, &d, &s, bs, w, h, z) && l.n == 1, "word copy plan %u", i);
+      if (l.n == 1) {
+         const uint32_t *p = l.j[0].push;
+         uint32_t bpt = cases[i].word ? 4 : bs;
+         CHECK(p[10] == (uint32_t)cases[i].word && p[9] == bpt && p[6] == w * bs / bpt, "word copy path %u", i);
+         CHECK(l.j[0].groups[0] == (w * bs / bpt * h * z + 63) / 64, "word copy groups %u", i);
+         run(&l);
+         CHECK(!memcmp(b, e, n), "word copy bytes %u", i);
+      }
+      mali_meta_list_free(&l);
+   }
+   free(a); free(b); free(e);
+}
+
 static void t_fill_update(void)
 {
    uint8_t *b = mk(4096, 5), *e = malloc(4096);
@@ -383,6 +430,7 @@ int main(int argc, char **argv)
    t_compile(13);
    t_materialize();
    t_buffer_copy();
+   t_copy_words();
    t_fill_update();
    t_narrow_rect();
    t_image_copy();
