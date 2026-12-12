@@ -262,6 +262,13 @@ void main() {
    uint n = ncomp();
    uint bpp = isf() ? 4u * n : n;
    uint o = p.dst_off + uint(oy) * p.dst_row + uint(ox) * bpp;
+   // An aligned four-byte pixel owns this whole word. Keep the existing
+   // rounding and channel order. All shared words still use put8.
+   if (!isf() && n == 4u && (o & 3u) == 0u) {
+      uvec4 q = uvec4(clamp(v, 0.0, 1.0) * 255.0 + 0.5);
+      dst.d[o >> 2] = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
+      return;
+   }
    for (uint c = 0u; c < n; c++) {
       if (isf()) dst.d[(o >> 2) + c] = floatBitsToUint(v[c]);
       else put8(o + c, uint(clamp(v[c], 0.0, 1.0) * 255.0 + 0.5));
