@@ -1,5 +1,7 @@
 # tools/megabonk: Megabonk (Steam 3405340) on OUR driver, one command
 
+For a running session, see the [Linux FEX, WineD3D and DXVK route probe](ROUTES.md). It can check the active renderer without changing Steam options or driver features.
+
 ```
 tools/megabonk/run.sh <alias> [--wait 90] [--secs 60] [--no-gs] [--no-cull] [--no-descidx] [--farm] [--dry-run] [--out DIR]
 tools/megabonk/test_megabonk.py          # host only, no phone: python3 -I tools/megabonk/test_megabonk.py
