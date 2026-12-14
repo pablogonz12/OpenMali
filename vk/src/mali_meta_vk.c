@@ -8,7 +8,6 @@
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,71 +40,22 @@ mark_dst_img(struct mali_cmd_buffer *cmd, struct mali_image *img)
 }
 
 /* ---- per command buffer persistent memory (descriptor sets, staged update data) ---- */
-static pthread_mutex_t g_tab_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Entries are individually heap allocated: mem_of() hands the pointer out and the caller uses it after g_tab_lock is dropped, so it must survive another
- * command buffer growing the table (realloc) or being forgotten (swap-remove) in the meantime. */
-struct tab_ent { const void *cmd; struct mali_meta_mem mem; };
-static struct tab_ent **g_tab;
-static unsigned g_ntab, g_captab;
-
-static struct mali_meta_mem *
-mem_of(const void *cmd)
-{
-   struct mali_meta_mem *r = NULL;
-   pthread_mutex_lock(&g_tab_lock);
-   for (unsigned i = 0; i < g_ntab; i++)
-      if (g_tab[i]->cmd == cmd)
-         r = &g_tab[i]->mem;
-   if (!r) {
-      if (g_ntab == g_captab) {
-         unsigned nc = g_captab ? g_captab * 2 : 8;
-         struct tab_ent **n = realloc(g_tab, nc * sizeof *n);
-         if (!n) {
-            pthread_mutex_unlock(&g_tab_lock);
-            return NULL;
-         }
-         g_tab = n;
-         g_captab = nc;
-      }
-      struct tab_ent *e = calloc(1, sizeof *e);
-      if (!e) {
-         pthread_mutex_unlock(&g_tab_lock);
-         return NULL;
-      }
-      e->cmd = cmd;
-      g_tab[g_ntab++] = e;
-      r = &e->mem;
-   }
-   pthread_mutex_unlock(&g_tab_lock);
-   return r;
-}
 
 /* R4: loadOp LOAD (see mali_meta_preload). */
 int
 mali_meta_vk_preload(struct mali_cmd_buffer *cmd, enum mali_preload_kind kind, const struct mali_preload_src *src, struct mali_draw *d)
 {
-   struct mali_meta_mem *m = mem_of(cmd);
-   return m ? mali_meta_preload(m, kind, src, d) : -ENOMEM;
+   return mali_meta_preload(&cmd->meta_mem, kind, src, d);
 }
 
 /* Wiring: call from the command buffer reset and destroy paths (after the work was waited for). */
 void
-mali_meta_cmd_forget(const void *cmd)
+mali_meta_cmd_forget(struct mali_cmd_buffer *cmd)
 {
-   pthread_mutex_lock(&g_tab_lock);
-   for (unsigned i = 0; i < g_ntab; i++)
-      if (g_tab[i]->cmd == cmd) {
-         mali_meta_mem_release(&g_tab[i]->mem);
-         free(g_tab[i]);
-         g_tab[i] = g_tab[--g_ntab];
-         break;
-      }
-   if (!g_ntab) {   /* last command buffer gone: drop the table too (it was the 192-byte LeakSanitizer finding in t_vk_draw) */
-      free(g_tab);
-      g_tab = NULL;
-      g_captab = 0;
-   }
-   pthread_mutex_unlock(&g_tab_lock);
+   /* A failed resource allocation can leave an empty, allocated list. An untouched
+    * command buffer has no list and needs no call into the device allocator. */
+   if (cmd->meta_mem.a)
+      mali_meta_mem_release(&cmd->meta_mem);
 }
 
 static void
@@ -139,14 +89,13 @@ emit(struct mali_cmd_buffer *cmd, struct mali_meta_list *l, int plan_err, const 
     * in-order CS ring. Legal Vulkan, no longer an error. */
    if (cmd->in_render && getenv("MALI_META_DBG"))
       fprintf(stderr, "mali_meta_vk: %s deferred to the end of the render pass\n", op);
-   struct mali_meta_mem *mem = mem_of(cmd);
    if (getenv("MALI_META_DBG")) fprintf(stderr, "mali_meta_vk: %s: emit %u jobs\n", op, l->n);
    for (unsigned i = 0; i < l->n; i++) {
       struct mali_frame f;
       memset(&f, 0, sizeof f);
       f.compute = true;
       f.profile_meta = true;
-      int r = mem ? mali_meta_materialize(&l->j[i], mem, &f.disp) : -ENOMEM;
+      int r = mali_meta_materialize(&l->j[i], &cmd->meta_mem, &f.disp);
       if (r) {
          fprintf(stderr, "mali_vk: %s: materialize failed (%d) -> %s\n", op, r,
                  r == -ENOMEM ? "VK_ERROR_OUT_OF_DEVICE_MEMORY" : "VK_ERROR_FEATURE_NOT_PRESENT");
