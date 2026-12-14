@@ -7,6 +7,7 @@
  * Usage: t_bc [-v] [--no-gpu] [--gen-golden <out.h>]. GPU VAs are host pointers in 1/2; 3 needs a Vulkan loader + ICD (skipped, not failed, otherwise). */
 #include "../src/mali_bc.h"
 #include "../src/mali_compile.h"
+#include "../src/mali_meta.h"
 #include "t_bc_vec.h"
 #include "t_etc2_ref.h"
 
@@ -172,6 +173,49 @@ static void t_layout(void)
    CHECK(mali_bc_layout_init(VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 16384, 16384, 1 }, 1, 8, &l) == -ERANGE, "range");
 }
 
+/* The CPU decoder chooses by format, so test the shader mode at the two
+ * pack boundaries independently of any software-reference pixel results. */
+static void t_bc1_mode_pack(void)
+{
+   static const struct { VkFormat format; uint32_t mode; } cases[] = {
+      { VK_FORMAT_BC1_RGB_UNORM_BLOCK, 3 },
+      { VK_FORMAT_BC1_RGB_SRGB_BLOCK, 3 },
+      { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 0 },
+      { VK_FORMAT_BC1_RGBA_SRGB_BLOCK, 0 },
+   };
+   const VkExtent3D extent = { 4, 4, 1 };
+   for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      struct mali_bc_layout layout;
+      const unsigned format = cases[i].format;
+      int r = mali_bc_layout_init(cases[i].format, VK_IMAGE_TYPE_2D, extent, 1, 1, &layout);
+      CHECK(r == 0, "BC1 format %u mode layout: %d", format, r);
+      if (r)
+         continue;
+
+      struct mali_bc_list bc = { 0 };
+      r = mali_bc_plan_decode(&bc, &layout, 0, 0, 0, 1, (VkOffset3D){ 0 }, extent);
+      CHECK(r == 0 && bc.n == 1, "BC1 format %u mode plan: %d, jobs=%u", format, r, bc.n);
+      if (!r && bc.n == 1) {
+         const struct mali_bc_job *job = &bc.j[0];
+         CHECK(job->sh == MALI_BC_BC1 && job->push_bytes == 48 && job->push[9] == cases[i].mode,
+               "BC1 format %u planned shader=%u push=%u mode=%u expected=%u",
+               format, (unsigned)job->sh, job->push_bytes, job->push[9], cases[i].mode);
+         struct mali_meta_list meta = { 0 };
+         r = mali_meta_list_add_bc(&meta, job);
+         CHECK(r == 0 && meta.n == 1, "BC1 format %u mode meta: %d, jobs=%u", format, r, meta.n);
+         if (!r && meta.n == 1) {
+            const struct mali_meta_job *packed = &meta.j[0];
+            CHECK(packed->sh == MALI_META_BC_FIRST + MALI_BC_BC1 && packed->push_bytes == 48 &&
+                  packed->push[9] == cases[i].mode,
+                  "BC1 format %u packed shader=%u push=%u mode=%u expected=%u",
+                  format, (unsigned)packed->sh, packed->push_bytes, packed->push[9], cases[i].mode);
+         }
+         mali_meta_list_free(&meta);
+      }
+      mali_bc_list_free(&bc);
+   }
+}
+
 static void t_planner(void)
 {
    struct mali_bc_layout l;
@@ -269,6 +313,70 @@ static void run_ref(const struct mali_bc_list *jl)
    for (unsigned i = 0; i < jl->n; i++) mali_bc_ref_run(&jl->j[i], mesa_dec);
 }
 
+/* Khronos Data Format 1.3.1 §18.1, Table 105: RGB565 endpoints only, so
+ * both valid endpoint orders give the same opaque RGBA8 bytes. The manual
+ * golden is independent of mesa_dec; replace the same block/shadow for A'. */
+static void t_bc1_rgb_endpoints(void)
+{
+   const int checks_before = g_checks, failures_before = g_fail;
+   static const uint8_t blocks[][8] = {
+      {0x00, 0xf8, 0x1f, 0x00, 0x54, 0x01, 0x10, 0x44}, /* A */
+      {0x1f, 0x00, 0x00, 0xf8, 0x01, 0x54, 0x45, 0x11}, /* B: swap endpoints and codes */
+      {0x00, 0xf8, 0x1f, 0x00, 0x55, 0x01, 0x10, 0x44}, /* A': first code flipped */
+   };
+   static const char *const names[] = { "A", "B", "A-prime" };
+   static const uint8_t rgba[2][4] = { {255, 0, 0, 255}, {0, 0, 255, 255} };
+   static const uint8_t answer[16] = { 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1 };
+   const VkExtent3D extent = { 4, 4, 1 };
+   struct mali_bc_layout l;
+   const int layout = mali_bc_layout_init(VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_IMAGE_TYPE_2D, extent, 1, 1, &l);
+   CHECK(layout == 0, "BC1 RGB endpoint fixture layout: %d", layout);
+   if (layout)
+      return;
+
+   uint8_t *mem = malloc(l.size);
+   CHECK(mem != NULL, "BC1 RGB endpoint fixture allocation");
+   if (!mem)
+      return;
+   memset(mem, 0xee, l.size);
+   struct mali_bc_list jobs = { 0 };
+   const int plan = mali_bc_plan_decode(&jobs, &l, (uint64_t)(uintptr_t)mem, 0, 0, 1, (VkOffset3D){ 0 }, extent);
+   CHECK(plan == 0 && jobs.n == 1, "BC1 RGB endpoint fixture plan: %d, jobs=%u", plan, jobs.n);
+   if (plan == 0 && jobs.n == 1) {
+      uint8_t first[16][4];
+      uint8_t *src = mem + l.comp.base + l.comp.lv[0].off;
+      uint8_t *dst = mem + l.shadow.base + l.shadow.lv[0].off;
+      const uint32_t row = l.shadow.lv[0].row;
+      for (unsigned arm = 0; arm < sizeof blocks / sizeof blocks[0]; arm++) {
+         /* A and B have equal answers. Poison before B to detect a missed decode,
+          * then keep the decoded pixels intact for the A' overwrite check. */
+         if (arm == 1)
+            for (unsigned y = 0; y < 4; y++)
+               memset(dst + y * row, 0xee, 4 * sizeof rgba[0]);
+         memcpy(src, blocks[arm], sizeof blocks[arm]);
+         run_ref(&jobs);
+         unsigned wrong = 0, changed = 0;
+         for (unsigned i = 0; i < 16; i++) {
+            const uint8_t *got = dst + (i / 4) * row + (i % 4) * sizeof rgba[0];
+            const unsigned color = answer[i] ^ (arm == 2 && i == 0);
+            if (memcmp(got, rgba[color], sizeof rgba[0]))
+               wrong |= 1u << i;
+            if (arm == 0)
+               memcpy(first[i], got, sizeof first[i]);
+            else if (memcmp(got, first[i], sizeof first[i]))
+               changed |= 1u << i;
+         }
+         CHECK(wrong == 0, "BC1 RGB endpoints %s: wrong texels 0x%04x", names[arm], wrong);
+         if (arm != 0)
+            CHECK(changed == (arm == 2 ? 1u : 0u), "BC1 RGB endpoints %s: changed texels 0x%04x", names[arm], changed);
+      }
+   }
+   if (g_checks - checks_before == 8 && g_fail == failures_before)
+      puts("t_bc: BC1_RGB_ENDPOINTS_PASS checks=8 overwrite_mask=0x0001");
+   mali_bc_list_free(&jobs);
+   free(mem);
+}
+
 extern void util_format_etc1_rgb8_unpack_rgba_8unorm(uint8_t *, unsigned, const uint8_t *, unsigned, unsigned, unsigned);
 
 /* the C port of the ETC2 decoder against Mesa's real ETC1 decoder, on every block that is valid ETC1 (individual, or differential in range) */
@@ -294,6 +402,7 @@ static void t_etc1_cross(void)
 
 static void t_ref(void)
 {
+   t_bc1_rgb_endpoints();
    t_etc1_cross();
    for (int i = 0; i < NEVERY; i++) {
       VkFormat f = every(i);
@@ -322,20 +431,37 @@ static void t_ref(void)
          mali_bc_list_free(&jl);
          free(im.mem);
       }
-      /* sub-region: blocks (1..3, 1..2) of level 1, layer 1 only; everything else must keep the 0xaa pattern */
+      /* Only the two target blocks of level 1, layer 1 may change. */
       {
          struct img im = mk_img(f, VK_IMAGE_TYPE_2D, (VkExtent3D){ 32, 24, 1 }, 2, 2, 300 + i);
          struct mali_bc_list jl = { 0 };
          struct mali_bc_layout *l = &im.lay;
-         /* level 1 is 16x12: region x 4..12, y 4..8 */
-         CHECK(mali_bc_plan_decode(&jl, l, (uint64_t)(uintptr_t)im.mem, 1, 1, 1, (VkOffset3D){ 4, 4, 0 }, (VkExtent3D){ 8, 4, 1 }) == 0, "%s region plan", l->fmt->name);
-         unsigned sh_before = count_pattern(&im, l->shadow.base, l->size);
+         const struct mali_bc_level *s1 = &l->shadow.lv[1];
+         const uint64_t o1 = l->shadow.base + l->shadow.array_stride + s1->off;
+         /* Use the requested rectangle, not the planner's pushed offsets, as
+          * the write allowlist. Level 1 is 16x12: x [4,12), y [4,8). */
+         const uint64_t row_bytes = 8u * l->fmt->shadow_bpt;
+         const uint64_t first_row = o1 + 4ull * s1->row + 4u * l->fmt->shadow_bpt;
+         uint8_t *before = NULL;
+         if (!row_bytes || s1->row < row_bytes || first_row > l->size ||
+             3ull * s1->row + row_bytes > l->size - first_row) {
+            CHECK(0, "%s invalid expected footprint", l->fmt->name);
+            goto done;
+         }
+         before = malloc(l->size);
+         if (!before) {
+            CHECK(0, "%s region snapshot allocation", l->fmt->name);
+            goto done;
+         }
+         memcpy(before, im.mem, l->size);
+         int plan = mali_bc_plan_decode(&jl, l, (uint64_t)(uintptr_t)im.mem, 1, 1, 1,
+                                        (VkOffset3D){ 4, 4, 0 }, (VkExtent3D){ 8, 4, 1 });
+         CHECK(plan == 0, "%s region plan", l->fmt->name);
+         if (plan) goto done;
          run_ref(&jl);
          unsigned bad = verify(&im, 4, 4, 12, 8, 1, 1, 1);
          CHECK(bad == 0, "%s region: %u mismatches", l->fmt->name, bad);
-         /* texels outside: layer 0, level 0, and the rest of level 1 of layer 1 are untouched */
-         const struct mali_bc_level *s1 = &l->shadow.lv[1];
-         uint64_t o1 = l->shadow.base + l->shadow.array_stride + s1->off;
+         /* Keep coordinate-specific diagnostics for the target subresource. */
          for (uint32_t y = 0; y < s1->h; y++)
             for (uint32_t x = 0; x < s1->w; x++) {
                if (x >= 4 && x < 12 && y >= 4 && y < 8) continue;
@@ -345,13 +471,23 @@ static void t_ref(void)
                CHECK(ok, "%s region leaked to (%u,%u)", l->fmt->name, x, y);
                if (!ok) goto done;
             }
-         /* exactly 2x1 blocks... = 8x4 texels * bpt bytes changed in shadow (a 0xaa texel byte in decoded data is possible: count with slack) */
-         {
-            unsigned after = count_pattern(&im, l->shadow.base, l->size);
-            unsigned expect_changed = 8 * 4 * l->fmt->shadow_bpt;
-            CHECK(sh_before - after <= expect_changed && sh_before - after + expect_changed / 4 + 8 >= expect_changed, "%s changed bytes %u (expected ~%u)", l->fmt->name, sh_before - after, expect_changed);
+         /* Compare every gap between the four allowed spans. This checks
+          * compressed data, other subresources, row padding, and allocation
+          * gaps too; a decoded 0xaa byte inside a span is not an error. */
+         uint64_t start = 0, changed = l->size;
+         for (unsigned row = 0; row <= 4; ++row) {
+            const uint64_t end = row < 4 ? first_row + (uint64_t)row * s1->row : l->size;
+            if (memcmp(before + start, im.mem + start, end - start)) {
+               while (start < end && before[start] == im.mem[start]) ++start;
+               changed = start;
+               break;
+            }
+            if (row < 4) start = end + row_bytes;
          }
+         CHECK(changed == l->size, "%s changed byte outside region at %llu",
+               l->fmt->name, (unsigned long long)changed);
       done:
+         free(before);
          mali_bc_list_free(&jl);
          free(im.mem);
       }
@@ -644,6 +780,7 @@ int main(int argc, char **argv)
    printf("t_bc: formats\n");   t_formats();
    printf("t_bc: layout\n");    t_layout();
    printf("t_bc: planner\n");   t_planner();
+   t_bc1_mode_pack();
    printf("t_bc: reference vs Mesa decoders\n"); t_ref();
    if (!no_gpu) { printf("t_bc: shaders on the host GPU\n"); t_gpu(); }
    printf("t_bc: shader compile (v11, v13)\n"); t_compile();

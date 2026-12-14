@@ -10,6 +10,10 @@ static int fails;
 int main(void)
 {
 	uint32_t z[KB_ZSD_SIZE / 4];
+	uint64_t gate = kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER);
+	CHECK(gate == 0x3500444610000000ull, "SYNC_WAIT64 gate encoding: %llx", (unsigned long long)gate);
+	CHECK((gate >> 56) == 53 && ((gate >> 40) & 0xff) == 68 && ((gate >> 32) & 0xff) == 70 &&
+	      ((gate >> 28) & 0xf) == 1 && !(gate & 1), "SYNC_WAIT64 opcode/registers/condition/error flag");
 
 	kb_v10 = 0;
 	CHECK(kb_cs_set_state_imm32(KB_CS_SB_SEL_ENDPOINT, 3) == 0x1c00000000000003ull + (0ull << 32), "v11 SET_STATE_IMM32 endpoint 3: %llx", (unsigned long long)kb_cs_set_state_imm32(KB_CS_SB_SEL_ENDPOINT, 3));

@@ -16,9 +16,18 @@ case $PH in cmf) export CMF_SERIAL=${CMF_SERIAL:-$S};; poco) export POCO_SERIAL=
 cd ~/Projects/mali-gaming; M=$(mktemp); trap 'rm -f "$M"' EXIT
 # qdrv writes to the runs/quick of the repo scripts/quick points at (MediaDeck), not necessarily of cwd; QUICK_RUNS_DIR overrides
 if [ -n "${QUICK_RUNS_DIR:-}" ]; then RD=$(readlink -f "$QUICK_RUNS_DIR"); else RD=$(readlink -f scripts/quick); RD=${RD%/scripts/quick}/runs/quick; fi
+# Preserve the runner's status, not tee's. A partial/write-before-timeout receipt is not a successful transport.
+set +e
 timeout 280 scripts/quick/qdrv $PH $V/tests/valguest.sh --keep 2>&1 | tail -1 | tee /dev/stderr >/dev/null
+qdrv_status=${PIPESTATUS[0]}
+set -e
 # THIS run's result only: this phone's file written after we started. `ls -t | head -1` over every phone returned an older job's (or another phone's)
 # result whenever qdrv failed before writing one (e.g. "session not READY"), so a smoke could fail with a foreign job's test line
 R=$(find "$RD" -maxdepth 1 -name "????????-??????-$PH-drv-valguest.sh.jsonl" -newer "$M" | sort | tail -1)
 [ -n "$R" ] || { echo "NO RESULT: qdrv wrote no $PH valguest result for this run (phone session not ready?); see the qdrv line above" >&2; exit 74; }
+# Preserve the established no-result exit above for unavailable/suspended sessions.
+if [ "$qdrv_status" -ne 0 ]; then
+    echo "qdrv failed (rc=$qdrv_status); discarding the receipt from the aborted guest run" >&2
+    exit 78
+fi
 cat "$R"

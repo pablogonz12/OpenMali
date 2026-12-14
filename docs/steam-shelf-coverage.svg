@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="253" viewBox="0 0 760 253" role="img" aria-labelledby="title desc">
+<title id="title">SurfaceFlinger histogram coverage</title>
+<desc id="desc">Share of sampling time accounted for by histogram intervals. Both X4 samples are incomplete and rejected.</desc>
+<rect width="760" height="253" fill="#fff"/>
+<g font-family="sans-serif" fill="#17202a">
+<text x="20" y="28" font-size="20" font-weight="bold">Steam shelf: histogram coverage</text>
+<text x="20" y="50" font-size="13">Share of sample accounted for by intervals · not frame rate</text>
+<path d="M165.0 73V207" stroke="#d9e1e8"/>
+<text x="165.0" y="229" text-anchor="middle" font-size="12">0%</text>
+<path d="M285.0 73V207" stroke="#d9e1e8"/>
+<text x="285.0" y="229" text-anchor="middle" font-size="12">25%</text>
+<path d="M405.0 73V207" stroke="#d9e1e8"/>
+<text x="405.0" y="229" text-anchor="middle" font-size="12">50%</text>
+<path d="M525.0 73V207" stroke="#d9e1e8"/>
+<text x="525.0" y="229" text-anchor="middle" font-size="12">75%</text>
+<path d="M645.0 73V207" stroke="#d9e1e8"/>
+<text x="645.0" y="229" text-anchor="middle" font-size="12">100%</text>
+<text x="150" y="93" text-anchor="end" font-size="13">X8</text>
+<rect x="165" y="79" width="462.98" height="17" fill="#596a88"/>
+<text x="634.98" y="92" font-size="12">96.5%</text>
+<text x="150" y="125" text-anchor="end" font-size="13">CMF</text>
+<rect x="165" y="111" width="475.01" height="17" fill="#596a88"/>
+<text x="647.01" y="124" font-size="12">99.0%</text>
+<text x="150" y="157" text-anchor="end" font-size="13">X4</text>
+<rect x="165" y="143" width="182.10" height="17" fill="#ad4532"/>
+<text x="354.10" y="156" font-size="12">37.9% · rejected</text>
+<text x="150" y="189" text-anchor="end" font-size="13">X4 follow-up</text>
+<rect x="165" y="175" width="212.17" height="17" fill="#ad4532"/>
+<text x="384.17" y="188" font-size="12">44.2% · rejected</text>
+</g></svg>

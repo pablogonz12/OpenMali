@@ -10,6 +10,7 @@ CC_A64=${CC_A64:-$PWD/../../droidtest/tools/cc-aarch64-glibc}
 SRC="src/ctx.c src/bo.c src/queue.c src/sync.c src/fb.c src/heap.c src/draw.c"
 what=${1:-all}
 if [ "$what" = native ] || [ "$what" = all ]; then
+  ${CC:-cc} $CFLAGS -o out/kb-kcpu-probe-native tools/kb-kcpu-probe.c $SRC
   ${CC:-cc} $CFLAGS -o out/t_submit-native tests/t_submit.c $SRC
   ${CC:-cc} $CFLAGS -o out/t_clear-native tests/t_clear.c $SRC
   ${CC:-cc} $CFLAGS -o out/t_triangle-native tests/t_triangle.c $SRC -lm
@@ -19,6 +20,7 @@ if [ "$what" = native ] || [ "$what" = all ]; then
   echo "built out/t_submit-native out/t_clear-native out/t_triangle-native out/t_uniform-native out/t_depth-native"
 fi
 if [ "$what" = aarch64 ] || [ "$what" = all ]; then
+  "$CC_A64" $CFLAGS -Wl,--as-needed -o out/kb-kcpu-probe-aarch64 tools/kb-kcpu-probe.c $SRC
   "$CC_A64" $CFLAGS -Wl,--as-needed -o out/t_submit-aarch64 tests/t_submit.c $SRC
   "$CC_A64" $CFLAGS -Wl,--as-needed -o out/t_clear-aarch64 tests/t_clear.c $SRC
   "$CC_A64" $CFLAGS -Wl,--as-needed -o out/t_triangle-aarch64 tests/t_triangle.c $SRC -lm

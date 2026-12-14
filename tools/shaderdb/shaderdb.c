@@ -152,7 +152,8 @@ main(int argc, char **argv)
          fflush(stdout);
          pid_t pid = fork();
          if (pid == 0) {
-            if (!getenv("SHADERDB_V")) freopen("/dev/null", "w", stderr);
+            if (!getenv("SHADERDB_V") && !freopen("/dev/null", "w", stderr))
+               _exit(1); /* stderr may be closed; the parent reports an ERR row */
             double t[15]; struct mali_compiled c; char err[256] = ""; int rc = 0, ok = 0;
             for (int k = 0; k < reps; k++) {
                double t0 = now();

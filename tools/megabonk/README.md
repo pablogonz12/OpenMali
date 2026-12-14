@@ -25,8 +25,10 @@ try `--dry-run` first: it prints every command and runs nothing.
    RESTARTED session (driver pref, debug, vkBridge, env list, `driver-setup.txt` tail, guest `vulkaninfo driverName`) and the run **refuses before the launch** if it says bridge/panvk/conflict.
 4. `launch 3405340 --wait`, sleep `--wait` s.
 5. `droiddeckctl pacing --seconds 60` (SurfaceFlinger present-to-present histogram of the game layer, same as bench.sh/qgame). Prints
-   avg fps, 1% low (1000 / p99 interval) and % frames <= 8.3 ms (the histogram has 1 ms bins: counted as <= 8 ms), with the
-   `DRIVER-EVIDENCE` line. If the game is not focused or no frames arrive it prints the first DXVK/Vulkan error lines instead.
+   the collector-reported layer cadence (`fpsOnScreen`) when available, separately from any unverified count / requested-duration estimate.
+   The interval histogram still reports a p99-derived 1% low estimate and the share in bins <= 8 ms. Neither a reported layer rate
+   nor a requested-duration estimate establishes unique app frames actually shown on screen. The `DRIVER-EVIDENCE` gate is unchanged.
+   If the game is not focused or no frames arrive it prints the first DXVK/Vulkan error lines instead.
 6. Restore (EXIT trap, once armed): quit the game, `debug=off driver=bridge`, `qrestore <alias>` (stops the session, clears env, vkBridge=true). The contract is a reset to the MediaDeck default (MaliBridge, Debug off), the same state farmd leaves after a hold, not a replay of the incoming values.
 
 ## Evidence rule

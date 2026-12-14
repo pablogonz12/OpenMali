@@ -16,6 +16,8 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +31,7 @@
 #include <unistd.h>
 
 #include "kbase_uapi.h"
+#include <stdbool.h>
 
 #define FAKE_BASE 0x5f00000000ull
 #define MAXFD 4096
@@ -36,7 +39,8 @@ enum { FD_NONE = 0, FD_MALI, FD_HEAP, FD_DMABUF };
 static unsigned char fdt[MAXFD];
 
 enum { R_BO = 1, R_IMPORT, R_USERIO, R_HEAPCTX, R_CHUNK, R_TRACK };
-struct region { uint64_t va; size_t len; int kind; uint32_t flags; int live; int q; uint64_t freed_seq; void *cpu; };
+/* shadow: the fake "GPU cache" copy of a BO, see kb_fake_gpu_write() */
+struct region { uint64_t va; size_t len; int kind; uint32_t flags; int live; int q; uint64_t freed_seq; void *cpu; void *shadow; };
 static struct region reg[1024];
 static int nreg;
 static uint64_t next_va = FAKE_BASE, next_exec = 0x20000000ull, cookie_n;
@@ -50,6 +54,184 @@ static unsigned arch = 11;
 static FILE *dump;
 static unsigned kick_no;
 static const char *mutate;
+static struct region *find(uint64_t va);
+
+/* Opt-in KCPU execution model. Unlike the stream-dump fake, this owns one
+ * worker per KCPU queue, retains dup'd fence fds, and executes commands FIFO.
+ * It does not model GPU execution or real kernel timeout. Error propagation
+ * below is an unverified model, not evidence of vendor-kernel behavior. */
+enum { FAKE_KCPU_QUEUES = 16, FAKE_KCPU_COMMANDS = 256 };
+struct fake_kcpu_cmd {
+	unsigned type;
+	int fd;
+	uint64_t *addr, value;
+	bool add;
+};
+struct fake_kcpu_queue {
+	bool used, stop, failed;
+	int owner, cancel;
+	pthread_t thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t cv;
+	struct fake_kcpu_cmd commands[FAKE_KCPU_COMMANDS];
+	unsigned head, count;
+};
+static struct fake_kcpu_queue fake_kcpu[FAKE_KCPU_QUEUES];
+static pthread_mutex_t fake_kcpu_table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *
+fake_kcpu_worker(void *arg)
+{
+	struct fake_kcpu_queue *q = arg;
+	bool fence_error = false;
+	for (;;) {
+		pthread_mutex_lock(&q->mutex);
+		while (!q->stop && !q->count)
+			pthread_cond_wait(&q->cv, &q->mutex);
+		if (q->stop) { pthread_mutex_unlock(&q->mutex); break; }
+		struct fake_kcpu_cmd c = q->commands[q->head];
+		q->head = (q->head + 1) % FAKE_KCPU_COMMANDS;
+		q->count--;
+		pthread_mutex_unlock(&q->mutex);
+		if (c.type == BASE_KCPU_COMMAND_TYPE_FENCE_WAIT) {
+			struct pollfd fds[2] = { { c.fd, POLLIN, 0 }, { q->cancel, POLLIN, 0 } };
+			int r;
+			do { r = poll(fds, 2, -1); } while (r < 0 && errno == EINTR);
+			close(c.fd);
+			if (r <= 0 || (fds[1].revents & POLLIN) ||
+			    !(fds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+				pthread_mutex_lock(&q->mutex);
+				if (!q->stop) q->failed = true;
+				pthread_mutex_unlock(&q->mutex);
+				break;
+			}
+			/* POLLHUP is a test-only error fence (closed pipe writer).
+			 * Vendor fence-error -> CQS semantics remain UNVERIFIED. */
+			fence_error |= (fds[0].revents & (POLLERR | POLLHUP)) != 0;
+		} else if (c.type == BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION) {
+			if (fence_error)
+				__atomic_store_n((uint32_t *)((char *)c.addr + 8), 1, __ATOMIC_RELEASE);
+			if (c.add) __atomic_fetch_add(c.addr, c.value, __ATOMIC_RELEASE);
+			else __atomic_store_n(c.addr, c.value, __ATOMIC_RELEASE);
+		} else if (c.type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
+			uint64_t one = 1;
+			ssize_t written = write(c.fd, &one, sizeof one);
+			(void)written;
+			close(c.fd);
+		}
+	}
+	return NULL;
+}
+
+static int
+fake_kcpu_create(int owner, uint8_t *id)
+{
+	pthread_mutex_lock(&fake_kcpu_table_lock);
+	unsigned i;
+	for (i = 0; i < FAKE_KCPU_QUEUES && fake_kcpu[i].used; i++) {}
+	if (i == FAKE_KCPU_QUEUES) { pthread_mutex_unlock(&fake_kcpu_table_lock); return -ENOSPC; }
+	struct fake_kcpu_queue *q = &fake_kcpu[i];
+	memset(q, 0, sizeof(*q));
+	q->cancel = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (q->cancel < 0) { int err = errno; pthread_mutex_unlock(&fake_kcpu_table_lock); return -err; }
+	pthread_mutex_init(&q->mutex, NULL);
+	pthread_cond_init(&q->cv, NULL);
+	q->owner = owner;
+	int err = pthread_create(&q->thread, NULL, fake_kcpu_worker, q);
+	if (err) {
+		close(q->cancel);
+		pthread_cond_destroy(&q->cv);
+		pthread_mutex_destroy(&q->mutex);
+		pthread_mutex_unlock(&fake_kcpu_table_lock);
+		return -err;
+	}
+	q->used = true;
+	*id = (uint8_t)i;
+	pthread_mutex_unlock(&fake_kcpu_table_lock);
+	return 0;
+}
+
+static int
+fake_kcpu_delete(int owner, uint8_t id)
+{
+	pthread_mutex_lock(&fake_kcpu_table_lock);
+	if (id >= FAKE_KCPU_QUEUES || !fake_kcpu[id].used || fake_kcpu[id].owner != owner) {
+		pthread_mutex_unlock(&fake_kcpu_table_lock);
+		return -EINVAL;
+	}
+	struct fake_kcpu_queue *q = &fake_kcpu[id];
+	pthread_mutex_lock(&q->mutex);
+	q->stop = true;
+	pthread_cond_signal(&q->cv);
+	pthread_mutex_unlock(&q->mutex);
+	uint64_t one = 1;
+	ssize_t written = write(q->cancel, &one, sizeof one);
+	(void)written;
+	pthread_join(q->thread, NULL);
+	for (unsigned i = 0; i < q->count; i++) {
+		struct fake_kcpu_cmd *c = &q->commands[(q->head + i) % FAKE_KCPU_COMMANDS];
+		if (c->type == BASE_KCPU_COMMAND_TYPE_FENCE_WAIT || c->type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL)
+			close(c->fd);
+	}
+	close(q->cancel);
+	pthread_cond_destroy(&q->cv);
+	pthread_mutex_destroy(&q->mutex);
+	q->used = false;
+	pthread_mutex_unlock(&fake_kcpu_table_lock);
+	return 0;
+}
+
+static int
+fake_kcpu_enqueue(int owner, const struct kbase_ioctl_kcpu_queue_enqueue *e)
+{
+	if (e->id >= FAKE_KCPU_QUEUES || e->nr_commands != 1) return -EINVAL;
+	const struct base_kcpu_command *in = (void *)(uintptr_t)e->addr;
+	struct fake_kcpu_cmd c = { .type = in->type, .fd = -1 };
+	struct base_fence *f = NULL;
+	if (c.type == BASE_KCPU_COMMAND_TYPE_FENCE_WAIT) {
+		if (getenv("KB_FAKE_KCPU_REJECT_WAIT")) return -ENOTSUP;
+		f = (void *)(uintptr_t)in->info.fence;
+		c.fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3);
+		if (c.fd < 0) return -errno;
+	} else if (c.type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
+		f = (void *)(uintptr_t)in->info.fence;
+		f->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		if (f->fd < 0) return -errno;
+		c.fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3);
+		if (c.fd < 0) { int err = errno; close(f->fd); f->fd = -1; return -err; }
+	} else if (c.type == BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION) {
+		struct base_cqs_set_operation_info *s = (void *)(uintptr_t)in->info.cqs_set_operation.objs;
+		struct region *r = find(s->addr);
+		if (in->info.cqs_set_operation.nr_objs != 1 || !r || (s->addr & 7) ||
+		    s->addr > r->va + r->len - 16 || s->data_type != BASEP_CQS_DATA_TYPE_U64 ||
+		    (s->operation != BASEP_CQS_SET_OPERATION_SET && s->operation != BASEP_CQS_SET_OPERATION_ADD))
+			return -EINVAL;
+		c.addr = (uint64_t *)(uintptr_t)s->addr;
+		c.value = s->val;
+		c.add = s->operation == BASEP_CQS_SET_OPERATION_ADD;
+	} else return -ENOTSUP;
+	pthread_mutex_lock(&fake_kcpu_table_lock);
+	struct fake_kcpu_queue *q = &fake_kcpu[e->id];
+	int result = 0;
+	if (!q->used || q->owner != owner) result = -EINVAL;
+	else {
+		pthread_mutex_lock(&q->mutex);
+		if (q->failed) result = -EIO;
+		else if (q->stop || q->count == FAKE_KCPU_COMMANDS) result = -ENOSPC;
+		else {
+			q->commands[(q->head + q->count) % FAKE_KCPU_COMMANDS] = c;
+			q->count++;
+			pthread_cond_signal(&q->cv);
+		}
+		pthread_mutex_unlock(&q->mutex);
+	}
+	pthread_mutex_unlock(&fake_kcpu_table_lock);
+	if (result) {
+		if (c.fd >= 0) close(c.fd);
+		if (c.type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) { close(f->fd); f->fd = -1; }
+	}
+	return result;
+}
 
 static long rsys(long n, long a, long b, long c, long d, long e, long f) { return syscall(n, a, b, c, d, e, f); }
 static void *real_mmap(void *a, size_t l, int p, int f, int fd, off_t o) { return (void *)rsys(SYS_mmap, (long)a, (long)l, p, f, fd, o); }
@@ -81,7 +263,7 @@ static void *new_region(size_t len, int kind, uint32_t flags, int exec)
 	if (p == MAP_FAILED || (long)p < 0) return MAP_FAILED;
 	if (exec) { next_exec += (len + 0xfffff) & ~0xfffffull; }
 	else next_va += len + 4096; /* guard page; VAs never reused */
-	if (nreg < 1024) reg[nreg++] = (struct region){ exec ? va : (uint64_t)(uintptr_t)p, len, kind, flags, 1, -1, 0, p };
+	if (nreg < 1024) reg[nreg++] = (struct region){ exec ? va : (uint64_t)(uintptr_t)p, len, kind, flags, 1, -1, 0, p, NULL };
 	return p;
 }
 
@@ -187,14 +369,50 @@ static int mkprops(void *buf, size_t cap)
 
 static void *map_new_bo(uint64_t flags_unused, size_t len, uint32_t kind, uint32_t fl, int exec) { (void)flags_unused; return new_region(len, (int)kind, fl, exec); }
 
+/* ---- incoherence model for the MEM_SYNC policy tests (t_memsync.c) ----
+ * The fake kernel is otherwise fully coherent, so a missing MEM_SYNC cannot be observed. kb_fake_gpu_write()
+ * creates a shadow copy of a BO on first use (initialised from the CPU mapping) and writes into the shadow:
+ * the CPU mapping keeps the old bytes until MEM_SYNC type 2 (device->CPU) copies shadow -> mapping. MEM_SYNC
+ * type 1 (CPU->device) copies mapping -> shadow. A skipped sync therefore reads as stale data. */
+static struct region *find_region(uint64_t va)
+{
+	for (int i = 0; i < nreg; i++)
+		if (reg[i].live && reg[i].va == va)
+			return &reg[i];
+	return NULL;
+}
+
+int kb_fake_gpu_write(uint64_t va, size_t off, const void *src, size_t len)
+{
+	struct region *r = find_region(va);
+	if (!r || !r->cpu || off + len > r->len) return -1;
+	if (!r->shadow) {
+		r->shadow = real_mmap(NULL, r->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (r->shadow == MAP_FAILED) { r->shadow = NULL; return -1; }
+		memcpy(r->shadow, r->cpu, r->len);
+	}
+	memcpy((uint8_t *)r->shadow + off, src, len);
+	return 0;
+}
+
+bool kb_fake_incoherent(uint64_t va) { struct region *r = find_region(va); return r && r->shadow; }
+
 struct synccnt { uint64_t va; unsigned n; };
 static struct synccnt syncs[256];
 static int nsync;
+static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned n_mem_alloc, n_mem_free;
 unsigned kb_fake_mem_alloc_count(void) { return n_mem_alloc; }   /* test hooks (t_bopool.c) */
 unsigned kb_fake_mem_free_count(void) { return n_mem_free; }
 unsigned kb_fake_memsync_count(uint64_t va);   /* test hook (t_memsync.c) */
-unsigned kb_fake_memsync_count(uint64_t va) { for (int i = 0; i < nsync; i++) if (syncs[i].va == va) return syncs[i].n; return 0; }
+unsigned kb_fake_memsync_count(uint64_t va)
+{
+	unsigned n = 0;
+	pthread_mutex_lock(&sync_lock);
+	for (int i = 0; i < nsync; i++) if (syncs[i].va == va) { n = syncs[i].n; break; }
+	pthread_mutex_unlock(&sync_lock);
+	return n;
+}
 
 int ioctl(int fd, unsigned long req, ...)
 {
@@ -266,7 +484,14 @@ int ioctl(int fd, unsigned long req, ...)
 		errno = EINVAL; return -1;
 	}
 	case 37: { struct kbase_ioctl_cs_queue_kick *k = arg; do_kick(k->buffer_gpu_addr); OK; }
-	case 41: case 43: case 49: case 46: OK;
+	case 41: case 43: case 49: OK;
+	case 46: {
+		if (getenv("KB_FAKE_KCPU_ASYNC")) {
+			int r = fake_kcpu_delete(fd, ((struct kbase_ioctl_kcpu_queue_delete *)arg)->id);
+			if (r) { errno = -r; return -1; }
+		}
+		OK;
+	}
 	case 48: {
 		uint64_t *o = arg; /* both layouts: out at offset 0 */
 		uint32_t chunk = *(uint32_t *)arg;
@@ -276,21 +501,63 @@ int ioctl(int fd, unsigned long req, ...)
 		o[0] = (uint64_t)(uintptr_t)h; o[1] = (uint64_t)(uintptr_t)c; (void)sz;
 		OK;
 	}
-	case 45: { struct kbase_ioctl_kcpu_queue_new *n = arg; n->id = 0; OK; }
+	case 45: {
+		struct kbase_ioctl_kcpu_queue_new *n = arg;
+		if (getenv("KB_FAKE_KCPU_ASYNC")) {
+			int r = fake_kcpu_create(fd, &n->id);
+			if (r) { errno = -r; return -1; }
+		} else n->id = 0;
+		OK;
+	}
 	case 47: {
 		struct kbase_ioctl_kcpu_queue_enqueue *e = arg;
+		if (getenv("KB_FAKE_KCPU_ASYNC")) {
+			int r = fake_kcpu_enqueue(fd, e);
+			if (r) { errno = -r; return -1; }
+			OK;
+		}
 		struct base_kcpu_command *c = (void *)(uintptr_t)e->addr;
-		for (uint32_t i = 0; i < e->nr_commands; i++)
-			if (c[i].type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
+		for (uint32_t i = 0; i < e->nr_commands; i++) {
+			if (c[i].type == BASE_KCPU_COMMAND_TYPE_FENCE_WAIT) {
+				/* Narrow probe model, NOT a queued asynchronous wait: refuse
+				 * unsignalled fds rather than falsely completing them. */
+				if (!getenv("KB_FAKE_KCPU_READY_ONLY")) { errno = ENOTSUP; return -1; }
+				struct base_fence *f = (void *)(uintptr_t)c[i].info.fence;
+				struct pollfd p = { .fd = f->fd, .events = POLLIN };
+				if (poll(&p, 1, 0) != 1 || !(p.revents & POLLIN) || (p.revents & POLLERR)) {
+					errno = EAGAIN; return -1;
+				}
+			} else if (c[i].type == BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION &&
+			           getenv("KB_FAKE_KCPU_READY_ONLY")) {
+				struct base_cqs_set_operation_info *s = (void *)(uintptr_t)c[i].info.cqs_set_operation.objs;
+				struct region *r = find(s->addr);
+				if (c[i].info.cqs_set_operation.nr_objs != 1 || !r || (s->addr & 7) ||
+				    s->addr + sizeof(uint64_t) > r->va + r->len ||
+				    s->data_type != BASEP_CQS_DATA_TYPE_U64 || s->operation != BASEP_CQS_SET_OPERATION_SET) {
+					errno = EINVAL; return -1;
+				}
+				__atomic_store_n((uint64_t *)(uintptr_t)s->addr, s->val, __ATOMIC_RELEASE);
+			} else if (c[i].type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
 				struct base_fence *f = (void *)(uintptr_t)c[i].info.fence;
 				f->fd = eventfd(1, EFD_CLOEXEC);
 			}
+		}
 		OK;
 	}
 	case 15: { /* MEM_SYNC: counted per gpu_va for tests (kb_fake_memsync_count) */
 		struct { uint64_t handle, user_addr, size; uint8_t type; } *m = arg;
-		for (int i = 0; i < nsync; i++) if (syncs[i].va == m->handle) { syncs[i].n++; OK; }
-		if (nsync < 256) syncs[nsync++] = (struct synccnt){ m->handle, 1 };
+		pthread_mutex_lock(&sync_lock);
+		struct region *r = find_region(m->handle);
+		if (r && r->shadow && r->cpu) {
+			void *cpu = r->kind == R_IMPORT ? (void *)(uintptr_t)m->user_addr : r->cpu;
+			/* type 1 = CPU -> device (clean), type 2 = device -> CPU (invalidate) */
+			if (m->type == 2) memcpy(cpu, r->shadow, r->len);
+			else if (m->type == 1) memcpy(r->shadow, cpu, r->len);
+		}
+		int i;
+		for (i = 0; i < nsync; i++) if (syncs[i].va == m->handle) { syncs[i].n++; break; }
+		if (i == nsync && nsync < 256) syncs[nsync++] = (struct synccnt){ m->handle, 1 };
+		pthread_mutex_unlock(&sync_lock);
 		OK;
 	}
 	default: errno = ENOTTY; return -1;
