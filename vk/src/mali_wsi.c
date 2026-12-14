@@ -51,6 +51,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchai
 #include "vk_fence.h"      /* VkSwapchainPresentFenceInfoEXT in the shm shortcut (#325) */
 #include "vk_log.h"
 #include "vk_util.h"
+#include "mali_wsi_shm_wait.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -1811,9 +1812,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
             if (wr != VK_SUCCESS)
                return wr;
             /* wsi_QueuePresentKHR would have consumed a binary semaphore; this shortcut returns before it, so reset
-             * it here or the next submit that waits on it would see a still-signalled semaphore. */
-            if (sem->type == VK_SEMAPHORE_TYPE_BINARY)
-               vk_semaphore_reset_temporary(&qdev->vk, sem);
+             * the payloads below only once all SHM copies succeed. */
          }
       }
       for (uint32_t i = 0; all_shm && i < info->swapchainCount; i++) {
@@ -1837,9 +1836,14 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
             sc->release_images(sc, 1, &idx);
       }
       if (all_shm) {
+         /* Preserve the original payloads on fallback. Otherwise consume
+          * them before signalling any present fence to the application. */
+         VkResult wr = mali_wsi_consume_shm_waits(&dev->vk, info);
          if (info->pResults)
             for (uint32_t i = 0; i < info->swapchainCount; i++)
-               info->pResults[i] = VK_SUCCESS;   /* the caller asked for per-swapchain results */
+               info->pResults[i] = wr;
+         if (wr != VK_SUCCESS)
+            return wr;
          /* VK_EXT_swapchain_maintenance1 present fences: wsi_common signals them at the end of the per-image GPU
           * work (wsi_common.c:2679), which this shortcut never reaches - the frame is copied and the XShmPutImage
           * is queued here, so signal them here too (#325). Without it a client that waits a present fence (the
