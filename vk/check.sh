@@ -345,7 +345,9 @@ pooled_views() {
    mkdir -p "$dir"
    base="$GDIR/$name.txt"; pooled="$dir/$name.txt"
    rm -f "$dir/$name.jsonl" "$pooled"
-   if ! MALI_VIEW_POOL=1 MALI_FAKE_DUMP="$dir/$name.jsonl" MALI_BACKEND=fake MALI_FAKE_GPU=$g \
+   # Match golden()'s MSAA policy so both runs execute the same draw cases.
+   if ! MALI_VIEW_POOL=1 MALI_EXPERIMENTAL_MSAA=${GOLD_MSAA:-0} \
+        MALI_FAKE_DUMP="$dir/$name.jsonl" MALI_BACKEND=fake MALI_FAKE_GPU=$g \
         timeout -k 5 120 "$OUT/t_$t" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" >"$dir/$name.log" 2>&1 ||
       ! GOLDEN_ARCH=${g#v} timeout -k 5 120 python3 -I "$V/tests/golden.py" "$dir/$name.jsonl" "$pooled" >>"$dir/$name.log" 2>&1; then
       echo "FAIL  view pool $name (record or decode)"
