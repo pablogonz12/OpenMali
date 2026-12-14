@@ -245,6 +245,26 @@ test_copy_dependencies(void)
       mali_dset_copy(&dst, &copy, &src);
       CHECK(dst.wrote_full, "copy type %u preserves pending full sweep", type);
    }
+
+   /* A copy can cross different binding boundaries at each end. Leave
+    * guard slots between bindings so a blind three-slot copy is visible. */
+   const struct mali_lbinding img = { .type = MALI_DT_SAMPLED_IMAGE, .stride = 1, .imm_off = MALI_NO_IMM_SAMPLER };
+   struct mali_lbinding sb[3] = { img, {0}, img }, db[3] = { img, {0}, img };
+   sb[0].count = db[2].count = 1;
+   sb[2].count = db[0].count = 2;
+   sb[0].slot = 2; sb[2].slot = 4;
+   db[0].slot = 1; db[2].slot = 5;
+   struct mali_dsl sl = { .nbindings = 3, .b = sb }, dl = { .nbindings = 3, .b = db };
+   struct mali_hw_desc in[7], out[7] = {0}, expected[7] = {0};
+   for (unsigned i = 0; i < 7; i++) memset(&in[i], i + 1, sizeof(in[i]));
+   expected[1] = in[2];
+   expected[2] = in[4];
+   expected[5] = in[5];
+   struct mali_dset src = { .layout = &sl, .cpu = (uint8_t *)in, .wrote_full = true };
+   struct mali_dset dst = { .layout = &dl, .cpu = (uint8_t *)out };
+   VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .descriptorCount = 3 };
+   mali_dset_copy(&dst, &copy, &src);
+   CHECK(!memcmp(out, expected, sizeof(out)) && !dst.wrote_full, "asymmetric rollover keeps guards and dependencies");
 }
 
 static void
