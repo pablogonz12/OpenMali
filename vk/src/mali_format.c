@@ -26,7 +26,7 @@ blend_table(unsigned arch)
    return arch >= 13 ? pan_blendable_formats_v13 : arch == 10 ? pan_blendable_formats_v10 : pan_blendable_formats_v11;
 }
 
-/* VkFormat range we look at: the core 1.0 formats. ASTC (157..184) is skipped: it needs the ASTC plane descriptor (gap, R3-PLAN M5). */
+/* Core 1.0 formats, plus the optional maintenance5 A8 format below. ASTC (157..184) is skipped: it needs the ASTC plane descriptor (gap, R3-PLAN M5). */
 #define FMT_FIRST 1
 #define FMT_LAST  156
 
@@ -128,7 +128,7 @@ mali_format_get(unsigned arch, VkFormat f, struct mali_fmt *o)
 {
    memset(o, 0, sizeof *o);
    if (f == MALI_YCBCR_FORMAT) return arch >= 10 && arch <= 14 && format_get_ycbcr(arch, o);
-   if (arch < 10 || arch > 14 || f < FMT_FIRST || f > FMT_LAST) return false;
+   if (arch < 10 || arch > 14 || ((f < FMT_FIRST || f > FMT_LAST) && f != VK_FORMAT_A8_UNORM_KHR)) return false;
    enum pipe_format p = vk_format_to_pipe_format(f);
    if (fmt_skipped(f, p)) return false;
 
@@ -183,6 +183,17 @@ mali_format_get(unsigned arch, VkFormat f, struct mali_fmt *o)
    o->hw = e->hw;
    o->bind = e->bind;
    fill_plane(arch, o, 0, p, VK_IMAGE_ASPECT_COLOR_BIT);
+
+   if (f == VK_FORMAT_A8_UNORM_KHR) {
+      /* Mesa's v9+ A8 sampler uses RGBA8 interchange, 000A component order and
+       * the one-byte A8 clump. Keep exposure to the existing sample/copy/clear
+       * paths: the render-target and fast blit paths assume red for one byte. */
+      o->bind &= PAN_BIND_SAMPLER_VIEW;
+      if (!o->bind) return false;
+      o->linear = o->optimal = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                               VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      return true;
+   }
 
    /* Render target info from the blendable table (writeback + internal + dithered tile-buffer pixel format). */
    if (e->bind & PAN_BIND_RENDER_TARGET) {
@@ -244,6 +255,7 @@ mali_format_count(unsigned arch)
    unsigned n = 0;
    for (unsigned f = FMT_FIRST; f <= FMT_LAST; f++)
       if (mali_format_get(arch, (VkFormat)f, &t)) n++;
+   if (mali_format_get(arch, VK_FORMAT_A8_UNORM_KHR, &t)) n++;
    return n;
 }
 
@@ -253,7 +265,7 @@ mali_format_nth(unsigned arch, unsigned i, struct mali_fmt *out)
    unsigned n = 0;
    for (unsigned f = FMT_FIRST; f <= FMT_LAST; f++)
       if (mali_format_get(arch, (VkFormat)f, out) && n++ == i) return true;
-   return false;
+   return n == i && mali_format_get(arch, VK_FORMAT_A8_UNORM_KHR, out);
 }
 
 uint32_t
@@ -276,6 +288,9 @@ mali_image_format_properties(unsigned arch, VkFormat format, VkImageType type, V
    struct mali_fmt f;
    if (!mali_format_get(arch, format, &f)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (tiling != VK_IMAGE_TILING_LINEAR && tiling != VK_IMAGE_TILING_OPTIMAL) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (format == VK_FORMAT_A8_UNORM_KHR &&
+       (usage & ~(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (mali_bc_is_bc(format)) {
       VkResult br = mali_bc_image_supported(format, type, tiling, usage, flags, 1);
       if (br != VK_SUCCESS) return br;
