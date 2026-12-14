@@ -110,11 +110,38 @@ jobs:
 
       - name: Fetch pinned Mesa
         if: steps.mesa-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
         run: |
-          git clone --depth 1 --branch "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git third_party/mesa
-          test "$(git -C third_party/mesa rev-parse HEAD)" = "$MESA_COMMIT"
-          printf '%s\n' "$MESA_COMMIT" > third_party/mesa/.openmali-source-pin
-          rm -rf third_party/mesa/.git
+          set -euo pipefail
+          # Carrier-only recovery for a stalled upstream fetch. The mirror's
+          # mesa-26.3.0 tag was independently verified against this exact pin.
+          mesa_stage=
+          trap 'if [ -n "$mesa_stage" ]; then rm -rf -- "$mesa_stage"; fi' EXIT
+          for mesa_source in https://gitlab.freedesktop.org/mesa/mesa.git https://github.com/chaotic-cx/mesa-mirror.git; do
+            mesa_stage=$(mktemp -d third_party/.mesa-fetch.XXXXXXXX)
+            echo "Fetching $MESA_TAG from $mesa_source (120-second limit)"
+            if timeout --kill-after=15s 120 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 \
+                clone --depth 1 --branch "$MESA_TAG" "$mesa_source" "$mesa_stage/mesa"; then
+              mesa_actual=$(git -C "$mesa_stage/mesa" rev-parse HEAD)
+              if [ "$mesa_actual" != "$MESA_COMMIT" ]; then
+                echo "Mesa pin mismatch from $mesa_source: expected $MESA_COMMIT, got $mesa_actual" >&2
+                exit 1
+              fi
+              printf '%s\n' "$MESA_COMMIT" > "$mesa_stage/mesa/.openmali-source-pin"
+              rm -rf "$mesa_stage/mesa/.git"
+              if [ -e third_party/mesa ] || [ -L third_party/mesa ]; then
+                echo "Refusing to replace unexpected third_party/mesa" >&2
+                exit 1
+              fi
+              mv -T -- "$mesa_stage/mesa" third_party/mesa
+              printf 'source=%s\ncommit=%s\n' "$mesa_source" "$MESA_COMMIT" > "$ARM_EVIDENCE/mesa-fetch.txt"
+              exit 0
+            fi
+            rm -rf -- "$mesa_stage"
+            mesa_stage=
+          done
+          echo "Unable to fetch pinned Mesa from either source" >&2
+          exit 1
 
       - name: Verify Mesa cache identity
         run: |
