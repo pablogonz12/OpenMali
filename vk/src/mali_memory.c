@@ -259,25 +259,64 @@ mali_UnmapMemory(VkDevice _device, VkDeviceMemory _mem)
 }
 
 static void
-range_cache(struct mali_device *dev, const VkMappedMemoryRange *r, bool invalidate)
+cache_bounds(struct mali_memory *mem, const VkMappedMemoryRange *r, uint64_t *start, uint64_t *end)
 {
-   VK_FROM_HANDLE(mali_memory, mem, r->memory);
-   if (!(mem->bo.flags & MALI_BO_CACHED))
-      return;
-   /* MALI_SYNC_DIRTY: an explicit flush says "the CPU wrote this range", so the next CPU->device MEM_SYNC must cover the
-    * whole BO even when no mapping is open (the app can flush after vkUnmapMemory). Cheap: the flag is only cleared by
-    * that sync anyway. */
-   if (!invalidate && mali_device_pdev(dev)->backend->bo_host_dirty)
-      mali_device_pdev(dev)->backend->bo_host_dirty(dev->kdev, &mem->bo);
-
    uint64_t off = r->offset, len = vk_device_memory_range(&mem->vk, r->offset, r->size);
    /* Whole cache lines: round the start down and the end up (the spec makes offset and size
     * multiples of nonCoherentAtomSize, except a range that runs to the end). */
-   uint64_t start = off & ~(uint64_t)(MALI_LINE - 1);
-   uint64_t end = (off + len + MALI_LINE - 1) & ~(uint64_t)(MALI_LINE - 1);
-   if (end > mem->bo.size)
-      end = mem->bo.size;
-   mali_device_pdev(dev)->backend->bo_cache(dev->kdev, &mem->bo, start, end - start, invalidate);
+   *start = off & ~(uint64_t)(MALI_LINE - 1);
+   *end = (off + len + MALI_LINE - 1) & ~(uint64_t)(MALI_LINE - 1);
+   if (*end > mem->bo.size)
+      *end = mem->bo.size;
+}
+
+static inline void
+cache_span(struct mali_device *dev, struct mali_memory *mem, uint64_t start, uint64_t end, bool invalidate)
+{
+   const struct mali_backend_ops *be = mali_device_pdev(dev)->backend;
+   /* MALI_SYNC_DIRTY tracks the whole BO. One mark before each flush covers all its lines. */
+   if (!invalidate && be->bo_host_dirty)
+      be->bo_host_dirty(dev->kdev, &mem->bo);
+   be->bo_cache(dev->kdev, &mem->bo, start, end - start, invalidate);
+}
+
+static inline VkResult
+cache_ranges(struct mali_device *dev, uint32_t count, const VkMappedMemoryRange *ranges, bool invalidate)
+{
+   uint32_t i = 0;
+   while (i < count) {
+      const VkMappedMemoryRange *r = &ranges[i++];
+      VK_FROM_HANDLE(mali_memory, mem, r->memory);
+      if (!(mem->bo.flags & MALI_BO_CACHED))
+         continue;
+
+      uint64_t start, end;
+      cache_bounds(mem, r, &start, &end);
+      /* Native cache maintenance brackets the lines with two dsb sy barriers. Share those only
+       * across consecutive touching spans of this allocation. Never sweep a gap or combine
+       * dma-buf START/END operations, which also synchronize with external writers. */
+      if (i < count && !(mem->bo.flags & MALI_BO_EXPORT) && mem->bo.dmabuf_fd < 0 &&
+          !mem->vk.import_handle_type && !mem->vk.export_handle_types) {
+         while (i < count && ranges[i].memory == r->memory) {
+            uint64_t next_start, next_end;
+            cache_bounds(mem, &ranges[i], &next_start, &next_end);
+            if (next_start > end || next_end < start) {
+               cache_span(dev, mem, start, end, invalidate);
+               start = next_start;
+               end = next_end;
+            } else {
+               if (next_start < start)
+                  start = next_start;
+               if (next_end > end)
+                  end = next_end;
+            }
+            i++;
+         }
+      }
+
+      cache_span(dev, mem, start, end, invalidate);
+   }
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -285,9 +324,7 @@ mali_FlushMappedMemoryRanges(VkDevice _device, uint32_t count, const VkMappedMem
 {
    VK_FROM_HANDLE(mali_device, dev, _device);
 
-   for (uint32_t i = 0; i < count; i++)
-      range_cache(dev, &ranges[i], false);
-   return VK_SUCCESS;
+   return cache_ranges(dev, count, ranges, false);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -295,9 +332,7 @@ mali_InvalidateMappedMemoryRanges(VkDevice _device, uint32_t count, const VkMapp
 {
    VK_FROM_HANDLE(mali_device, dev, _device);
 
-   for (uint32_t i = 0; i < count; i++)
-      range_cache(dev, &ranges[i], true);
-   return VK_SUCCESS;
+   return cache_ranges(dev, count, ranges, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
