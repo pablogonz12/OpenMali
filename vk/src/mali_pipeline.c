@@ -18,6 +18,7 @@
 #include "mali_msaa.h"
 #include "mali_gs.h"
 #include "mali_pipeline_layout.h"
+#include "mali_pipeline_spec.h"
 #include "vk_alloc.h"
 #include "vk_graphics_state.h"
 #include "vk_pipeline_layout.h"
@@ -75,29 +76,6 @@ stage_spirv(const VkPipelineShaderStageCreateInfo *s, const uint32_t **code, uin
    return true;
 }
 
-/* VkSpecializationInfo -> mali_compile_opts (entries copied into `buf`, MALI_SPEC_MAX of them). Entries outside dataSize are dropped. */
-#define MALI_SPEC_MAX 32
-static void
-set_spec(struct mali_compile_opts *o, struct mali_spec_entry *buf, const VkSpecializationInfo *si)
-{
-   o->nspec = 0;
-   o->spec = NULL;
-   o->spec_data = NULL;
-   if (!si || !si->mapEntryCount || !si->pData)
-      return;
-   unsigned n = 0;
-   for (uint32_t i = 0; i < si->mapEntryCount && n < MALI_SPEC_MAX; i++) {
-      const VkSpecializationMapEntry *e = &si->pMapEntries[i];
-      if (e->size == 0 || e->offset + e->size > si->dataSize)
-         continue;
-      buf[n++] = (struct mali_spec_entry){.id = e->constantID, .offset = e->offset, .size = (uint32_t)e->size};
-   }
-   o->nspec = n;
-   o->spec = n ? buf : NULL;
-   o->spec_data = si->pData;
-}
-
-
 /* Empty fragment shader (void main() {}): a pipeline without a fragment stage that is not rasterizer-discarded still has depth/stencil
  * effects (dEQP pipeline.monolithic.{stencil,depth}.nocolor: no FS, no colour attachment), so its draws run with this shader. */
 static const uint32_t null_fs_spv[] = {
@@ -125,7 +103,8 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    void *state_mem = NULL;
    VkResult res = VK_ERROR_OUT_OF_HOST_MEMORY;
    char err[256];
-   struct mali_spec_entry specbuf[MALI_SPEC_MAX];
+   struct mali_pipeline_spec spec = {0};
+   const VkAllocationCallbacks *spec_alloc = alloc ? alloc : &dev->vk.alloc;
 
    if (!p)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -241,7 +220,9 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    o.fs_spirv = fss ? fcode : NULL;
    o.fs_spirv_words = fss ? fwords : 0;
    o.fs_entry = fss ? fss->pName : NULL;
-   set_spec(&o, specbuf, vss->pSpecializationInfo);
+   res = mali_pipeline_spec_set(&spec, spec_alloc, &o, vss->pSpecializationInfo);
+   if (res != VK_SUCCESS)
+      goto fail;
    int vcr = mali_compile(&o, &p->vs, err, sizeof err);
    if (vcr) {
       fprintf(stderr, "mali_vk: VS compile failed: %s\n", err);
@@ -269,7 +250,9 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    o.spirv = fss ? fcode : null_fs_spv;
    o.spirv_words = fss ? fwords : (uint32_t)(sizeof null_fs_spv / 4);
    o.entry = fss ? fss->pName : "main";
-   set_spec(&o, specbuf, fss ? fss->pSpecializationInfo : NULL);
+   res = mali_pipeline_spec_set(&spec, spec_alloc, &o, fss ? fss->pSpecializationInfo : NULL);
+   if (res != VK_SUCCESS)
+      goto fail;
    /* MSAA (MALI_EXPERIMENTAL_MSAA): 1 or 4 samples; sampleRateShading when minSampleShading * samples > 1 */
    unsigned samples = st.ms && st.ms->rasterization_samples ? st.ms->rasterization_samples : 1;
    if (samples != 1 && (samples != 4 || !mali_experimental_msaa() || BITSET_TEST(st.dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))) {
@@ -467,12 +450,14 @@ create_one(struct mali_device *dev, const VkGraphicsPipelineCreateInfo *ci, cons
    }
    vk_dynamic_graphics_state_init(&p->dynamic);
    vk_dynamic_graphics_state_fill(&p->dynamic, &st);
+   mali_pipeline_spec_finish(&spec, spec_alloc);
    vk_free(&dev->vk.alloc, state_mem);
    vk_free(&dev->vk.alloc, all);
    *out = mali_pipeline_to_handle(p);
    return VK_SUCCESS;
 
 fail:
+   mali_pipeline_spec_finish(&spec, spec_alloc);
    vk_free(&dev->vk.alloc, state_mem);
    vk_free(&dev->vk.alloc, all);
    pipeline_destroy(dev, p, alloc);
@@ -625,6 +610,8 @@ create_compute_one(struct mali_device *dev, const VkComputePipelineCreateInfo *c
    char err[256];
    const uint32_t *ccode = NULL;
    uint32_t cwords = 0;
+   struct mali_pipeline_spec spec = {0};
+   const VkAllocationCallbacks *spec_alloc = alloc ? alloc : &dev->vk.alloc;
 
    if (!stage_spirv(&ci->stage, &ccode, &cwords) || ci->stage.stage != VK_SHADER_STAGE_COMPUTE_BIT)
       return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -661,8 +648,9 @@ create_compute_one(struct mali_device *dev, const VkComputePipelineCreateInfo *c
    o.spirv_words = cwords;
    o.entry = ci->stage.pName;
    o.subgroup_size = rss ? rss->requiredSubgroupSize : 0;   /* 0 or == hw_subgroup_size; mali_compile refuses the rest too */
-   struct mali_spec_entry specbuf[MALI_SPEC_MAX];
-   set_spec(&o, specbuf, ci->stage.pSpecializationInfo);
+   res = mali_pipeline_spec_set(&spec, spec_alloc, &o, ci->stage.pSpecializationInfo);
+   if (res != VK_SUCCESS)
+      goto fail;
    if (mali_compile(&o, &p->cs, err, sizeof err)) {
       fprintf(stderr, "mali_vk: CS compile failed: %s\n", err);
       res = VK_ERROR_INVALID_SHADER_NV;
@@ -682,9 +670,11 @@ create_compute_one(struct mali_device *dev, const VkComputePipelineCreateInfo *c
    p->have_code = true;
    if (p->cs.bin_size)
       memcpy(p->code.cpu, p->cs.bin, p->cs.bin_size);
+   mali_pipeline_spec_finish(&spec, spec_alloc);
    *out = mali_pipeline_to_handle(p);
    return VK_SUCCESS;
 fail:
+   mali_pipeline_spec_finish(&spec, spec_alloc);
    pipeline_destroy(dev, p, alloc);
    return res;
 }

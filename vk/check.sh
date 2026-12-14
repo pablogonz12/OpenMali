@@ -455,6 +455,14 @@ run "vk_compute v10"  0 $F "$OUT/t_vk_compute" $DL --spv-dir "$V/shader" --loop 
 run "vk_meta v10"     0 $F "$OUT/t_vk_meta" $DL --loop 20
 cc -std=gnu11 -I"$V/../libkbase/include" -I"$V/../libkbase/src" -o "$OUT/t_v10_cs" "$V/tests/t_v10_cs.c" "$V/../libkbase/src/draw.c" && run "v10 cs/zsd packers" 0 "$OUT/t_v10_cs" || { echo "FAIL  t_v10_cs build"; fail=1; }
 
+# Temporary integration validation of the applied specialization hot-file patch.
+# Force compilation of complete maps on each architecture after the normal golden
+# work. The fake backend verifies API/compile/recording only; pixel readback skips.
+for g in v10 v11 v13; do
+   run "vk_feat spec_many $g (fake, readback skipped)" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g MALI_SHADER_CACHE= \
+      "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only spec_many
+done
+
 # Exported symbols: the three loader entry points and nothing else.
 syms=$(nm -D --defined-only "$OUT/libvulkan_mali.so" | awk '{print $3}' | grep -v '^$' | sort | tr '\n' ' ')
 want="vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion "
