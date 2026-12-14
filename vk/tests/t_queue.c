@@ -770,6 +770,8 @@ test_syncfile(void)
 /* ---- WSI audit regressions ------------------------------------------------------------------------ */
 static PFN_vkGetDeviceImageSubresourceLayoutKHR GetDeviceImageSubresourceLayoutKHR;
 static PFN_vkBindImageMemory2KHR BindImageMemory2KHR_;   /* only loaded for --only wsiimg (needs VK_KHR_bind_memory2) */
+static PFN_vkCreateImageView CreateImageView;
+static PFN_vkDestroyImageView DestroyImageView;
 
 /* memory fd validation: bad/non-exportable inputs are refused with the spec's error */
 static int
@@ -977,9 +979,52 @@ test_wsiimg(void)
       DestroyImage(dev, p32, NULL);
    }
    ci.extent = (VkExtent3D){64, 64, 1};
+   /* A LINEAR exporter may put its plane after a prefix. Both the unpadded and padded pitch paths must include that
+    * prefix exactly once in the allocation and queried offset, while the plane size covers only its rows. */
+   const VkDeviceSize offsets[] = {64, 4096};
+   for (unsigned o = 0; o < sizeof offsets / sizeof offsets[0]; o++) {
+      for (unsigned padded = 0; padded < 2; padded++) {
+         pl.offset = offsets[o];
+         pl.rowPitch = lay.rowPitch + 64 * padded;
+         GetDeviceImageSubresourceLayoutKHR(dev, &query, &before);
+         VkImage offset_img = VK_NULL_HANDLE;
+         CHECK(CreateImage(dev, &ci, NULL, &offset_img) == VK_SUCCESS, "aligned plane offset %llu, pitch %llu",
+               (unsigned long long)pl.offset, (unsigned long long)pl.rowPitch);
+         VkSubresourceLayout ol;
+         GetImageSubresourceLayout(dev, offset_img, &sr, &ol);
+         CHECK(ol.offset == pl.offset && ol.rowPitch == pl.rowPitch && ol.size == pl.rowPitch * ci.extent.height,
+               "plane prefix included in the offset, not the plane size");
+         CHECK(before.subresourceLayout.offset == ol.offset && before.subresourceLayout.rowPitch == ol.rowPitch &&
+               before.subresourceLayout.size == ol.size, "maintenance5 agrees with the offset image");
+         VkMemoryRequirements omr;
+         GetImageMemoryRequirements(dev, offset_img, &omr);
+         CHECK(omr.size == ol.offset + ol.size, "offset image memory must include its aligned prefix exactly once");
+         VkMemoryAllocateInfo oai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .allocationSize = omr.alignment + omr.size, .memoryTypeIndex = 0};
+         VkDeviceMemory omem = VK_NULL_HANDLE;
+         CHECK(AllocateMemory(dev, &oai, NULL, &omem) == VK_SUCCESS, "allocate offset image memory");
+         VkBindImageMemoryInfo obi = {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = offset_img,
+                                      .memory = omem, .memoryOffset = omr.alignment};
+         CHECK(BindImageMemory2KHR_(dev, 1, &obi) == VK_SUCCESS, "bind offset image after a memory prefix");
+         VkSubresourceLayout bound;
+         GetImageSubresourceLayout(dev, offset_img, &sr, &bound);
+         CHECK(bound.offset == ol.offset && bound.size == ol.size && bound.rowPitch == ol.rowPitch,
+               "plane layout remains relative to the image after binding");
+         VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = offset_img,
+                                      .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ci.format,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+         VkImageView view = VK_NULL_HANDLE;
+         CHECK(CreateImageView(dev, &vci, NULL, &view) == VK_SUCCESS, "view of the offset image");
+         DestroyImageView(dev, view, NULL);
+         DestroyImage(dev, offset_img, NULL);
+         FreeMemory(dev, omem, NULL);
+      }
+   }
    pl.rowPitch = lay.rowPitch;
-   pl.offset = 64;
-   CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "plane offset != 0");
+   pl.offset = 1;
+   CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "misaligned plane offset");
+   pl.offset = UINT64_MAX & ~63ull;
+   CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "plane allocation size overflow");
    pl.offset = 0;
    me.drmFormatModifier = other;
    CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "explicit foreign modifier");
@@ -1168,6 +1213,8 @@ main(int argc, char **argv)
    DEV_FNS(LOAD)
    if (wsiimg) {
       LOAD(GetDeviceImageSubresourceLayoutKHR)
+      LOAD(CreateImageView)
+      LOAD(DestroyImageView)
       BindImageMemory2KHR_ = (PFN_vkBindImageMemory2KHR)GDPA(dev, "vkBindImageMemory2");
       if (!BindImageMemory2KHR_) BindImageMemory2KHR_ = (PFN_vkBindImageMemory2KHR)GDPA(dev, "vkBindImageMemory2KHR");
       if (!BindImageMemory2KHR_) { printf("{\"fail\":\"missing vkBindImageMemory2\"}\n"); return 1; }
