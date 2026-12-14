@@ -581,8 +581,9 @@ test_spec(void)
             const struct mali_spec_entry shuffled[] = {{5, 0, 4}, {0, 8, 4}, {3, 12, 4}};
             struct mali_compiled same = {0}, changed = {0};
             int r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, shuffled, 3, &repacked, dir, &same);
-            CHECK(!r && same.cache_hit && same.bin_size == fo.bin_size && !memcmp(same.bin, fo.bin, fo.bin_size),
-                  "v%u reordered, repacked specialization values reuse the original compiled shader", arch);
+            CHECK(!r && same.cache_hit == (getenv("MALI_OPT_GCM") == NULL) &&
+                  same.bin_size == fo.bin_size && !memcmp(same.bin, fo.bin, fo.bin_size),
+                  "v%u repacked specialization keeps the same shader and respects the GCM cache bypass", arch);
             if (!r) mali_compiled_free(&same);
             repacked.r = 0.25f;
             r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, shuffled, 3, &repacked, dir, &changed);
