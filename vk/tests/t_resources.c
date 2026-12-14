@@ -73,10 +73,165 @@ same(const void *a, const void *b, size_t n, const char *what)
 }
 
 static int
+test_block_texel_view_objects(VkPhysicalDevice pd, unsigned arch)
+{
+   PFN_vkGetPhysicalDeviceFormatProperties get_fmt =
+      (PFN_vkGetPhysicalDeviceFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFormatProperties");
+   PFN_vkGetPhysicalDeviceImageFormatProperties get_image_fmt =
+      (PFN_vkGetPhysicalDeviceImageFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceImageFormatProperties");
+   CHECK(get_fmt && get_image_fmt, "block view format queries");
+   /* Individual format queries permit ETC2/EAC use without enabling the
+    * aggregate textureCompressionETC2 feature. Raw views require both flags,
+    * one mip and one layer; no maintenance6 multiple-layer property is needed.
+    * The clump codes are Generic Plane encodings from Mesa's v10.xml. */
+   const struct { VkFormat image, raw; unsigned bytes, clump; } formats[] = {
+      { VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_R32G32_UINT, 8, 32 },
+      { VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, VK_FORMAT_R32G32_UINT, 8, 32 },
+      { VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_FORMAT_R32G32_UINT, 8, 38 },
+      { VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, VK_FORMAT_R32G32_UINT, 8, 38 },
+      { VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_FORMAT_R32G32B32A32_UINT, 16, 37 },
+      { VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_FORMAT_R32G32B32A32_UINT, 16, 37 },
+      { VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_FORMAT_R32G32_UINT, 8, 33 },
+      { VK_FORMAT_EAC_R11_SNORM_BLOCK, VK_FORMAT_R32G32_UINT, 8, 34 },
+      { VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_FORMAT_R32G32B32A32_UINT, 16, 35 },
+      { VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_FORMAT_R32G32B32A32_UINT, 16, 36 },
+   };
+   const VkImageViewType types[] = { VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D };
+   const struct { unsigned level, w, h, z, blocks_x, blocks_y; } cases[] = {
+      { 0, 67, 39, 9, 17, 10 }, { 1, 33, 19, 4, 9, 5 },
+      { 2, 16, 9, 2, 4, 3 }, { 5, 2, 1, 1, 1, 1 },
+   };
+   VkDescriptorSetLayoutBinding binding = {
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   VkDescriptorSetLayoutCreateInfo lci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding,
+   };
+   VkDescriptorSetLayout layout;
+   CHECK(p_CreateDescriptorSetLayout(dev, &lci, NULL, &layout) == VK_SUCCESS, "block view descriptor layout");
+   VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 };
+   VkDescriptorPoolCreateInfo pci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps,
+   };
+   VkDescriptorPool pool;
+   CHECK(p_CreateDescriptorPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "block view descriptor pool");
+   VkDescriptorSetAllocateInfo sai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
+      .descriptorSetCount = 1, .pSetLayouts = &layout,
+   };
+   VkDescriptorSet set;
+   CHECK(p_AllocateDescriptorSets(dev, &sai, &set) == VK_SUCCESS, "block view descriptor set");
+   unsigned views = 0;
+   for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+      const VkFormat pair[] = { formats[f].image, formats[f].raw };
+      for (unsigned raw = 0; raw < 2; raw++) {
+         VkFormatProperties props;
+         get_fmt(pd, pair[raw], &props);
+         const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+         CHECK((props.optimalTilingFeatures & needed) == needed, "block view format %u/%u features", f, raw);
+      }
+      for (unsigned t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+         const bool volume = types[t] == VK_IMAGE_VIEW_TYPE_3D;
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+            .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = formats[f].image,
+            .extent = {67, 39, volume ? 9 : 1}, .mipLevels = 6, .arrayLayers = volume ? 1 : 2,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         };
+         VkImageFormatProperties props;
+         CHECK(get_image_fmt(pd, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &props) == VK_SUCCESS,
+               "block image support format %u type %u", f, t);
+         CHECK(props.maxExtent.width >= ci.extent.width && props.maxExtent.height >= ci.extent.height &&
+               props.maxExtent.depth >= ci.extent.depth && props.maxMipLevels >= ci.mipLevels &&
+               props.maxArrayLayers >= ci.arrayLayers && (props.sampleCounts & ci.samples), "block image limits %u/%u", f, t);
+         VkImage image;
+         CHECK(p_CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS, "block image %u/%u", f, t);
+         VkMemoryRequirements req;
+         p_GetImageMemoryRequirements(dev, image, &req);
+         CHECK(req.size && req.alignment && req.memoryTypeBits && req.size <= props.maxResourceSize, "block image requirements");
+         uint32_t memory_type = 0;
+         while (!(req.memoryTypeBits & (1u << memory_type))) memory_type++;
+         /* A nonzero binding offset and second array layer catch accidental
+          * use of allocation, image, or shadow bases in the view payload. */
+         VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.alignment + req.size,
+            .memoryTypeIndex = memory_type,
+         };
+         VkDeviceMemory memory;
+         CHECK(p_AllocateMemory(dev, &ai, NULL, &memory) == VK_SUCCESS, "block image memory");
+         CHECK(p_BindImageMemory(dev, image, memory, req.alignment) == VK_SUCCESS, "block image bind");
+         const struct mali_image *img = mali_image_from_handle(image);
+         const struct mali_plane_layout *p = &img->lay.plane[0];
+         const uint64_t image_va = mali_memory_from_handle(memory)->bo.gpu_va + req.alignment;
+         CHECK(img->va == image_va && p->bs == formats[f].bytes && p->bw == 4 && p->bh == 4, "native block image layout");
+         for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            const unsigned layer = volume ? 0 : 1;
+            const struct mali_slice *slice = &p->slice[cases[c].level];
+            const uint64_t expected_va = image_va + p->offset + slice->offset + layer * p->array_stride;
+            const uint32_t pixels = (cases[c].w - 1) | ((cases[c].h - 1) << 16);
+            const uint32_t blocks = (cases[c].blocks_x - 1) | ((cases[c].blocks_y - 1) << 16);
+            VkImageView handles[2];
+            struct mali_hw_desc planes[2];
+            for (unsigned raw = 0; raw < 2; raw++) {
+               VkImageViewCreateInfo vci = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = types[t], .format = pair[raw],
+                  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, cases[c].level, 1, layer, 1 },
+               };
+               CHECK(p_CreateImageView(dev, &vci, NULL, &handles[raw]) == VK_SUCCESS, "block view %u/%u/%u/%u", f, t, c, raw);
+               const struct mali_image_view *v = mali_image_view_from_handle(handles[raw]);
+               struct mali_fmt fmt;
+               CHECK(mali_format_get(arch, pair[raw], &fmt), "block view hardware format");
+               CHECK(v->vd.format == pair[raw] && v->vd.base_level == cases[c].level && v->vd.base_layer == layer &&
+                     v->vd.levels == 1 && v->vd.layers == 1 && v->payload_entries == 1, "block view selection %u/%u/%u/%u", f, t, c, raw);
+               const struct mali_hw_desc *tex = &v->tex;
+               CHECK(tex->w[1] == (raw ? blocks : pixels), "block view dimensions %u/%u/%u/%u: %08x", f, t, c, raw, tex->w[1]);
+               CHECK((tex->w[0] >> 10) == fmt.plane[0].hw && ((tex->w[0] >> 4) & 7) == (volume ? 3 : 2),
+                     "block view texture format/type %u/%u/%u/%u", f, t, c, raw);
+               CHECK(tex->w[6] == 0 && tex->w[7] == (volume ? cases[c].z - 1 : 0), "block view array/depth extent");
+               CHECK(!!(tex->w[2] & (1u << 12)) == (!raw || img->lay.d.tiled), "block view texel interleave");
+               CHECK(((uint64_t)tex->w[5] << 32 | tex->w[4]) == v->payload_va, "block view payload pointer");
+               memcpy(&planes[raw], v->payload, sizeof(planes[raw]));
+               const uint32_t *words = planes[raw].w;
+               CHECK((words[0] >> 24) == (raw ? (formats[f].bytes == 8 ? 3 : 4) : formats[f].clump), "block view plane format");
+               CHECK(((uint64_t)words[3] << 32 | words[2]) == expected_va, "block view native subresource address");
+               /* These small images fit the fields shared by v10/v11/v13;
+                * v11+ size/stride high bits are zero. */
+               CHECK(words[1] == slice->size && words[4] == slice->row_stride &&
+                     words[6] == (volume ? slice->surface_stride : 0) &&
+                     words[7] == pixels, "block view native plane geometry");
+               VkDescriptorImageInfo ii = { VK_NULL_HANDLE, handles[raw], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+               VkWriteDescriptorSet write = {
+                  .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii,
+               };
+               p_UpdateDescriptorSets(dev, 1, &write, 0, NULL);
+               if (same(mali_dset_from_handle(set)->cpu, tex, sizeof(*tex), "block view sampled descriptor")) return 1;
+               views++;
+            }
+            CHECK(!memcmp(&planes[0].w[1], &planes[1].w[1], 7 * sizeof(uint32_t)), "native/raw plane layout equality");
+            p_DestroyImageView(dev, handles[1], NULL);
+            p_DestroyImageView(dev, handles[0], NULL);
+         }
+         p_DestroyImage(dev, image, NULL);
+         p_FreeMemory(dev, memory, NULL);
+      }
+   }
+   p_DestroyDescriptorPool(dev, pool, NULL);
+   p_DestroyDescriptorSetLayout(dev, layout, NULL);
+   printf("{\"test\":\"block_texel_view_objects\",\"views\":%u,\"ok\":true}\n", views);
+   return 0;
+}
+
+static int
 run(void)
 {
    PFN_vkCreateInstance ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(NULL, "vkCreateInstance");
-   VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+   /* BLOCK_TEXEL_VIEW_COMPATIBLE is core in Vulkan 1.1. */
+   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+   VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
    CHECK(ci(&ici, NULL, &inst) == VK_SUCCESS, "instance");
    PFN_vkEnumeratePhysicalDevices en = (PFN_vkEnumeratePhysicalDevices)vk_icdGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
    uint32_t n = 1;
@@ -98,6 +253,7 @@ run(void)
    LOAD(CreatePipelineLayout); LOAD(DestroyPipelineLayout); LOAD(DestroyDevice);
    struct mali_device *md = mali_device_from_handle(dev);
    const unsigned arch = mali_device_pdev(md)->gpu.arch_major;
+   if (test_block_texel_view_objects(pd, arch)) return 1;
 
    /* buffer */
    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096,
