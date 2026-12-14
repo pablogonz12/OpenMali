@@ -68,11 +68,11 @@ mali_GetDeviceBufferMemoryRequirements(VkDevice _dev, const VkDeviceBufferMemory
 }
 
 static VkResult
-bind_one_buffer(struct mali_device *dev, const VkBindBufferMemoryInfo *info)
+bind_one_buffer(struct mali_device *dev, const VkBindBufferMemoryInfo *info, bool device_lost)
 {
    /* A dependency drain can lose the device in the middle of a batch.
     * Resolve later entries without accessing a lost backend. */
-   if (vk_device_is_lost(&dev->vk))
+   if (device_lost)
       return VK_ERROR_DEVICE_LOST;
 
    VK_FROM_HANDLE(mali_buffer, buf, info->buffer);
@@ -106,7 +106,7 @@ mali_BindBufferMemory2(VkDevice _dev, uint32_t n, const VkBindBufferMemoryInfo *
    VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < n; i++) {
       const VkBindMemoryStatus *status = vk_find_struct_const(b[i].pNext, BIND_MEMORY_STATUS);
-      VkResult r = bind_one_buffer(dev, &b[i]);
+      VkResult r = bind_one_buffer(dev, &b[i], result == VK_ERROR_DEVICE_LOST);
       if (status && status->pResult)
          *status->pResult = r;
       if (r != VK_SUCCESS)
