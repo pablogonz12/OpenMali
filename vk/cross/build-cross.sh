@@ -5,6 +5,15 @@
 #   out/a64-glibc/  (guest, Ubuntu arm64 sysroot of droidtest/tools)   out/a64-bionic/ (adb shell, NDK r27d, API 29)
 # Prereq: native build-vk exists (README.md); its host tools mesa_clc, vtn_bindgen2, panfrost_compile are built here.
 set -euo pipefail
+what=${1:-all}
+if [ "$#" -gt 1 ]; then
+  echo "usage: build-cross.sh [glibc|bionic|glibc-wl|glibc-wsi|all]" >&2
+  exit 2
+fi
+case "$what" in
+  glibc|bionic|glibc-wl|glibc-wsi|all) ;;
+  *) echo "unknown cross target: $what" >&2; exit 2 ;;
+esac
 V=$(cd "$(dirname "$0")/.." && pwd); TP=$V/../third_party; X=$V/cross
 # third_party is untracked and lives in the main checkout: link it into a fresh worktree (no absolute path in the repo)
 if [ ! -e "$TP" ]; then
@@ -13,6 +22,8 @@ if [ ! -e "$TP" ]; then
   ln -s "$MAIN/third_party" "$TP"
 fi
 DT=${MALI_DROIDTEST:-$HOME/Projects/mali-gaming/droidtest}
+# Both repo-owned wrappers and droidtest's C compiler receive the same sysroot.
+export BRIDGE_SYSROOT=${BRIDGE_SYSROOT:-$DT/tools/sysroot}
 # meson machine files are generated from the .ini.in templates so no absolute path is committed. They live at a path that never
 # moves (shared third_party/cross-ini, remembered by the Mesa build dirs) and point at the MAIN checkout's wrappers (cross/), so
 # removing a worktree cannot make them stale. A build dir that remembers a missing cross file is re-pointed once (--reconfigure).
@@ -46,10 +57,6 @@ ninja -C "$TP/build-vk" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen
 COMMON="-Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers=panfrost -Dtools= -Dglx=disabled -Dplatforms= -Degl=disabled
   -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled
   -Dpanfrost-rust=false -Dmesa-clc=system -Dprecomp-compiler=system -Db_ndebug=false"
-LIBS="src/vulkan/runtime/libvulkan_lite_runtime.a src/vulkan/runtime/libvulkan_runtime.a src/vulkan/runtime/libvulkan_instance.a
-  src/vulkan/wsi/libvulkan_wsi.a src/vulkan/util/libvulkan_util.a src/compiler/nir/libnir.a src/compiler/libcompiler.a
-  src/compiler/spirv/libvtn.a src/util/libmesa_util.a src/util/blake3/libblake3.a"
-what=${1:-all}
 if [ "$what" = glibc ] || [ "$what" = all ]; then
   B=$TP/build-vk-a64-glibc; fixdir $B $INI/a64-glibc.ini
   [ -f $B/build.ninja ] || meson setup $B $TP/mesa --cross-file $INI/a64-glibc.ini $COMMON -Dxmlconfig=enabled
@@ -81,10 +88,29 @@ if [ "$what" = bionic ] || [ "$what" = all ]; then
   [ -f $B/build.ninja ] || meson setup $B $TP/mesa --cross-file $INI/a64-bionic.ini --wrap-mode=default \
      -Dallow-fallback-for=libdrm $COMMON -Dxmlconfig=disabled -Dzstd=disabled -Dandroid-libbacktrace=disabled \
      -Dandroid-libperfetto=disabled -Dandroid-strict=false
-  # the .so link of PanVK fails (liblog, libdrm): all static libs are built by then, which is all we need
-  # EXPECTED failure (ld.lld: undefined __android_log_write / sync_merge): only the PanVK oracle .so fails; the static libs checked below are what counts
-  ninja -k 0 -C $B src/panfrost/vulkan/libvulkan_panfrost.so || echo "note: PanVK oracle .so link failed as expected (see comment); continuing"
-  for l in $LIBS; do [ -f $B/$l ] || { echo "missing $B/$l"; exit 1; }; done
-  MALI_EXTRA_LD="-static-libstdc++ -llog -lsync $B/subprojects/libdrm-2.4.133/libdrm.so.p/*.o" \
+  # PanVK's shared-library link is not needed by our ICD and lacks Android link
+  # dependencies here. Build our required archives and libdrm objects directly.
+  # Never reinterpret a failed compile as an expected oracle-link failure: old
+  # archives may still exist after Ninja fails.
+  . "$V/mesa-libs.sh"
+  ninja -C "$B" build.ninja   # finish any Meson regeneration before listing targets
+  targets=$(ninja -C "$B" -t targets all)
+  drm_objects=()
+  while IFS= read -r entry; do
+    target=${entry%%: *}
+    case "$target" in subprojects/libdrm-*/libdrm.so.p/*.o) drm_objects+=("$target") ;; esac
+  done <<< "$targets"
+  [ "${#drm_objects[@]}" -gt 0 ] || { echo "no libdrm object targets in $B" >&2; exit 1; }
+  sorted_drm=$(printf '%s\n' "${drm_objects[@]}" | LC_ALL=C sort -u)
+  mapfile -t drm_objects <<< "$sorted_drm"
+  # WHOLE/LIBS contain only the fixed relative paths from mesa-libs.sh.
+  # shellcheck disable=SC2086
+  ninja -C "$B" $WHOLE $LIBS "${drm_objects[@]}"
+  for l in $WHOLE $LIBS "${drm_objects[@]}"; do
+    [ -f "$B/$l" ] || { echo "missing $B/$l" >&2; exit 1; }
+  done
+  # build.sh links from the Mesa build directory. Use only current graph objects,
+  # rather than a glob that can include stale objects from an older configuration.
+  MALI_EXTRA_LD="-static-libstdc++ -llog -lsync ${drm_objects[*]}" \
      MESA_BUILD=$B MALI_TARGET=a64-bionic "$V/build.sh"
 fi
