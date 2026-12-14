@@ -115,6 +115,79 @@ test_rgba8(unsigned arch)
 }
 
 static void
+test_a8(unsigned arch)
+{
+   const VkFormatFeatureFlags features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+   struct mali_fmt a, r, last;
+   bool supported = mali_format_get(arch, VK_FORMAT_A8_UNORM_KHR, &a);
+   CHECK(supported, "A8 format missing");
+   if (!supported) return;
+   CHECK(mali_format_get(arch, VK_FORMAT_R8_UNORM, &r), "R8 control missing");
+   CHECK(a.linear == features && a.optimal == features && !a.buffer, "A8 feature scope %x/%x/%x", a.linear, a.optimal, a.buffer);
+   CHECK(!a.rt && !a.blendable && !a.compressed && !a.ycbcr && !mali_format_attr_word0(&a), "A8 outside sampled/transfer scope");
+   CHECK(a.bs == 1 && a.bw == 1 && a.bh == 1 && a.nplanes == 1 && a.plane[0].clump == 26, "A8 one-byte alpha plane");
+   CHECK(a.hw == (KB_PIXFMT_RGBA8 | 229u) && a.hw != r.hw && a.plane[0].hw == a.hw, "A8 RGBA8 interchange with 000A component order");
+   unsigned n = mali_format_count(arch);
+   CHECK(n && mali_format_nth(arch, n - 1, &last) && last.vk == VK_FORMAT_A8_UNORM_KHR, "A8 format enumeration");
+   CHECK(!mali_format_nth(arch, n, &last), "format enumeration exceeded count");
+
+   const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const VkImageUsageFlags reject[] = { VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT };
+   const VkImageFormatProperties zero = {0};
+   for (unsigned t = 0; t < 2; t++) {
+      VkImageTiling tiling = t ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+      VkImageFormatProperties p;
+      CHECK(mali_image_format_properties(arch, a.vk, VK_IMAGE_TYPE_2D, tiling, use, 0, &p) == VK_SUCCESS,
+            "A8 sampled/transfer query tiling %u", t);
+      CHECK(p.sampleCounts == VK_SAMPLE_COUNT_1_BIT, "A8 single sample tiling %u", t);
+      if (t) CHECK(p.maxMipLevels == 1 && p.maxArrayLayers == 1, "A8 linear limits");
+      for (unsigned i = 0; i < sizeof reject / sizeof reject[0]; i++) {
+         memset(&p, 0xab, sizeof p);
+         CHECK(mali_image_format_properties(arch, a.vk, VK_IMAGE_TYPE_2D, tiling, use | reject[i], 0, &p) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "A8 accepted usage %x tiling %u", reject[i], t);
+         CHECK(!memcmp(&p, &zero, sizeof p), "A8 refused query left properties tiling %u usage %x", t, reject[i]);
+      }
+   }
+
+   /* The A8 clump changes channel interpretation, while byte geometry matches
+    * R8. Cover nonzero mip/layer views and both existing layout orderings. */
+   for (unsigned tiled = 0; tiled < 2; tiled++) {
+      struct mali_image_desc d = { a.vk, VK_IMAGE_TYPE_2D, { 17, 9, 1 }, 4, 3, 1, tiled };
+      struct mali_image_layout al, rl;
+      int ar = mali_image_layout_init(arch, &d, &al);
+      d.format = r.vk;
+      int rr = mali_image_layout_init(arch, &d, &rl);
+      CHECK(!ar && !rr, "A8/R8 layouts tiled %u", tiled);
+      if (ar || rr) continue;
+      CHECK(al.size == rl.size && al.plane[0].array_stride == rl.plane[0].array_stride &&
+            !memcmp(al.plane[0].slice, rl.plane[0].slice, sizeof al.plane[0].slice), "A8/R8 byte layout tiled %u", tiled);
+      struct mali_view_desc v = { .format = a.vk, .type = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .base_level = 1, .levels = 2, .base_layer = 1, .layers = 2 };
+      uint32_t ap[32], rp[32];
+      struct mali_hw_desc at, rt;
+      CHECK(mali_view_payload_entries(&al, &v) == 4, "A8 payload entries");
+      ar = mali_view_emit(arch, &al, 0x100000, &v, ap, 0x200000, &at);
+      v.format = r.vk;
+      rr = mali_view_emit(arch, &rl, 0x100000, &v, rp, 0x200000, &rt);
+      CHECK(!ar && !rr, "A8/R8 view descriptors tiled %u", tiled);
+      if (ar || rr) continue;
+      CHECK(((at.w[0] >> 10) & 0x3fffff) == a.hw && (at.w[2] & 0xfff) == 0x688, "A8 texture format and identity mapping");
+      for (unsigned i = 0; i < 4; i++) {
+         CHECK((ap[8 * i] >> 24) == 26 && (rp[8 * i] >> 24) == 0, "A8/R8 plane clumps %u", i);
+         CHECK(!memcmp(ap + 8 * i + 1, rp + 8 * i + 1, 7 * sizeof(uint32_t)), "A8/R8 plane byte geometry %u", i);
+      }
+      v.format = a.vk;
+      v.swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_A,
+                                       VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ONE };
+      CHECK(!mali_view_emit(arch, &al, 0x100000, &v, ap, 0x200000, &at) && (at.w[2] & 0xfff) == 0xadb,
+            "A8 alpha-to-RGB view mapping");
+   }
+}
+
+static void
 test_view_min_lod(unsigned arch)
 {
    /* VK_EXT_image_view_min_lod: minLod counts from image level 0; the descriptor's minimum-LOD field (word 3, 8.8 fixed) from the view's first level. */
@@ -467,6 +540,7 @@ main(int argc, char **argv)
       test_format_table(a);
       test_afbc_wiring(a);
       test_rgba8(a);
+      test_a8(a);
       test_rtfmt(a);
       test_attr(a);
       test_view_min_lod(a);

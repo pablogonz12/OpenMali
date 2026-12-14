@@ -1391,7 +1391,7 @@ mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t 
       memset(&x, 0, sizeof x);
       memset(&pv, 0, sizeof pv);
       memset(&dd_prev, 0, sizeof dd_prev);
-      struct dwp dwp_prev, dwp_cur;
+      struct dwp dwp_prev = {0}, dwp_cur;
       bool have_dwp = false;
       if (d0)
          mali_draw_expand(&x, &f->draws[0]);   /* the pre-frame shader's record: the running draw starts from it */
