@@ -254,12 +254,12 @@ mali_wsi_x11_forced_dmabuf(void)
  * window - it never reaches vkCreateSwapchainKHR, where this switch used to be made. Every query we override
  * (support, caps, formats, present modes, Xcb/Xlib presentation support) and the swapchain now take the same
  * decision, so they all describe the path the swapchain will really use.
+ * Untouched when the server has DRI3 *and* Present (the dma-buf path, which the CMF and X8 use), and
+ * MALI_WSI=dmabuf still forces dma-buf everywhere. */
 static bool mali_wsi_x11_sw_decided(const struct mali_physical_device *pdev, uintptr_t conn, int platform);
 static void mali_wsi_info_add(VkSwapchainKHR sc, VkIcdSurfaceBase *surface, const VkSwapchainCreateInfoKHR *ci,
                               struct wsi_swapchain *chain, bool sw);
 static void mali_wsi_info_remove(VkSwapchainKHR sc);   /* #329: the MALI_WSI_DUMP / MALI_WSI_DEBUG chain table */
-static void mali_wsi_present_trace(struct mali_device *dev, VkSwapchainKHR handle, struct wsi_swapchain *chain,
-                                   uint32_t image_index);
 static bool mali_wsi_x11_sw_record(struct mali_physical_device *pdev, uintptr_t conn, int platform);
 static uintptr_t mali_wsi_x11_conn(VkIcdSurfaceBase *surface);
 
