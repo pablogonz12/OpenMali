@@ -88,6 +88,11 @@ run "external async gate e" 0 -u MALI_ASYNC_EXT_WAIT -u MALI_FAKE_REJECT_EXT_GAT
 run "KCPU pending fence model" 0 "$V/../libkbase/check-kcpu-probe.sh"
 run "async import reader drain" 0 "$V/tests/build-t_async_map.sh"
 for g in v10 v13; do run "wsi dump names $g" 0 "$V/tests/xwsi-dump.sh" "$OUT" $g; done
+if cc -std=gnu11 -O2 -Wall -Wextra -I"$V/src" -o "$OUT/t_wsi_shm_wait" "$V/tests/t_wsi_shm_wait.c" 2>"$OUT/t_wsi_shm_wait.build.log"; then
+   run "WSI SHM wait payloads" 0 "$OUT/t_wsi_shm_wait"
+else
+   echo "FAIL  WSI SHM wait payloads (build)"; sed 's/^/        /' "$OUT/t_wsi_shm_wait.build.log"; fail=1
+fi
 for g in v10 v13; do run "two conns $g" 0 "$V/tests/xwsi-two-conns.sh" "$OUT" $g; done
 for g in v10 v13; do run "threads $g" 0 "$V/tests/xwsi-threads.sh" "$OUT" $g; done
 for g in v10 v13; do run "caps2 $g" 0 "$V/tests/xwsi-caps2.sh" "$OUT" $g; done
