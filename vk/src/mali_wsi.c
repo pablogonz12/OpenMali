@@ -1830,7 +1830,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          bool gated = false;
          const bool shm = sc && mali_x11_shm_find(info->pSwapchains[i]) &&
                           mali_x11_shm_present(dev, sc, idx, &gated);
-         if (debug && sc)
+         if (mali_wsi_debug() && sc)
             mali_wsi_debug_present(dev, sc, idx, shm ? (gated ? "shm+gated" : "shm") : "dma-buf", VK_SUCCESS);
          if (!shm) {
             all_shm = false;
@@ -1866,7 +1866,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
                }
             }
          }
-         if (debug) {
+         if (mali_wsi_debug()) {
             static int shm_logged;
             if (!shm_logged) {
                shm_logged = 1;
@@ -1876,7 +1876,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          return VK_SUCCESS;
       }
    }
-   if (debug) {
+   if (mali_wsi_debug()) {
       for (uint32_t i = 0; i < info->swapchainCount; i++) {
          VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
          if (sc && sc->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
@@ -1909,7 +1909,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
          if (info->pResults)
             for (uint32_t j = 0; j < info->swapchainCount; j++)
                info->pResults[j] = VK_ERROR_DEVICE_LOST;
-         if (debug)
+         if (mali_wsi_debug())
             fprintf(stderr, "mali_vk: wsi present #%llu: image %u submit fence wait failed -> VK_ERROR_DEVICE_LOST\n",
                     (unsigned long long)n, info->pImageIndices[i]);
          return VK_ERROR_DEVICE_LOST;
@@ -1949,7 +1949,7 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
    }
    /* SUBOPTIMAL/OUT_OF_DATE are normal swapchain states, not errors: one line per frame would be noise. */
    bool quiet = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR;
-   if (debug || !quiet)
+   if (mali_wsi_debug() || !quiet)
       fprintf(stderr, "mali_vk: wsi present #%llu -> %s (%d)\n", (unsigned long long)n, vk_Result_to_str(r), (int)r);
    return r;
 }
