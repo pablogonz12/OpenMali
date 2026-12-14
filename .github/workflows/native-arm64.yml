@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: MIT
+# Native AArch64 glibc build and fake-backend smoke. This does not replace the
+# maintainer's shipping sysroot/NDK cross builds or any Mali hardware gate.
+name: Native ARM64 build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MESA_TAG: mesa-26.3.0
+  MESA_COMMIT: 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4
+  MALI_TARGET: arm64-ci
+  MALI_JOBS: '4'
+  MALI_NO_CCACHE: '1'
+  ARM_EVIDENCE: vk/out/arm64-evidence
+  SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  LC_ALL: C
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  arm64-build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record source and runner identity
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARM_EVIDENCE"
+          printf '%s\n' incomplete > "$ARM_EVIDENCE/result.txt"
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          [[ "$SOURCE_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_HEAD" HEAD
+          python3 - <<'PY'
+          import json, os, platform, subprocess
+          from pathlib import Path
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          record = {
+              "source_head": os.environ["SOURCE_HEAD"],
+              "tested_commit": git("rev-parse", "HEAD"),
+              "tested_tree": git("rev-parse", "HEAD^{tree}"),
+              "mesa_commit": os.environ["MESA_COMMIT"],
+              "machine": platform.machine(),
+              "kernel": platform.release(),
+              "target": "native AArch64 glibc",
+              "cross_build": False,
+              "hardware_tested": False,
+              "environment_flags": {k: os.environ.get(k, "") for k in
+                  ["CC", "CXX", "CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS",
+                   "MALI_TARGET", "MALI_JOBS", "MALI_NO_CCACHE"]},
+          }
+          Path(os.environ["ARM_EVIDENCE"], "provenance.json").write_text(json.dumps(record, indent=2) + "\n")
+          PY
+
+      - name: Install native build packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config git bison flex glslang-tools binutils \
+            python3-venv python3-dev libdrm-dev libelf-dev libudev-dev \
+            libzstd-dev libexpat1-dev zlib1g-dev libvulkan-dev \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers
+          cc --version > "$ARM_EVIDENCE/compiler.txt"
+          c++ --version >> "$ARM_EVIDENCE/compiler.txt"
+          ld --version >> "$ARM_EVIDENCE/compiler.txt"
+          dpkg-query -W -f='${binary:Package} ${Version} ${Architecture}\n' \
+            gcc g++ libc6 libstdc++6 libdrm-dev libelf-dev libudev-dev \
+            libzstd-dev libexpat1-dev zlib1g-dev libvulkan-dev \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers \
+            > "$ARM_EVIDENCE/packages.txt"
+
+      # Never restore the x86 Mesa cache. PRs only read; main may save after success.
+      - name: Restore native ARM64 Mesa cache
+        id: mesa-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            third_party/mesa
+            third_party/build-vk
+          key: mesa-${{ env.MESA_COMMIT }}-ubuntu24-${{ runner.arch }}-native-v1
+
+      - name: Python build tools
+        run: |
+          python3 -m venv third_party/venv
+          third_party/venv/bin/pip install --quiet meson==1.12.1 ninja==1.13.2 mako==1.4.3 pyyaml==6.0.3 packaging
+          third_party/venv/bin/pip freeze > "$ARM_EVIDENCE/python-tools.txt"
+
+      - name: Fetch pinned Mesa
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git third_party/mesa
+          test "$(git -C third_party/mesa rev-parse HEAD)" = "$MESA_COMMIT"
+          printf '%s\n' "$MESA_COMMIT" > third_party/mesa/.openmali-source-pin
+          rm -rf third_party/mesa/.git
+
+      - name: Verify Mesa cache identity
+        run: |
+          test "$(cat third_party/mesa/.openmali-source-pin)" = "$MESA_COMMIT"
+          cp third_party/mesa/.openmali-source-pin "$ARM_EVIDENCE/mesa-source.txt"
+
+      - name: Build native ARM64 Mesa libraries
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/third_party/venv/bin:$PATH"
+          meson setup third_party/build-vk third_party/mesa \
+            -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers=panfrost \
+            -Dtools= -Dglx=disabled -Dplatforms= -Degl=disabled -Dgbm=disabled \
+            -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dpanfrost-rust=false \
+            -Dmesa-clc=enabled -Db_ndebug=false
+          timeout --kill-after=30s 1800 ninja -v -j 4 -C third_party/build-vk \
+            src/panfrost/vulkan/libvulkan_panfrost.so 2>&1 | tee "$ARM_EVIDENCE/mesa-build.log"
+
+      - name: Build ICD and reject visible compiler warnings
+        run: |
+          set -euo pipefail
+          exec 9>"$ARM_EVIDENCE/icd-commands.log"
+          BASH_XTRACEFD=9 timeout --kill-after=15s 1200 bash -x vk/build.sh \
+            2>&1 | tee "$ARM_EVIDENCE/icd-build.log"
+          exec 9>&-
+          # Mesa enables colored diagnostics, which put ANSI escapes before the
+          # warning token. Match the token itself so color cannot bypass the gate.
+          if grep -nF 'warning:' "$ARM_EVIDENCE/icd-build.log"; then
+            echo "Visible compiler warnings are not accepted by this build job" >&2
+            exit 1
+          fi
+
+      - name: Check AArch64 ELF and glibc dependencies
+        run: |
+          set -euo pipefail
+          lib=vk/out/arm64-ci/libvulkan_mali.so
+          readelf -hW "$lib" | tee "$ARM_EVIDENCE/elf-header.txt"
+          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$ARM_EVIDENCE/elf-header.txt"
+          grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$ARM_EVIDENCE/elf-header.txt"
+          readelf -dW "$lib" | tee "$ARM_EVIDENCE/elf-dynamic.txt"
+          grep -Fq 'Shared library: [libc.so.6]' "$ARM_EVIDENCE/elf-dynamic.txt"
+          readelf -VW "$lib" > "$ARM_EVIDENCE/elf-versions.txt"
+
+      - name: Native ARM64 fake-backend smoke
+        run: |
+          set -euo pipefail
+          # Full check.sh still has unit-build helpers requiring x86-only archives.
+          # These are actual ARM64 binaries, but the GPU backend is simulated.
+          for gpu in v10 v11 v13; do
+            for test in t_icd t_vk_info t_vk_mem; do
+              MALI_BACKEND=fake MALI_FAKE_GPU=$gpu timeout -k 5 120 \
+                "vk/out/arm64-ci/$test" --direct vk/out/arm64-ci/libvulkan_mali.so \
+                2>&1 | tee "$ARM_EVIDENCE/$test-$gpu.log"
+            done
+            MALI_BACKEND=fake MALI_FAKE_GPU=$gpu timeout -k 5 120 \
+              vk/out/arm64-ci/t_queue --direct vk/out/arm64-ci/libvulkan_mali.so --only wsiimg \
+              2>&1 | tee "$ARM_EVIDENCE/wsiimg-$gpu.log"
+          done
+          printf '%s\n' 'passed: native AArch64 glibc build and fake-backend smoke; no phone validation' \
+            > "$ARM_EVIDENCE/result.txt"
+
+      - name: Collect binary and build evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARM_EVIDENCE"
+          for file in libvulkan_mali.so t_icd t_vk_info t_vk_mem t_queue; do
+            if [ -f "vk/out/arm64-ci/$file" ]; then
+              cp "vk/out/arm64-ci/$file" "$ARM_EVIDENCE/"
+              (cd "$ARM_EVIDENCE" && sha256sum "$file") >> "$ARM_EVIDENCE/SHA256SUMS"
+            fi
+          done
+          for file in meson-info/intro-buildoptions.json meson-logs/meson-log.txt compile_commands.json; do
+            if [ -f "third_party/build-vk/$file" ]; then
+              cp "third_party/build-vk/$file" "$ARM_EVIDENCE/"
+            fi
+          done
+
+      - name: Upload native ARM64 evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-arm64-glibc-${{ github.sha }}-${{ github.run_attempt }}
+          path: vk/out/arm64-evidence
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Save native ARM64 Mesa cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            third_party/mesa
+            third_party/build-vk
+          key: ${{ steps.mesa-cache.outputs.cache-primary-key }}

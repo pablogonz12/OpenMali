@@ -58,6 +58,15 @@ CI (`.github/workflows/ci.yml`) runs, on every PR:
 3. `python3 tools/progress.py --check`: `docs/progress.svg` must be current. Run `python3 tools/progress.py` and commit the result if you changed tests, dEQP results or `docs/progress.toml`.
 4. `vk/check.sh` against the pinned Mesa.
 
+The separate `Native ARM64 build` workflow builds the ICD on an Ubuntu AArch64
+runner and runs bounded fake-backend API smoke for v10, v11 and v13. Its Mesa
+cache is isolated from x86. It retains the source/tree identity, compiler and
+package versions, actual command trace, ELF/dependency reports, test logs and
+binary hashes in a seven-day workflow artifact. Visible ICD-build warnings
+fail the job; the existing build script's warning policy is unchanged. This
+proves native AArch64 glibc build/runtime coverage, not the shipping sysroot or
+Android NDK cross build, full ARM64 `vk/check.sh`, GPU execution or phone gates.
+
 Run 1 to 4 locally before you push. Rules of thumb that come from past breakage:
 
 - A new feature needs a test that fails without it (fake backend, or a hardware-only test that skips until the feature is advertised). "Builds warning-free" is not verification.
