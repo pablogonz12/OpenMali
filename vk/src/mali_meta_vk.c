@@ -193,10 +193,20 @@ lvl(uint32_t v, uint32_t l)
    return v ? v : 1;
 }
 
+/* maintenance5 allows VK_REMAINING_ARRAY_LAYERS in VkImageSubresourceLayers.
+ * Expand it before using the count as a dispatch dimension or a loop bound. */
+static uint32_t
+transfer_layers(const struct mali_image *img, VkImageSubresourceLayers sub)
+{
+   if (sub.layerCount != VK_REMAINING_ARRAY_LAYERS)
+      return sub.layerCount;
+   return sub.baseArrayLayer < img->lay.d.layers ? img->lay.d.layers - sub.baseArrayLayer : 0;
+}
+
 static uint32_t
 zcount(const struct mali_image *img, VkImageSubresourceLayers sub, VkExtent3D e)
 {
-   return img->lay.d.type == VK_IMAGE_TYPE_3D ? e.depth : sub.layerCount;
+   return img->lay.d.type == VK_IMAGE_TYPE_3D ? e.depth : transfer_layers(img, sub);
 }
 
 /* ---- BC decode (R4-M7): after a write to the compressed region, decode the touched blocks into the shadow ---- */
@@ -208,6 +218,7 @@ bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubreso
    int r;
    if (!img->va)
       return -EINVAL;
+   sub.layerCount = transfer_layers(img, sub);
    /* texel extent rounded to whole blocks, clamped to the level (the planner accepts "multiple of 4 or reaching the level edge") */
    VkExtent3D lv = { lvl(img->lay.d.extent.width, sub.mipLevel), lvl(img->lay.d.extent.height, sub.mipLevel), lvl(img->lay.d.extent.depth, sub.mipLevel) };
    VkOffset3D o4 = { o.x & ~3, o.y & ~3, o.z };
@@ -454,6 +465,10 @@ blit_one(struct mali_meta_list *l, const struct mali_image *si, const struct mal
          const VkImageResolve2 *rg, VkFormat src_view, VkFormat dst_view)
 {
    VkImageSubresourceLayers ss = resolve_mode ? rg->srcSubresource : g->srcSubresource, ds = resolve_mode ? rg->dstSubresource : g->dstSubresource;
+   ss.layerCount = transfer_layers(si, ss);
+   ds.layerCount = transfer_layers(di, ds);
+   if (!ss.layerCount || !ds.layerCount)
+      return -EINVAL;
    VkOffset3D so[2], dof[2];
    if (resolve_mode) {
       so[0] = rg->srcOffset;

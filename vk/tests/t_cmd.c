@@ -496,6 +496,34 @@ static struct vk_command_buffer *new_cmd(VkCommandPool pool, VkCommandBuffer *h)
 }
 
 static void
+test_remaining_blit_layers(void)
+{
+   /* Identical depth blits use the copy path, so one job exposes both the
+    * normalized layer count and the offsets for the two different bases. */
+   struct mali_image src = {.va = 0x100000}, dst = {.va = 0x200000};
+   struct mali_image_desc d = {.format = VK_FORMAT_D32_SFLOAT, .type = VK_IMAGE_TYPE_2D,
+      .extent = {16, 16, 1}, .levels = 1, .layers = 3, .samples = 1};
+   CHECK(!mali_image_layout_init(ARCH, &d, &src.lay), "source depth layout");
+   d.layers = 4;
+   CHECK(!mali_image_layout_init(ARCH, &d, &dst.lay), "destination depth layout");
+   VkImageBlit2 r = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 2},
+      .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 2, 2},
+      .srcOffsets = {{0, 0, 0}, {16, 16, 1}}, .dstOffsets = {{0, 0, 0}, {16, 16, 1}}};
+   for (unsigned mask = 1; mask < 4; mask++) {
+      r.srcSubresource.layerCount = mask & 1 ? VK_REMAINING_ARRAY_LAYERS : 2;
+      r.dstSubresource.layerCount = mask & 2 ? VK_REMAINING_ARRAY_LAYERS : 2;
+      struct mali_meta_list l = {0};
+      int err = mali_meta_plan_blit_views(&l, &src, &dst, &r, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+      CHECK(!err && l.n == 1 && l.j[0].sh == MALI_META_COPY && l.j[0].push[8] == 2 &&
+            l.j[0].bind[0].va + l.j[0].push[0] == src.va + src.lay.plane[0].array_stride &&
+            l.j[0].bind[1].va + l.j[0].push[3] == dst.va + 2 * dst.lay.plane[0].array_stride,
+            "remaining depth blit layers mask %u", mask);
+      mali_meta_list_free(&l);
+   }
+}
+
+static void
 test_resolve_mismatched_view(VkCommandPool pool)
 {
    struct mali_image src = {0}, dst = {0};
@@ -1804,6 +1832,7 @@ int main(int argc, char **argv)
    setenv("MALI_FAKE_GPU", ARCH == 13 ? "v13" : ARCH == 10 ? "v10" : "v11", 1);
    test_numwg_stream();
    test_large_wls();
+   test_remaining_blit_layers();
    test_clear_words();
    test_poly_assemble();
    test_store_op();
