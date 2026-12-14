@@ -145,6 +145,7 @@ struct mali_image_view {
    void *payload;
    uint64_t payload_va;
    uint32_t payload_entries;
+   struct mali_view_page *page; /* only for small, single-plane views */
    uint64_t emitted_for_va;      /* image va the payload was emitted for (re-emitted when the image gets bound/rebound) */
    bool emitted;
 };
@@ -176,6 +177,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(mali_sampler, vk.base, VkSampler, VK_OBJECT_TYPE_
 /* GPU memory for image view payloads: same shape as struct mali_desc_mem_ops (M2/M4 installs a BO sub-allocator; default malloc, va = host
  * pointer, for the fake backend and tests). */
 void mali_image_set_mem_ops(const struct mali_desc_mem_ops *ops);
+void *mali_view_pay_alloc(struct mali_device *dev, struct mali_image_view *v, size_t size);
+void mali_view_pay_free(struct mali_device *dev, struct mali_image_view *v);
 
 /* Resolvers for the descriptor code (struct mali_desc_res_ops): install once with mali_desc_set_res_ops(&mali_res_ops). */
 extern const struct mali_desc_res_ops mali_res_ops;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* M5 offline tests: format table, image layout, descriptor bytes vs libkbase (hardware-proven). No GPU. Usage: t_image [-v] */
 #include "../src/mali_image.h"
+#include "vk_alloc.h"
 #include "../src/mali_crc.h"
 #include "../src/mali_rtfmt_tab.h"
 #include "../../libkbase/include/kbase_draw.h"
@@ -452,12 +453,54 @@ test_crc_groundwork(void)
 #undef REJECT
 }
 
+static void
+test_view_pages(void)
+{
+   struct mali_device *dev = calloc(1, sizeof *dev);
+   struct mali_image_view *v = calloc(130, sizeof *v);
+   CHECK(dev && v, "view test allocations");
+   if (!dev || !v) { free(dev); free(v); return; }
+   dev->vk.alloc = *vk_default_allocator();
+   dev->pool_views = !pthread_mutex_init(&dev->view_lock, NULL);
+   CHECK(dev->pool_views, "view lock");
+   if (!dev->pool_views) { free(dev); free(v); return; }
+   unsigned n = 0;
+   for (; n < 130; n++) {
+      v[n].payload_entries = n == 128 ? 3 : 1 + (n & 1);
+      v[n].ycbcr = n == 129;
+      v[n].payload = mali_view_pay_alloc(dev, &v[n], 32 * v[n].payload_entries);
+      CHECK(v[n].payload != NULL, "payload allocation %u", n);
+      if (!v[n].payload) break;
+      CHECK((v[n].page != NULL) == (n < 128), "small payload eligibility %u", n);
+      CHECK(!(v[n].payload_va & 63), "payload alignment %u", n);
+      memset(v[n].payload, n + 1, 32 * v[n].payload_entries);
+   }
+   if (n == 130) {
+      CHECK(v[0].page == v[62].page && v[62].page != v[63].page, "63 slots per page");
+      for (unsigned i = 0; i < n; i++)
+         CHECK(*(uint8_t *)v[i].payload == i + 1, "overlap at %u", i);
+      uint64_t va = v[7].payload_va;
+      mali_view_pay_free(dev, &v[7]);
+      v[7].payload = mali_view_pay_alloc(dev, &v[7], 64);
+      CHECK(v[7].payload && v[7].payload_va == va && !memcmp(v[7].payload, (uint8_t[64]){0}, 64),
+            "reused slot must be cleared");
+   }
+   for (unsigned parity = 0; parity < 2; parity++)
+      for (unsigned i = parity; i < n; i += 2)
+         mali_view_pay_free(dev, &v[i]);
+   CHECK(!dev->view_pages, "no partial pages left");
+   pthread_mutex_destroy(&dev->view_lock);
+   free(v);
+   free(dev);
+}
+
 int
 main(int argc, char **argv)
 {
    test_crc_groundwork();
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
+   test_view_pages();
    struct timespec t0, t1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
    static const unsigned archs[] = { 11, 13 };
