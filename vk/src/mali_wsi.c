@@ -166,15 +166,21 @@ mali_wsi_disable_dmabuf_sync(struct wsi_device *wsi)
    wsi->cached_sync_file_import_export_result = (uint32_t)(VK_ERROR_FEATURE_NOT_PRESENT - 1);
 }
 
+static pthread_once_t mali_wsi_debug_once = PTHREAD_ONCE_INIT;
+static bool mali_wsi_debug_enabled;
+
+static void
+mali_wsi_debug_init(void)
+{
+   const char *e = getenv("MALI_WSI_DEBUG");
+   mali_wsi_debug_enabled = e && *e && strcmp(e, "0");
+}
+
 static bool
 mali_wsi_debug(void)
 {
-   static int on = -1;
-   if (on < 0) {
-      const char *e = getenv("MALI_WSI_DEBUG");
-      on = e && *e && strcmp(e, "0") ? 1 : 0;
-   }
-   return on;
+   pthread_once(&mali_wsi_debug_once, mali_wsi_debug_init);
+   return mali_wsi_debug_enabled;
 }
 
 static const char *
@@ -254,8 +260,6 @@ static bool mali_wsi_x11_sw_decided(const struct mali_physical_device *pdev, uin
 static void mali_wsi_info_add(VkSwapchainKHR sc, VkIcdSurfaceBase *surface, const VkSwapchainCreateInfoKHR *ci,
                               struct wsi_swapchain *chain, bool sw);
 static void mali_wsi_info_remove(VkSwapchainKHR sc);   /* #329: the MALI_WSI_DUMP / MALI_WSI_DEBUG chain table */
-static void mali_wsi_present_trace(struct mali_device *dev, VkSwapchainKHR handle, struct wsi_swapchain *chain,
-                                   uint32_t image_index);
 static bool mali_wsi_x11_sw_record(struct mali_physical_device *pdev, uintptr_t conn, int platform);
 static uintptr_t mali_wsi_x11_conn(VkIcdSurfaceBase *surface);
 
@@ -1722,25 +1726,24 @@ mali_wsi_dump_present(struct mali_device *dev, struct wsi_swapchain *chain, uint
 /* One present of one swapchain: the dump, and the per-chain summary line every N frames (never per frame). The frame
  * number is the chain's own present counter, so "frame" in a dump name means "the Nth frame this swapchain put". */
 static void
-mali_wsi_present_trace(struct mali_device *dev, VkSwapchainKHR handle, struct wsi_swapchain *chain, uint32_t image_index)
+mali_wsi_present_trace(struct mali_device *dev, VkSwapchainKHR handle, struct wsi_swapchain *chain, uint32_t image_index,
+                       bool dump, bool debug)
 {
    struct mali_wsi_chain_info info_copy;
    if (!mali_wsi_info_present(handle, &info_copy))
       return;
    struct mali_wsi_chain_info *info = &info_copy;
-   struct mali_image *mi = present_image(chain, image_index, NULL);
    const uint64_t frame = info->presents;
-   if (mali_wsi_dump_prefix())
+   if (dump)
       mali_wsi_dump_present(dev, chain, image_index, info, frame);
-   if (mali_wsi_debug()) {
-      const int every = (int)mali_wsi_cfg_debug_every;
-      if (every && !(frame % (uint64_t)every))
-         fprintf(stderr, "mali_vk: wsi present: sc%d %s comm=%s pid=%d surface=0x%llx %ux%u %s images=%u usage=0x%x "
-                         "mode=%u sw=%d frames=%llu image=%u\n",
-                 info->slot, mali_wsi_platform_name(info->platform), mali_wsi_comm(), (int)getpid(),
-                 (unsigned long long)info->surface, info->width, info->height,
-                 mi ? vk_Format_to_str(mi->vk.format) : "no image", info->images, (unsigned)info->usage,
-                 (unsigned)info->mode, (int)info->sw, (unsigned long long)frame, image_index);
+   if (debug && !(frame % mali_wsi_cfg_debug_every)) {
+      struct mali_image *mi = present_image(chain, image_index, NULL);
+      fprintf(stderr, "mali_vk: wsi present: sc%d %s comm=%s pid=%d surface=0x%llx %ux%u %s images=%u usage=0x%x "
+                      "mode=%u sw=%d frames=%llu image=%u\n",
+              info->slot, mali_wsi_platform_name(info->platform), mali_wsi_comm(), (int)getpid(),
+              (unsigned long long)info->surface, info->width, info->height,
+              mi ? vk_Format_to_str(mi->vk.format) : "no image", info->images, (unsigned)info->usage,
+              (unsigned)info->mode, (int)info->sw, (unsigned long long)frame, image_index);
    }
 }
 
@@ -1768,19 +1771,24 @@ mali_wsi_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
    uint64_t n = p_atomic_inc_return(&seq);
    VK_FROM_HANDLE(vk_queue, vq, queue);
    struct mali_device *dev = container_of(vq->base.device, struct mali_device, vk);
-   if (mali_wsi_debug()) {
+   const bool debug = mali_wsi_debug();
+   if (debug) {
       const struct mali_physical_device *qpdev = mali_device_pdev(dev);
       fprintf(stderr, "mali_vk: wsi present #%llu: swapchains=%u wait_sems=%u dma_buf_sync=%d sw=%d\n",
               (unsigned long long)n, info->swapchainCount, info->waitSemaphoreCount,
               __atomic_load_n(&qpdev->wsi.cached_sync_file_import_export_result, __ATOMIC_RELAXED) == UINT32_MAX,
               (int)qpdev->wsi.sw);
    }
-   /* MALI_WSI_DUMP and the per-chain MALI_WSI_DEBUG summary, for every kind of swapchain (Wayland dma-buf and X11
-    * DRI3 included): after the present semaphores are waited on, before wsi_common is handed the frame. */
-   for (uint32_t i = 0; i < info->swapchainCount; i++) {
-      VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
-      if (sc)
-         mali_wsi_present_trace(dev, info->pSwapchains[i], sc, info->pImageIndices[i]);
+   /* The trace registry and its per-chain counter serve diagnostics only.
+    * Keep the lock and image lookup out of ordinary presents. Resolve the
+    * dump configuration even for debug-only runs to publish both cadences. */
+   const bool dump = mali_wsi_dump_prefix() != NULL;
+   if (dump || debug) {
+      for (uint32_t i = 0; i < info->swapchainCount; i++) {
+         VK_FROM_HANDLE(wsi_swapchain, sc, info->pSwapchains[i]);
+         if (sc)
+            mali_wsi_present_trace(dev, info->pSwapchains[i], sc, info->pImageIndices[i], dump, debug);
+      }
    }
    /* Release the images of the previous presents whose GetGeometry reply has arrived: never blocks (design-shm.md A). */
    for (uint32_t i = 0; i < info->swapchainCount; i++)
