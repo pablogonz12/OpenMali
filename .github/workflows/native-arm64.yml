@@ -142,7 +142,9 @@ jobs:
           BASH_XTRACEFD=9 timeout --kill-after=15s 1200 bash -x vk/build.sh \
             2>&1 | tee "$ARM_EVIDENCE/icd-build.log"
           exec 9>&-
-          if grep -nE '(^|[[:space:]])warning:' "$ARM_EVIDENCE/icd-build.log"; then
+          # Mesa enables colored diagnostics, which put ANSI escapes before the
+          # warning token. Match the token itself so color cannot bypass the gate.
+          if grep -nF 'warning:' "$ARM_EVIDENCE/icd-build.log"; then
             echo "Visible compiler warnings are not accepted by this build job" >&2
             exit 1
           fi
