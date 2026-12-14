@@ -453,16 +453,18 @@ main(int argc, char **argv)
    /* ---- device + probes ---- */
    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                   .pQueuePriorities = (float[]){1.0f}};
-   VkPhysicalDeviceVulkan13Features en13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+   VkPhysicalDeviceMaintenance6FeaturesKHR en6 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR,
+      .maintenance6 = VK_TRUE};
+   VkPhysicalDeviceVulkan13Features en13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &en6,
       .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE, .maintenance4 = VK_TRUE, .privateData = VK_TRUE,
       .inlineUniformBlock = VK_TRUE};   /* the layout-support probe uses an inline uniform block binding */
    VkPhysicalDeviceVulkan12Features en12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &en13,
       .timelineSemaphore = VK_TRUE, .hostQueryReset = VK_TRUE};
-   const char *ext[] = {"VK_KHR_swapchain"};
+   const char *ext[] = {"VK_KHR_swapchain", VK_KHR_MAINTENANCE_6_EXTENSION_NAME};
    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &(VkPhysicalDeviceFeatures2){
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &en12,
       .features.textureCompressionBC = VK_TRUE},
-      .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = 1, .ppEnabledExtensionNames = ext};
+      .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = sizeof(ext) / sizeof(ext[0]), .ppEnabledExtensionNames = ext};
    VkDevice dev = NULL;
    VkResult r = CreateDevice(pd, &dci, NULL, &dev);
    CHECK(r == VK_SUCCESS, "CreateDevice with advertised features: %d", r);
@@ -569,6 +571,45 @@ main(int argc, char **argv)
       GetDeviceBufferMemoryRequirements(dev, &req, &mr);
       CHECK(mr.memoryRequirements.size >= 4096 && mr.memoryRequirements.memoryTypeBits, "maintenance4 buffer reqs size=%llu bits=%x",
             (unsigned long long)mr.memoryRequirements.size, mr.memoryRequirements.memoryTypeBits);
+   }
+   /* maintenance6: per-bind results in a batch with a status-less middle entry. */
+   {
+      D(CreateBuffer); D(DestroyBuffer); D(AllocateMemory); D(FreeMemory); D(BindBufferMemory2);
+      VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096,
+         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+      VkDeviceBufferMemoryRequirements req = {.sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS, .pCreateInfo = &ci};
+      VkMemoryRequirements2 mr = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+      GetDeviceBufferMemoryRequirements(dev, &req, &mr);
+      if (!mr.memoryRequirements.memoryTypeBits || !mr.memoryRequirements.alignment) return 1;
+      VkDeviceSize alignment = mr.memoryRequirements.alignment;
+      VkDeviceSize stride = (mr.memoryRequirements.size + alignment - 1) & ~(alignment - 1);
+      VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 3 * stride,
+         .memoryTypeIndex = (uint32_t)__builtin_ctz(mr.memoryRequirements.memoryTypeBits)};
+      VkDeviceMemory mem = VK_NULL_HANDLE;
+      VkResult status[3] = {VK_NOT_READY, VK_NOT_READY, VK_NOT_READY};
+      VkBindMemoryStatus bs[3];
+      VkBindBufferMemoryInfo binds[3] = {0};
+      CHECK(AllocateMemory(dev, &ai, NULL, &mem) == VK_SUCCESS, "allocate buffer bind batch");
+      if (mem) {
+         unsigned count = 0;
+         for (unsigned i = 0; i < 3; i++) {
+            bs[i] = (VkBindMemoryStatus){.sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS, .pResult = &status[i]};
+            binds[i] = (VkBindBufferMemoryInfo){.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .pNext = i == 1 ? NULL : &bs[i],
+               .memory = mem, .memoryOffset = stride * i};
+            if (CreateBuffer(dev, &ci, NULL, &binds[i].buffer) != VK_SUCCESS)
+               break;
+            count++;
+         }
+         CHECK(count == 3, "create buffers for bind batch");
+         if (count == 3) {
+            CHECK(BindBufferMemory2(dev, 3, binds) == VK_SUCCESS, "batch buffer bind");
+            CHECK(status[0] == VK_SUCCESS && status[1] == VK_NOT_READY && status[2] == VK_SUCCESS,
+                  "per-buffer bind results %d %d %d", status[0], status[1], status[2]);
+         }
+         for (unsigned i = 0; i < count; i++)
+            DestroyBuffer(dev, binds[i].buffer, NULL);
+         FreeMemory(dev, mem, NULL);
+      }
    }
    /* bind_memory2: a swapchain-aliased bind (memory == NULL + BindImageMemorySwapchainInfo) is not implemented and must not report success */
    {
