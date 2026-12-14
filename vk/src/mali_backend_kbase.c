@@ -358,9 +358,15 @@ kbase_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo 
          hit->user_mem = (flags & MALI_BO_HOSTLAZY) && !(flags & MALI_BO_EXPORT);
          hit->hot = false;
          hit->gpu_writes = hit->synced_writes = 0;   /* a pooled BO starts with no pending write marks */
+         if (!track_bo(k, hit, true)) {
+            /* pool_take already released the old pool charge. The caller
+             * releases its new reservation when this allocation fails. */
+            kb_bo_free(hit);
+            free(hit);
+            return -ENOMEM;
+         }
          *out = (struct mali_bo){.gpu_va = hit->gpu_va, .cpu = hit->cpu, .size = size, .flags = flags,
                                  .dmabuf_fd = hit->dmabuf_fd, .priv = hit};
-         (void)track_bo(k, hit, true);
          return 0;
       }
    }
@@ -408,8 +414,6 @@ kbase_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo 
       memset(bo->cpu, 0, size);
       kb_bo_cache_flush_inv(bo, 0, size);
    }
-   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size, .flags = flags,
-                           .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    /* Exported VkDeviceMemory (swapchain images) is lazy like every other VkDeviceMemory: the GPU writes it and nothing on the CPU has touched it
     * until vkMapMemory (bo_host_touch). Before this, 4 swapchain dma-bufs were MEM_SYNCed (a real cache op on an imported dma-buf) at every submit. */
    bo->host_lazy = (flags & MALI_BO_HOSTLAZY) || ((flags & MALI_BO_EXPORT) && !(flags & MALI_BO_CACHED));
@@ -421,7 +425,14 @@ kbase_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo 
    /* MALI_SYNC_DIRTY covers only VkDeviceMemory this driver allocated and nobody else can map: NOT an exported dma-buf
     * (foreign CPU writers we cannot see) and not a driver-internal BO (the front end does not call us for its writes). */
    bo->user_mem = (flags & MALI_BO_HOSTLAZY) && !(flags & MALI_BO_EXPORT);
-   (void)track_bo(k, bo, true);
+   if (!track_bo(k, bo, true)) {
+      /* Returning an untracked BO would silently omit its cache syncs. */
+      kb_bo_free(bo);
+      free(bo);
+      return -ENOMEM;
+   }
+   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size, .flags = flags,
+                           .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    return 0;
 }
 
@@ -609,8 +620,6 @@ kbase_bo_import(struct mali_kdev *k, int dmabuf_fd, size_t size, uint32_t flags,
       free(bo);
       return r < 0 ? r : -EINVAL;
    }
-   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size,
-                           .flags = flags | MALI_BO_EXPORT, .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    /* Tracked like a native BO so kbase_fence_wait's device->CPU sweep reaches it: an import carries
     * COHERENT_LOCAL too (bo.c: kb_bo_extra_flags), so after a GPU write its CPU mapping needs the CSYNC before
     * the CPU reads it. Marked as foreign so mem_sync_bos does not push our CPU copy at the GPU before a submit
@@ -622,6 +631,8 @@ kbase_bo_import(struct mali_kdev *k, int dmabuf_fd, size_t size, uint32_t flags,
       free(bo);
       return -ENOMEM;
    }
+   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size,
+                           .flags = flags | MALI_BO_EXPORT, .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    return 0;
 }
 
