@@ -2,7 +2,7 @@
 /* R4-B2: behaviour tests for the DXVK-required core features, one test per feature (the honesty rule: a feature is advertised only
  * with a passing test here or in t_vk_draw). Loader-free like t_vk_draw. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
+ *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|spec_many|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
  *
  * A case whose feature is not advertised prints "skipped" (so it can be run against the driver before the bit is flipped:
  * the flip is made, the test run, and reverted if it fails). Pixels are checked only on hardware (fake backend renders nothing).
@@ -1967,8 +1967,19 @@ test_ycbcr(void)
 /* Specialization constants: a compute shader (uint, float, bool, local_size_x_id) and a fragment shader (float, uint, bool; ids 0/3/5)
  * built with the SPIR-V defaults and then with VkSpecializationInfo overrides (data order differs from the id order; one constant
  * is left at its default). */
+static void
+spec_pad_map(VkSpecializationInfo *info, VkSpecializationMapEntry *entries, unsigned count)
+{
+   const unsigned padding = count - info->mapEntryCount;
+   for (unsigned i = 0; i < padding; i++)
+      entries[i] = (VkSpecializationMapEntry){1000u + i, 0, 4};
+   memcpy(entries + padding, info->pMapEntries, info->mapEntryCount * sizeof(*entries));
+   info->mapEntryCount = count;
+   info->pMapEntries = entries;
+}
+
 static int
-test_spec(void)
+test_spec(unsigned map_count)
 {
    struct tgt t;
    if (!tgt_create(&t)) return 0;
@@ -1977,6 +1988,9 @@ test_spec(void)
    struct { uint32_t mode; float r; uint32_t blue; } fd = {2, 0.75f, 1};
    VkSpecializationMapEntry fe[3] = {{0, offsetof(__typeof__(fd), r), 4}, {3, offsetof(__typeof__(fd), mode), 4}, {5, offsetof(__typeof__(fd), blue), 4}};
    VkSpecializationInfo fsi = {3, fe, sizeof fd, &fd};
+   VkSpecializationMapEntry padded[96];
+   if (map_count)
+      spec_pad_map(&fsi, padded, map_count);
    for (int pass = 0; pass < 2; pass++) {
       g_spec_fs = pass ? &fsi : NULL;
       VkPipelineLayout lay;
@@ -2017,6 +2031,12 @@ test_spec(void)
    struct { float f; uint32_t wg; uint32_t b; uint32_t a; } cd = {3.5f, 4, 1, 9};
    VkSpecializationMapEntry ce[4] = {{1, offsetof(__typeof__(cd), a), 4}, {2, offsetof(__typeof__(cd), f), 4}, {4, offsetof(__typeof__(cd), wg), 4}, {7, offsetof(__typeof__(cd), b), 4}};
    VkSpecializationInfo csi = {4, ce, sizeof cd, &cd};
+   if (map_count) {
+      /* Put workgroup size last: a 33-entry map must retain that override,
+       * independently of the fragment test's final boolean override. */
+      VkSpecializationMapEntry tmp = ce[2]; ce[2] = ce[3]; ce[3] = tmp;
+      spec_pad_map(&csi, padded, map_count);
+   }
    for (int pass = 0; pass < 2; pass++) {
       struct hbuf ob;
       if (!hbuf_create(&ob, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return 0;
@@ -2056,9 +2076,21 @@ test_spec(void)
    DestroyPipelineLayout(dev, clay, NULL);
    DestroyDescriptorPool(dev, pool, NULL);
    DestroyDescriptorSetLayout(dev, dsl, NULL);
-   printf("{\"test\":\"spec\",\"ok\":%s%s}\n", ok ? "true" : "false", g_fake ? ",\"skipped\":\"pixels: fake backend (calls and compile ran)\"" : "");
+   if (map_count)
+      printf("{\"test\":\"spec_many\",\"map_entries\":%u,\"ok\":%s%s}\n", map_count, ok ? "true" : "false", g_fake ? ",\"skipped\":\"pixels: fake backend (calls and compile ran)\"" : "");
+   else
+      printf("{\"test\":\"spec\",\"ok\":%s%s}\n", ok ? "true" : "false", g_fake ? ",\"skipped\":\"pixels: fake backend (calls and compile ran)\"" : "");
    tgt_destroy(&t);
    return ok;
+}
+
+/* Explicit-only until the hot-file patch is applied, keeping the ordinary
+ * feature command-stream goldens unchanged. Fake hardware cannot verify the
+ * late constants' effects, so its successful calls still report skipped pixels. */
+static int
+test_spec_many(void)
+{
+   return test_spec(32) && test_spec(33) && test_spec(96);
 }
 
 /* VK_KHR_maintenance5: the feature bit, vkCmdBindIndexBuffer2KHR (indexed draws, test idx32) and module-less stages (graphics + compute through
@@ -4330,7 +4362,8 @@ main(int argc, char **argv)
    if (ok && CASE_ON("storfmt")) ok &= test_storfmt();
    if (ok && CASE_ON("storfmt_nf")) ok &= test_storfmt_nf();
    if (ok && CASE_ON("ycbcr")) ok &= test_ycbcr();
-   if (ok && CASE_ON("spec")) ok &= test_spec();
+   if (ok && CASE_ON("spec")) ok &= test_spec(0);
+   if (ok && g_only && CASE_ON("spec_many")) ok &= test_spec_many();
    if (ok && CASE_ON("maint5")) ok &= test_maint5();
    if (ok && CASE_ON("bda")) ok &= test_bda();
    if (ok && CASE_ON("didx")) ok &= test_didx();
