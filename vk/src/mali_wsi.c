@@ -8,6 +8,7 @@
 #include "mali_private.h"
 #include "mali_image.h"
 #include "mali_queue.h"
+#include "mali_wsi_mailbox.h"
 
 #include "wsi_common_private.h"   /* struct wsi_interface (pdev->wsi.wsi[]) */
 #include "vk_fence.h"             /* VkSwapchainPresentFenceInfoEXT in the shm shortcut below (#325) */
@@ -1990,8 +1991,30 @@ mali_wsi_present_id_take(VkSwapchainKHR sc)
    return id;
 }
 
-/* Device entrypoint (installed in mali_device.c) in front of wsi_CreateSwapchainKHR: it only observes and, for an
- * X11 surface on a server without DRI3, flips the device to the software path before Mesa allocates images. The
+/* A high-refresh Wayland compositor can retain all three images until the
+ * next refresh. Test extra MAILBOX headroom only on explicit request. This
+ * runs under the already selected WSI instance, outside the present loop. */
+static const VkSwapchainCreateInfoKHR *
+mali_wsi_mailbox_info(struct mali_physical_device *pdev, VkIcdSurfaceBase *surface,
+                      const VkSwapchainCreateInfoKHR *ci, VkSwapchainCreateInfoKHR *adjusted)
+{
+   struct wsi_device *wsi = pdev->vk.wsi_device;
+   if (surface->platform != VK_ICD_WSI_PLATFORM_WAYLAND || wsi->sw ||
+       ci->presentMode != VK_PRESENT_MODE_MAILBOX_KHR)
+      return ci;
+   const uint32_t target = mali_wsi_mailbox_target(getenv("MALI_WSI_WAYLAND_MAILBOX_IMAGES"), ci);
+   if (!target)
+      return ci;
+
+   struct wsi_interface *iface = wsi->wsi[surface->platform];
+   VkSurfaceCapabilities2KHR caps = { .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR };
+   if (!iface || !iface->get_capabilities2 || iface->get_capabilities2(surface, wsi, NULL, &caps) != VK_SUCCESS)
+      return ci;
+   return mali_wsi_mailbox_adjust(ci, target, &caps.surfaceCapabilities, adjusted);
+}
+
+/* Device entrypoint in front of wsi_CreateSwapchainKHR. For X11 surfaces on a server without DRI3,
+ * select the software path before Mesa allocates images. The
  * real wsi_common_x11 interface (and the struct wsi_x11 it is embedded in) is left exactly as Mesa set it up:
  * wsi_x11_get_connection() casts wsi_device->wsi[XCB] back to struct wsi_x11, so it must not be replaced. */
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2028,7 +2051,11 @@ mali_wsi_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *ci,
               (int)(probe.mit_shm && pdev->vk.wsi_device->has_import_memory_host), (int)probe.dri3,
               pdev->vk.wsi_device->sw ? " (software)" : " (dma-buf)");
 
-   VkResult r = wsi_CreateSwapchainKHR(device, ci, alloc, out);
+   VkSwapchainCreateInfoKHR adjusted;
+   const VkSwapchainCreateInfoKHR *request = mali_wsi_mailbox_info(pdev, surface, ci, &adjusted);
+   if (request != ci && mali_wsi_debug())
+      fprintf(stderr, "mali_vk: wsi Wayland MAILBOX requested=%u adjusted=%u\n", ci->minImageCount, request->minImageCount);
+   VkResult r = wsi_CreateSwapchainKHR(device, request, alloc, out);
    const bool x11_surface = surface->platform == VK_ICD_WSI_PLATFORM_XCB ||
                             surface->platform == VK_ICD_WSI_PLATFORM_XLIB;
    const char *wsi_env = getenv("MALI_WSI");
