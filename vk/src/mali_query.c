@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* M13, Vulkan layer of query pools (occlusion + timestamp) over vk_query_pool and mali_query_core.c.
- *   Create/Destroy/Reset/GetQueryPoolResults     host side, pool memory from the mali_meta device seam (zeroed, CPU-mapped, cached BO: the
- *                                                host must invalidate before reading, wiring item)
+ *   Create/Destroy/Reset/GetQueryPoolResults     host side, pool memory from the mali_meta device seam (zeroed, CPU-mapped MALI_BO_COH)
  *   CmdResetQueryPool / CmdCopyQueryPoolResults  compute fill / qcopy jobs (mali_meta)
  *   CmdWriteTimestamp2                           ops frame (mali_event.c): STORE_STATE timestamp + WAIT + availability
  *   CmdBeginQuery/EndQuery                       occlusion: the draws of the open render pass write the counter at the query's value word
@@ -70,24 +69,14 @@ mali_ResetQueryPool(VkDevice _dev, VkQueryPool h, uint32_t first, uint32_t count
    mali_qpool_host_reset(&mali_query_pool_from_handle(h)->q, first, count);
 }
 
-struct qwait { struct mali_device *dev; uint64_t deadline_ns; };
-
-static uint64_t
-qnow_ns(void)
-{
-   struct timespec t;
-   clock_gettime(CLOCK_MONOTONIC, &t);
-   return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
-}
+struct qwait { struct mali_device *dev; };
 
 static int
 qwait_poll(void *u)
 {
    struct qwait *w = u;
-   if (mali_device_pdev(w->dev)->backend->device_lost(w->dev->kdev))
+   if (vk_device_is_lost(&w->dev->vk) || mali_device_pdev(w->dev)->backend->device_lost(w->dev->kdev))
       return MALI_QWAIT_LOST;
-   if (qnow_ns() > w->deadline_ns)
-      return MALI_QWAIT_TIMEOUT;
    nanosleep(&(struct timespec){ 0, 50000 }, NULL);
    return 0;
 }
@@ -96,12 +85,12 @@ VKAPI_ATTR VkResult VKAPI_CALL
 mali_GetQueryPoolResults(VkDevice _dev, VkQueryPool h, uint32_t first, uint32_t count, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags flags)
 {
    struct mali_device *dev = container_of(vk_device_from_handle(_dev), struct mali_device, vk);
-   /* the deadline only bounds a query that was never submitted (application bug); a submitted one completes or the device is lost */
-   struct qwait w = { dev, qnow_ns() + 10ull * 1000000000ull };
+   /* WAIT has no timeout in Vulkan. A submitted query may still be waiting for a semaphore dependency to be signaled. */
+   struct qwait w = { .dev = dev };
    int r = mali_qpool_get_results_wait(&mali_query_pool_from_handle(h)->q, first, count, size, data, stride, flags, qwait_poll, &w);
    if (r == MALI_QWAIT_LOST)
       return VK_ERROR_DEVICE_LOST;
-   return r == 0 ? VK_SUCCESS : (r == 1 || r == MALI_QWAIT_TIMEOUT) ? VK_NOT_READY : VK_ERROR_UNKNOWN;
+   return r == 0 ? VK_SUCCESS : r == 1 ? VK_NOT_READY : VK_ERROR_UNKNOWN;
 }
 
 VKAPI_ATTR void VKAPI_CALL

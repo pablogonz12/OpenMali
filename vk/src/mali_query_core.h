@@ -31,7 +31,8 @@ int mali_qpool_host_reset(const struct mali_qpool *p, uint32_t first, uint32_t c
  * Never blocks: an unavailable query is NOT_READY whatever the flags. */
 int mali_qpool_get_results(const struct mali_qpool *p, uint32_t first, uint32_t count, size_t data_size, void *data, uint64_t stride, uint32_t flags);
 /* Same, but honours WAIT: while a query is unavailable, call poll(user) (which should sleep briefly) and re-read. poll returns 0 to keep
- * waiting, nonzero to give up (returned as is, e.g. 2 = device lost, 3 = deadline). Without WAIT, or with poll NULL, identical to the above. */
+ * waiting, nonzero to give up. A deadline gets one final read so a completed range can still succeed. All other errors
+ * (including device loss) return immediately. Without WAIT, or with poll NULL, identical to the above. */
 int mali_qpool_get_results_wait(const struct mali_qpool *p, uint32_t first, uint32_t count, size_t data_size, void *data, uint64_t stride, uint32_t flags,
                                 int (*poll)(void *), void *user);
 #define MALI_QWAIT_LOST 2
