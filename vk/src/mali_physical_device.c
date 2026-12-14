@@ -262,7 +262,7 @@ mali_get_properties(const struct mali_gpu_info *gpu, struct vk_properties *p)
                                                * firstInstance), but the only device run of those cases (job 20261118-142435-48673771) failed and
                                                * has not been explained or repeated, so firstInstance != 0 stays a documented limitation. */
    p->maxInlineUniformBlockSize = 256; p->maxPerStageDescriptorInlineUniformBlocks = 4; p->maxDescriptorSetInlineUniformBlocks = 4;
-   p->maxCombinedImageSamplerDescriptorCount = 1; /* maintenance6; blockTexelViewCompatibleMultipleLayers stays false */
+   p->maxCombinedImageSamplerDescriptorCount = MALI_YCBCR_SLOTS; /* maintenance6; blockTexelViewCompatibleMultipleLayers stays false */
    p->maxInlineUniformTotalSize = 256;   /* t_vk_feat inlineub */
    /* ---- shaderIntegerDotProduct properties: honest. No Bifrost/Valhall dot instruction is used (vtn + bifrost_nir.c lower to mul+add),
     * so every *Accelerated hint is false. The runtime writes the whole struct from vk_properties (t_vk_feat intdot_props fills it with 0xCD first). */

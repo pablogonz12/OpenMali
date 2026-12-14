@@ -1853,6 +1853,12 @@ test_ycbcr(void)
    CHECK(g_ifp2(g_pd, &pi, &ip) == VK_SUCCESS, "NV12 sampled image properties");
    const uint32_t ndesc = yp.combinedImageSamplerDescriptorCount;
    CHECK(ndesc >= 2 && ndesc <= 3, "combinedImageSamplerDescriptorCount %u", ndesc);
+   /* The maintenance6 bound must cover every conversion returned by the format query. */
+   VkPhysicalDeviceMaintenance6PropertiesKHR m6 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR};
+   VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m6};
+   g_gp2(g_pd, &props2);
+   CHECK(m6.maxCombinedImageSamplerDescriptorCount >= ndesc, "maintenance6 combined descriptor limit %u below NV12 cost %u",
+         m6.maxCombinedImageSamplerDescriptorCount, ndesc);
    pi.format = VK_FORMAT_R8G8B8A8_UNORM;
    yp.combinedImageSamplerDescriptorCount = 0;
    CHECK(g_ifp2(g_pd, &pi, &ip) == VK_SUCCESS && yp.combinedImageSamplerDescriptorCount == 1, "plain format count %u", yp.combinedImageSamplerDescriptorCount);
