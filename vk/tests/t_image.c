@@ -498,9 +498,9 @@ int
 main(int argc, char **argv)
 {
    test_crc_groundwork();
-   test_view_pages();
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
+   test_view_pages();
    struct timespec t0, t1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
    static const unsigned archs[] = { 11, 13 };

@@ -8,6 +8,8 @@
 #               build (third_party/build-vk-x86-host) is absent
 #   MALI_SAN=1 ./check.sh   same cases with ASan+UBSan driver objects (out/native-san; the standalone build-t_*.sh tests are skipped)
 set -uo pipefail
+# Keep the normal golden comparison on the default allocation policy.
+unset MALI_VIEW_POOL
 V=$(cd "$(dirname "$0")" && pwd)
 SAN=${MALI_SAN:-0}
 if [ "$SAN" = 1 ]; then export MALI_TARGET=native-san; OUT=$V/out/native-san
@@ -335,10 +337,37 @@ golden() { # test, gpu, extra args...
    elif cmp -s "$GOLD/$name.txt" "$GDIR/$name.txt"; then echo "ok    golden $name ($(grep -c '^kick' "$GOLD/$name.txt") kicks)"
    else echo "FAIL  golden $name differs (./check.sh --bless if intended):"; diff -u "$GOLD/$name.txt" "$GDIR/$name.txt" | head -30 | sed 's/^/        /'; fail=1; fi
 }
+# Re-run with pooling. BO numbers and offsets change, so check the same
+# hardware rules, kick order and instruction counts, plus the BO reduction.
+# Always run the default golden comparisons separately and unchanged.
+pooled_views() {
+   local t=$1 g=$2 name=$1-$2 dir="$GDIR/pool" base pooled a b
+   mkdir -p "$dir"
+   base="$GDIR/$name.txt"; pooled="$dir/$name.txt"
+   rm -f "$dir/$name.jsonl" "$pooled"
+   if ! MALI_VIEW_POOL=1 MALI_FAKE_DUMP="$dir/$name.jsonl" MALI_BACKEND=fake MALI_FAKE_GPU=$g \
+        timeout -k 5 120 "$OUT/t_$t" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" >"$dir/$name.log" 2>&1 ||
+      ! GOLDEN_ARCH=${g#v} timeout -k 5 120 python3 -I "$V/tests/golden.py" "$dir/$name.jsonl" "$pooled" >>"$dir/$name.log" 2>&1; then
+      echo "FAIL  view pool $name (record or decode)"
+      tail -15 "$dir/$name.log"
+      fail=1
+      return
+   fi
+   a=$(grep -cE '^  BO[0-9]+ live ' "$base")
+   b=$(grep -cE '^  BO[0-9]+ live ' "$pooled")
+   if [[ $b -gt 0 && $b -lt $a ]] && cmp -s <(grep '^kick ' "$base") <(grep '^kick ' "$pooled"); then
+      echo "ok    view pool $name ($a to $b BOs, matching kicks)"
+   else
+      echo "FAIL  view pool $name ($a to $b BOs, expected fewer BOs and matching kicks)"
+      fail=1
+   fi
+}
 for g in v11 v13; do
    golden vk_draw $g --spv-dir "$V/shader"
    golden vk_feat $g --spv-dir "$V/shader"
    GOLD_MSAA=1 golden vk_meta $g
+   pooled_views vk_draw $g
+   pooled_views vk_feat $g
 done
 # Mutable-format views (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT): a render pass renders with the VIEW's format, not the image's.
 # PanVK takes the colour attachment format from the image view (panvk_vX_cmd_draw.c:159,171) and its blend conversion format
