@@ -1,0 +1,12 @@
+{
+  "baseline_commit": "1ab474efc5d1fd8d519c868e02bae1a754532419",
+  "candidate_commit": "19d923ea6685da319d45fb74168d794c54f144c4",
+  "sha256": {
+    "binary": "e6dab7005e92d57f558d557ea45347bbd44f1c2e1852ec77a04e3d118414176c",
+    "baseline_helper": "9565e5f0247e9e516b8b75f3fad83836f3a7810e4cee7431b97bfdda74016398",
+    "candidate_backend": "f63d933cd89b66bf79f77f41765522a1462c08483ed6e5e7ca63fd3fa12b9235",
+    "benchmark_source": "f0c5338224b2cf4faf87db60b3d95a6f799945df42a920905c30d999003c040d",
+    "raw_pairs": "40f96bbed6d7e4b0797c203ff8cfba9c66fb42d9aed8fc7a8b5c59baab072306"
+  },
+  "default_flags": "-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections -ffile-prefix-map=SOURCE_ROOT/= -Wl,--gc-sections -lpthread"
+}

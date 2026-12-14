@@ -5,7 +5,9 @@
 #include "mali_crc.h"
 #include "mali_ring_wait.h"
 
+#include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,14 @@ extern uint64_t kb_bo_extra_flags; /* libkbase bo.c: OR'd into plain GPU allocat
 #define POOL_MAX_ENTS 64
 #define POOL_DEFAULT_BYTES (64u << 20)   /* MALI_BO_POOL_MB overrides, 0 disables */
 #define POOL_MAX_BO_BYTES (16u << 20)    /* bigger BOs are really freed: one of them must not flush the whole pool */
+
+/* Only BOs returned by this backend use this allocation. Keep kb first so
+ * libkbase and mali_bo.priv keep their existing kb_bo pointer, including free.
+ * Queue/CQS BOs owned directly by libkbase never enter the sync registry. */
+struct mali_kbo {
+   struct kb_bo kb;
+   unsigned registry_index; /* guarded by bo_lock; UINT_MAX while unregistered */
+};
 
 struct mali_kdev {
    struct kb_ctx *ctx;
@@ -214,11 +224,22 @@ kbase_device_destroy(struct mali_kdev *k)
    free(k);
 }
 
+static struct kb_bo *
+bo_record_alloc(void)
+{
+   struct mali_kbo *bo = calloc(1, sizeof(*bo));
+   if (bo)
+      bo->registry_index = UINT_MAX;
+   return bo ? &bo->kb : NULL;
+}
+
 static bool
 track_bo(struct mali_kdev *k, struct kb_bo *bo, bool add)
 {
+   struct mali_kbo *record = (struct mali_kbo *)bo;
    pthread_mutex_lock(&k->bo_lock);
    if (add) {
+      assert(record->registry_index == UINT_MAX);
       if (k->nbos == k->capbos) {
          unsigned nc = k->capbos ? k->capbos * 2 : 64;
          struct kb_bo **nb = realloc(k->bos, nc * sizeof *nb);
@@ -229,13 +250,17 @@ track_bo(struct mali_kdev *k, struct kb_bo *bo, bool add)
          k->bos = nb;
          k->capbos = nc;
       }
+      record->registry_index = k->nbos;
       k->bos[k->nbos++] = bo;
    } else {
-      for (unsigned i = 0; i < k->nbos; i++)
-         if (k->bos[i] == bo) {
-            k->bos[i] = k->bos[--k->nbos];
-            break;
-         }
+      /* Keep the same dense swap removal and sync order without searching
+       * every live BO. A moved tail now belongs to the removed entry's slot. */
+      unsigned i = record->registry_index;
+      assert(i < k->nbos && k->bos[i] == bo);
+      struct kb_bo *last = k->bos[--k->nbos];
+      k->bos[i] = last;
+      ((struct mali_kbo *)last)->registry_index = i;
+      record->registry_index = UINT_MAX;
    }
    pthread_mutex_unlock(&k->bo_lock);
    return true;
@@ -358,13 +383,19 @@ kbase_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo 
          hit->user_mem = (flags & MALI_BO_HOSTLAZY) && !(flags & MALI_BO_EXPORT);
          hit->hot = false;
          hit->gpu_writes = hit->synced_writes = 0;   /* a pooled BO starts with no pending write marks */
+         if (!track_bo(k, hit, true)) {
+            /* pool_take already released the old pool charge. The caller
+             * releases its new reservation when this allocation fails. */
+            kb_bo_free(hit);
+            free(hit);
+            return -ENOMEM;
+         }
          *out = (struct mali_bo){.gpu_va = hit->gpu_va, .cpu = hit->cpu, .size = size, .flags = flags,
                                  .dmabuf_fd = hit->dmabuf_fd, .priv = hit};
-         (void)track_bo(k, hit, true);
          return 0;
       }
    }
-   struct kb_bo *bo = calloc(1, sizeof(*bo));
+   struct kb_bo *bo = bo_record_alloc();
    if (!bo)
       return -ENOMEM;
 
@@ -408,8 +439,6 @@ kbase_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo 
       memset(bo->cpu, 0, size);
       kb_bo_cache_flush_inv(bo, 0, size);
    }
-   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size, .flags = flags,
-                           .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    /* Exported VkDeviceMemory (swapchain images) is lazy like every other VkDeviceMemory: the GPU writes it and nothing on the CPU has touched it
     * until vkMapMemory (bo_host_touch). Before this, 4 swapchain dma-bufs were MEM_SYNCed (a real cache op on an imported dma-buf) at every submit. */
    bo->host_lazy = (flags & MALI_BO_HOSTLAZY) || ((flags & MALI_BO_EXPORT) && !(flags & MALI_BO_CACHED));
@@ -421,7 +450,14 @@ kbase_bo_alloc(struct mali_kdev *k, size_t size, uint32_t flags, struct mali_bo 
    /* MALI_SYNC_DIRTY covers only VkDeviceMemory this driver allocated and nobody else can map: NOT an exported dma-buf
     * (foreign CPU writers we cannot see) and not a driver-internal BO (the front end does not call us for its writes). */
    bo->user_mem = (flags & MALI_BO_HOSTLAZY) && !(flags & MALI_BO_EXPORT);
-   (void)track_bo(k, bo, true);
+   if (!track_bo(k, bo, true)) {
+      /* Returning an untracked BO would silently omit its cache syncs. */
+      kb_bo_free(bo);
+      free(bo);
+      return -ENOMEM;
+   }
+   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size, .flags = flags,
+                           .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    return 0;
 }
 
@@ -600,7 +636,7 @@ kbase_bo_host_dirty(struct mali_kdev *k, struct mali_bo *b)
 static int
 kbase_bo_import(struct mali_kdev *k, int dmabuf_fd, size_t size, uint32_t flags, struct mali_bo *out)
 {
-   struct kb_bo *bo = calloc(1, sizeof(*bo));
+   struct kb_bo *bo = bo_record_alloc();
    if (!bo)
       return -ENOMEM;
    size = (size + 4095) & ~(size_t)4095;
@@ -609,8 +645,6 @@ kbase_bo_import(struct mali_kdev *k, int dmabuf_fd, size_t size, uint32_t flags,
       free(bo);
       return r < 0 ? r : -EINVAL;
    }
-   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size,
-                           .flags = flags | MALI_BO_EXPORT, .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    /* Tracked like a native BO so kbase_fence_wait's device->CPU sweep reaches it: an import carries
     * COHERENT_LOCAL too (bo.c: kb_bo_extra_flags), so after a GPU write its CPU mapping needs the CSYNC before
     * the CPU reads it. Marked as foreign so mem_sync_bos does not push our CPU copy at the GPU before a submit
@@ -622,6 +656,8 @@ kbase_bo_import(struct mali_kdev *k, int dmabuf_fd, size_t size, uint32_t flags,
       free(bo);
       return -ENOMEM;
    }
+   *out = (struct mali_bo){.gpu_va = bo->gpu_va, .cpu = bo->cpu, .size = size,
+                           .flags = flags | MALI_BO_EXPORT, .dmabuf_fd = bo->dmabuf_fd, .priv = bo};
    return 0;
 }
 
