@@ -349,6 +349,22 @@ test_format_table(unsigned arch)
       bool tex = f.optimal & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
       bool rt = f.optimal & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
       bool ds = f.optimal & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+      /* Sampling alone does not qualify a format for input attachments. */
+      for (unsigned t = 0; t < 2; t++) {
+         VkImageTiling tiling = t ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+         VkFormatFeatureFlags features = t ? f.linear : f.optimal;
+         if (!(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+             (features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+            continue;
+         VkImageFormatProperties props;
+         VkImageUsageFlags use = VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+         CHECK(mali_image_format_properties(arch, f.vk, VK_IMAGE_TYPE_2D, tiling, use, 0, &props) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "format %d tiling %d input attachment without attachment features", f.vk, tiling);
+         CHECK(!props.maxExtent.width && !props.maxMipLevels && !props.sampleCounts && !props.maxResourceSize,
+               "format %d returned limits on refusal", f.vk);
+         CHECK(mali_image_format_properties(arch, f.vk, VK_IMAGE_TYPE_2D, tiling, use | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &props) ==
+               VK_ERROR_FORMAT_NOT_SUPPORTED, "format %d tiling %d sampled + input attachment", f.vk, tiling);
+      }
       bool vb = f.buffer & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
       bool tb = f.buffer & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
       bool st = f.optimal & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
@@ -367,6 +383,10 @@ test_format_table(unsigned arch)
       if (tex || rt || ds) CHECK(mali_image_layout_init(arch, &d, &l) == 0, "format %d layout fails", f.vk);
    }
    VkImageFormatProperties p;
+   CHECK(mali_image_format_properties(arch, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, 0, &p) == VK_SUCCESS, "colour input attachment");
+   CHECK(mali_image_format_properties(arch, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, 0, &p) == VK_SUCCESS, "depth input attachment");
    CHECK(mali_image_format_properties(arch, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &p) == VK_SUCCESS, "rgba8 props");
    /* maxMipLevels = log2(maxImageDimension) + 1: 15 for the 16384-wide 2D limit (13 while it was 4096) */
