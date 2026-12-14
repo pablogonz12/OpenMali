@@ -7,10 +7,14 @@
 #     --deqp-host  also run deqp/host-run.sh (host dEQP-VK vs the ASan fake-backend ICD, ~2 min); skipped with a message if the host deqp-vk
 #               build (third_party/build-vk-x86-host) is absent
 #   MALI_SAN=1 ./check.sh   same cases with ASan+UBSan driver objects (out/native-san; the standalone build-t_*.sh tests are skipped)
+#   MALI_TSAN=1 ./check.sh  same cases with ThreadSanitizer driver objects (out/native-tsan; standalone build-t_*.sh tests are skipped)
 set -uo pipefail
 V=$(cd "$(dirname "$0")" && pwd)
 SAN=${MALI_SAN:-0}
+TSAN=${MALI_TSAN:-0}
+if [ "$SAN" = 1 ] && [ "$TSAN" = 1 ]; then echo "MALI_SAN and MALI_TSAN require separate builds"; exit 2; fi
 if [ "$SAN" = 1 ]; then export MALI_TARGET=native-san; OUT=$V/out/native-san
+elif [ "$TSAN" = 1 ]; then export MALI_TARGET=native-tsan; OUT=$V/out/native-tsan
 elif [ "${MALI_COV:-0}" = 1 ]; then export MALI_TARGET=native-cov; OUT=$V/out/native-cov   # gcov build (tools/coverage.sh)
 else OUT=$V/out/native; fi
 build=1; verbose=0; bless=0; deqp_host=0
@@ -24,6 +28,9 @@ if [ "$SAN" = 1 ]; then
    # LD_PRELOAD also reaches gcc/sed/bash spawned by the cases; their own leaks are not ours.
    export LSAN_OPTIONS=suppressions=$V/tests/lsan.supp:print_suppressions=0
    export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+elif [ "$TSAN" = 1 ]; then
+   export LD_PRELOAD="$(gcc -print-file-name=libtsan.so)"
+   export TSAN_OPTIONS=${TSAN_OPTIONS:-suppressions=$V/tests/tsan.supp:halt_on_error=1}
 fi
 # The compile cache (mali_compile.c, ~/.cache by default) must not decide a golden: a stale entry from an older compiler made main's own goldens
 # fail on a clean cache (vk_draw FS FAU 0x40 vs the fresh 0x09000000). Every check run starts from an empty private cache.
@@ -103,6 +110,9 @@ for g in v11 v13; do run "vk_qerr $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT
 for g in v11 v13; do run "dxvk_wsi $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_dxvk_wsi" --direct "$OUT/libvulkan_mali.so"; done
 for g in v11 v13; do run "dxvk_caps $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_dxvk_caps" --direct "$OUT/libvulkan_mali.so" --expect-missing "$DXVK_MISSING"; done
 for g in v11 v13; do run "dxvk_api $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_dxvk_api" --direct "$OUT/libvulkan_mali.so"; done
+for g in v11 v13; do run "mt stress $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_vk_mt" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader"; done  # TSan/ASan: tests/tsan.supp
+run "meta command ownership" 0 -u LD_PRELOAD python3 -I "$V/tests/test_meta_cmd.py"
+run "stress startup" 0 -u LD_PRELOAD python3 -I "$V/tests/test_mt_startup.py"
 for g in v11 v13; do run "angle_seq $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_angle_seq" --direct "$OUT/libvulkan_mali.so"; done
 run "nokopper shim"      0 sh "$V/tests/t_nokopper.sh"
 run "banner status file" 0 sh "$V/tests/t_banner.sh" "$OUT"
@@ -413,7 +423,7 @@ grep -q '^FAIL' <<<"$out" && fail=1
 rm -f "$GDIR/geom.jsonl"
 
 # Standalone offline tests (each builds itself against the Mesa tree, then runs; they exit non-zero on failure).
-if [ "$SAN" = 1 ]; then
+if [ "$SAN" = 1 ] || [ "$TSAN" = 1 ]; then
    echo "skip  build-t_*.sh tests (not sanitized)"
 else
    for t in afbc arena bbox bc cmd compile desc earlyzs hmask image memsync meta preload_mode qpool query sample_mask txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done

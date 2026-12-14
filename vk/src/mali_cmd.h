@@ -18,6 +18,7 @@
 #include "vk_shader.h"
 #include "mali_cs_emit.h"
 #include "mali_event.h"
+#include "mali_meta.h"
 #include "mali_private.h"
 #include "mali_pixel_hist.h"
 
@@ -136,6 +137,9 @@ struct mali_cmd_buffer {
    struct mali_memory *wrote[MALI_CMD_WROTE_MAX];
    unsigned nwrote;
    bool wrote_full;
+   /* Meta descriptors and staged data live until this command buffer is reset or destroyed.
+    * Command-buffer/pool external synchronization also protects this allocation list. */
+   struct mali_meta_mem meta_mem;
 };
 
 static inline struct mali_cmd_buffer *
