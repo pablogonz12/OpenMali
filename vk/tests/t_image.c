@@ -259,6 +259,32 @@ test_layout(unsigned arch)
 }
 
 static void
+test_aniso_mip_mode(unsigned arch)
+{
+   const char *e = getenv("MALI_ANISO_PERF_TRILINEAR");
+   const bool perf = e && !strcmp(e, "1");
+   const struct { VkBool32 enable; float max; unsigned lod; } cases[] = {
+      { VK_FALSE, 16, 0 }, { VK_TRUE, 1, 0 }, { VK_TRUE, 2, 3 }, { VK_TRUE, 16, 3 },
+   };
+   struct vk_sampler sampler = { .reduction_mode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE };
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      VkSamplerCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+         .anisotropyEnable = cases[i].enable, .maxAnisotropy = cases[i].max,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .mipLodBias = -0.5f, .maxLod = 7.0f };
+      struct mali_hw_desc nearest, linear;
+      mali_sampler_pack(arch, &ci, &sampler, &nearest);
+      ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+      mali_sampler_pack(arch, &ci, &sampler, &linear);
+      CHECK(!(nearest.w[0] >> 30), "aniso case %u nearest mip mode", i);
+      CHECK((nearest.w[2] >> 24 & 3u) == cases[i].lod, "aniso case %u LOD algorithm", i);
+      const unsigned expected = perf && cases[i].lod ? 2u : 3u;
+      CHECK((linear.w[0] >> 30) == expected, "aniso case %u linear mip mode %u expected %u", i, linear.w[0] >> 30, expected);
+      cmp_words("aniso other sampler fields", linear.w, nearest.w, 3u << 30);
+   }
+}
+
+static void
 test_sampler(unsigned arch)
 {
    VkSamplerCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
@@ -456,6 +482,7 @@ int
 main(int argc, char **argv)
 {
    test_crc_groundwork();
+   test_aniso_mip_mode(10);
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;
    struct timespec t0, t1;
@@ -473,6 +500,7 @@ main(int argc, char **argv)
       test_depth(a);
       test_layout(a);
       test_sampler(a);
+      test_aniso_mip_mode(a);
       test_texel_buffer(a);
    }
    clock_gettime(CLOCK_MONOTONIC, &t1);
