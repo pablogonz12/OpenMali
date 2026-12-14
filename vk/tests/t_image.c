@@ -115,6 +115,34 @@ test_rgba8(unsigned arch)
 }
 
 static void
+test_view_pair(unsigned arch)
+{
+   for (unsigned tiled = 0; tiled < 2; tiled++) {
+      struct mali_image_desc d = { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, { 64, 32, 1 }, 5, 4, 1, tiled != 0 };
+      struct mali_image_layout l;
+      const int ret = mali_image_layout_init(arch, &d, &l);
+      CHECK(ret == 0, "view pair layout");
+      if (ret) return;
+      struct mali_view_desc v = {
+         .format = d.format, .type = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+         .base_level = 1, .levels = 3, .base_layer = 1, .layers = 3, .min_lod = 2.5f,
+         .swizzle = { VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO },
+      };
+      struct mali_hw_desc sampled, storage, ref, planes[9], other[9];
+      const uint64_t image_va = 0x7f0000100000ull, payload_va = 0x7f0000300000ull;
+      CHECK(mali_view_emit_pair(arch, &l, image_va, &v, planes, payload_va, &sampled, &storage) == 0, "view pair");
+      CHECK(mali_view_emit(arch, &l, image_va, &v, other, payload_va, &ref) == 0, "sampled");
+      cmp_words("paired sampled", sampled.w, ref.w, 0);
+      CHECK(!memcmp(planes, other, sizeof planes), "sampled payload");
+      v.storage = true;
+      CHECK(mali_view_emit(arch, &l, image_va, &v, other, payload_va, &ref) == 0, "storage");
+      cmp_words("paired storage", storage.w, ref.w, 0);
+      CHECK(!memcmp(planes, other, sizeof planes), "storage payload");
+      CHECK(storage.w[2] == (0x688u | (tiled << 12)) && !storage.w[3], "identity, one level, zero LOD");
+   }
+}
+
+static void
 test_view_min_lod(unsigned arch)
 {
    /* VK_EXT_image_view_min_lod: minLod counts from image level 0; the descriptor's minimum-LOD field (word 3, 8.8 fixed) from the view's first level. */
@@ -469,6 +497,7 @@ main(int argc, char **argv)
       test_rgba8(a);
       test_rtfmt(a);
       test_attr(a);
+      test_view_pair(a);
       test_view_min_lod(a);
       test_depth(a);
       test_layout(a);
