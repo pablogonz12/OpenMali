@@ -45,6 +45,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXlibPresentationSupportKHR(V
 VKAPI_ATTR VkResult VKAPI_CALL wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
                                                     uint64_t timeout);
 
+#include "mali_wsi_present_wait.h"
 #include "vk_alloc.h"
 #include "vk_queue.h"      /* VK_FROM_HANDLE(vk_queue) */
 #include "vk_semaphore.h"  /* struct vk_semaphore -> &sem->sync */
@@ -362,7 +363,6 @@ static struct mali_wsi_mode mali_wsi_sw_enter_value(struct mali_physical_device 
 static void mali_wsi_sw_leave(struct mali_physical_device *pdev, struct mali_wsi_mode saved);
 static void mali_wsi_x11_chain_remove(VkSwapchainKHR sc);
 static bool mali_wsi_chain_is_x11(VkSwapchainKHR sc);
-static bool mali_wsi_x11_chain_mode(VkSwapchainKHR sc, bool *sw);
 /* wsi_common_x11 advertises all four present modes, but a software (PutImage) swapchain is only useful to a
  * measurement when IMMEDIATE is really offered: with FIFO/MAILBOX the producer rate equals the displayed rate by
  * construction, which is what hid the GPU headroom (1600x720 and 2400x1080 both 118 fps). IMMEDIATE is additive,
@@ -383,8 +383,8 @@ mali_wsi_wait_for_present(VkDevice device, VkSwapchainKHR swapchain, uint64_t pr
 {
    /* #323 records the instance each X11 chain was created on (mali_wsi_sw_enter_value), so this is the chain's own
     * decision, not the device-wide one: a dma-buf chain on the same connection keeps Mesa's real present wait. */
-   bool sw = false;
-   if (mali_wsi_x11_chain_mode(swapchain, &sw) && sw)
+   VK_FROM_HANDLE(wsi_swapchain, chain, swapchain);
+   if (mali_wsi_wait_is_software_x11(swapchain, chain))
       return VK_SUCCESS;
    return wsi_WaitForPresentKHR(device, swapchain, present_id, timeout);
 }
@@ -407,8 +407,7 @@ mali_wsi_destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAl
     * wsi_DestroySwapchainKHR because the chain, its queue and wait_for_present2 are Mesa's and die with it. */
    VK_FROM_HANDLE(wsi_swapchain, chain, swapchain);
    const uint64_t last_id = mali_wsi_present_id_take(swapchain);
-   if (chain && last_id && chain->present_wait_enabled && chain->wait_for_present2)
-      chain->wait_for_present2(chain, last_id, 20ull * 1000 * 1000);   /* ns, bounded */
+   mali_wsi_drain_present_id(chain, last_id, is_x11 && chain_sw);
    /* Drop the record first: wsi_DestroySwapchainKHR runs Mesa's cleanup, which frees the chain before it returns, and
     * another thread creating a chain could be handed that address and register it - a later remove would then clear
     * the new chain's entry (CR #323 N3). */
