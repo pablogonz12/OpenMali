@@ -104,6 +104,15 @@ mali_sync_move(struct vk_device *vk, struct vk_sync *dst, struct vk_sync *src)
    return VK_SUCCESS;
 }
 
+/* Only "still pending" is final. A ready fence, poll error or interruption
+ * must reach the backend for fault handling and device-to-CPU cache sync. */
+static bool
+mali_sync_fd_pending(int fd)
+{
+   struct pollfd pf = {fd, POLLIN, 0};
+   return poll(&pf, 1, 0) == 0;
+}
+
 static VkResult
 mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
                enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
@@ -120,47 +129,53 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
          pthread_mutex_unlock(&dev->sync_lock);
          return VK_SUCCESS;
       }
-      int fd = s->fd >= 0 ? dup(s->fd) : -1;
-      uint64_t now = now_ns();
-      uint64_t left = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
-
       if (s->fd < 0) {
-         /* Not submitted yet (queue thread has not got to it): wait for it to get a fence. */
-         if (left == 0) {
+         /* Not submitted yet. Use a single monotonic sample to bound the
+          * condvar deadline by both the caller's timeout and the loss check. */
+         const uint64_t now = abs_timeout_ns ? now_ns() : 0;
+         if (abs_timeout_ns <= now) {
             pthread_mutex_unlock(&dev->sync_lock);
             return VK_TIMEOUT;
          }
-          struct timespec ts;
-          clock_gettime(CLOCK_MONOTONIC, &ts);
-          uint64_t slice = left > 100000000ull ? 100000000ull : left;
-          uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + slice;
-          ts.tv_sec = t / 1000000000ull;
-          ts.tv_nsec = t % 1000000000ull;
-          pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
+         const uint64_t left = abs_timeout_ns - now;
+         const uint64_t t = now + (left > 100000000ull ? 100000000ull : left);
+         struct timespec ts = { .tv_sec = t / 1000000000ull, .tv_nsec = t % 1000000000ull };
+         pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
          pthread_mutex_unlock(&dev->sync_lock);
          continue;
       }
+
+      /* Poll the borrowed fd only while sync_lock protects it. A pending
+       * vkGetFenceStatus needs neither a temporary fd nor a clock read.
+       * Never call the backend or block on a fence under this lock. */
+      if (!abs_timeout_ns && mali_sync_fd_pending(s->fd)) {
+         pthread_mutex_unlock(&dev->sync_lock);
+         return VK_TIMEOUT;
+      }
+      const int fd = dup(s->fd);
       pthread_mutex_unlock(&dev->sync_lock);
       if (fd < 0)
          return vk_error(vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      if (left == 0) {
-         /* A poll (vkGetFenceStatus, vkWaitForFences/AcquireNextImage with timeout 0): a pending fence answers at once from the fd and
-          * never queues behind another thread's blocking wait in the backend (kbase serialises those in 20 ms slices). */
-         struct pollfd pf = {fd, POLLIN, 0};
-         if (poll(&pf, 1, 0) == 0) {
+
+      uint64_t left = abs_timeout_ns;
+      if (abs_timeout_ns && abs_timeout_ns != UINT64_MAX) {
+         const uint64_t now = now_ns();
+         left = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
+         /* A finite deadline may have expired while acquiring the fd. */
+         if (!left && mali_sync_fd_pending(fd)) {
             close(fd);
             return VK_TIMEOUT;
          }
       }
 
       /* Slices of 100 ms so that a reset/move/destroy on another thread and a device loss are noticed. */
-       uint64_t ms = left / 1000000ull + (left % 1000000ull != 0); /* round up without overflowing UINT64_MAX */
+      uint64_t ms = left / 1000000ull + (left % 1000000ull != 0); /* round up without overflowing UINT64_MAX */
       int slice = ms > 100 ? 100 : (int)ms;
       int r = be->fence_wait(dev->kdev, fd, slice);
       close(fd);
-       if (r == 0 && (vk_device_is_lost(vk) || be->device_lost(dev->kdev)))
-          return VK_ERROR_DEVICE_LOST;
-       if (r == 0)
+      if (r == 0 && (vk_device_is_lost(vk) || be->device_lost(dev->kdev)))
+         return VK_ERROR_DEVICE_LOST;
+      if (r == 0)
          return VK_SUCCESS;
       if (r == -EIO)
          return vk_device_set_lost(vk, "GPU fault while waiting on a fence");
@@ -168,7 +183,7 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
          return vk_errorf(vk, VK_ERROR_UNKNOWN, "fence wait failed: %d", r);
       if (vk_device_is_lost(vk))
          return VK_ERROR_DEVICE_LOST;
-      if (now_ns() >= abs_timeout_ns)
+      if (!left || (abs_timeout_ns != UINT64_MAX && now_ns() >= abs_timeout_ns))
          return VK_TIMEOUT;
    }
 }
