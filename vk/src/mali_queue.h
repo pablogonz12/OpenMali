@@ -61,6 +61,7 @@ struct mali_memory {
    struct vk_device_memory vk;
    struct mali_bo bo;
    bool mapped;
+   uint64_t mapped_end; /* allocation-relative end of the current application mapping */
    pthread_mutex_t binding_lock;
    struct mali_mem_binding *bindings;
    bool binding_tracking;

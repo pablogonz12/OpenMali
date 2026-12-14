@@ -180,11 +180,11 @@ jobs:
 
       # Temporary combined-carrier coverage. These dependent cases are not part
       # of the focused native ARM64 workflow change.
-      - name: 'Batch validation only: A8, meta recording and draw reuse'
+      - name: 'Batch validation only: textures, memory, meta recording and draw reuse'
         run: |
           set -euo pipefail
           printf '%s\n' incomplete > "$ARM_EVIDENCE/batch-result.txt"
-          for test in t_vk_feat t_vk_mt t_vk_draw; do
+          for test in t_vk_feat t_vk_mt t_vk_draw t_resources; do
             readelf -hW "vk/out/arm64-ci/$test" | tee "$ARM_EVIDENCE/batch-$test-elf.txt"
             grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$ARM_EVIDENCE/batch-$test-elf.txt"
             grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$ARM_EVIDENCE/batch-$test-elf.txt"
@@ -194,7 +194,12 @@ jobs:
               vk/out/arm64-ci/t_vk_feat --direct vk/out/arm64-ci/libvulkan_mali.so \
               --spv-dir vk/shader --only a8 \
               2>&1 | tee "$ARM_EVIDENCE/batch-a8-$gpu.log"
+            MALI_BACKEND=fake MALI_FAKE_GPU=$gpu timeout -k 5 120 \
+              vk/out/arm64-ci/t_resources \
+              2>&1 | tee "$ARM_EVIDENCE/batch-resources-$gpu.log"
           done
+          timeout -k 5 120 python3 -I vk/tests/test_mapped_ranges.py \
+            2>&1 | tee "$ARM_EVIDENCE/batch-mapped-ranges.log"
           for gpu in v11 v13; do
             MALI_BACKEND=fake MALI_FAKE_GPU=$gpu timeout -k 5 120 \
               vk/out/arm64-ci/t_vk_mt --direct vk/out/arm64-ci/libvulkan_mali.so --spv-dir vk/shader \
@@ -214,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$ARM_EVIDENCE"
-          for file in libvulkan_mali.so t_icd t_vk_info t_vk_mem t_queue t_vk_feat t_vk_mt t_vk_draw; do
+          for file in libvulkan_mali.so t_icd t_vk_info t_vk_mem t_queue t_vk_feat t_vk_mt t_vk_draw t_resources; do
             if [ -f "vk/out/arm64-ci/$file" ]; then
               cp "vk/out/arm64-ci/$file" "$ARM_EVIDENCE/"
               (cd "$ARM_EVIDENCE" && sha256sum "$file") >> "$ARM_EVIDENCE/SHA256SUMS"

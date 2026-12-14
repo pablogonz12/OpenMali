@@ -1,4 +1,10 @@
 #!/bin/bash
-SR=${MALI_DROIDTEST:-$HOME/Projects/mali-gaming/droidtest}/tools/sysroot
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+DT=${MALI_DROIDTEST:-$HOME/Projects/mali-gaming/droidtest}
+SR=${BRIDGE_SYSROOT:-$DT/tools/sysroot}
 export PKG_CONFIG_SYSROOT_DIR=$SR PKG_CONFIG_LIBDIR=$SR/usr/lib/aarch64-linux-gnu/pkgconfig:$SR/usr/share/pkgconfig
+# A host PKG_CONFIG_PATH takes precedence over LIBDIR. Target builds must not
+# silently select a host .pc file before the configured sysroot's package.
+unset PKG_CONFIG_PATH
 exec pkg-config "$@"

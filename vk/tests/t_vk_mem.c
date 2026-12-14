@@ -5,7 +5,7 @@
  * failed second map does not unmap the first; map after unmap works and offset maps are offset from the base; heap 0's size is a
  * size this driver grants (an allocation of exactly it succeeds) and the VK_EXT_memory_budget answers add up to it
  * (heapUsage + heapBudget == heap, maxMemoryAllocationSize <= heap); the cached memory
- * type accepts flush/invalidate (explicit size, WHOLE_SIZE, unaligned range); an out-of-range memory type and an oversized
+ * type accepts flush/invalidate (explicit size, WHOLE_SIZE, partial mappings and remapping); an out-of-range memory type and an oversized
  * allocation are OUT_OF_DEVICE_MEMORY; the 4096-allocation cap returns TOO_MANY_OBJECTS and frees make room again;
  * vkGetDeviceMemoryCommitment is 0 (no lazily allocated type); the opaque capture address queries are 0 (no
  * bufferDeviceAddressCaptureReplay). Exit 0 = pass. */
@@ -147,7 +147,7 @@ main(int argc, char **argv)
    CHECK(MapMemory(dev, m, 65536, VK_WHOLE_SIZE, 0, (void **)&q) == VK_ERROR_MEMORY_MAP_FAILED, "offset == size must fail");
    CHECK(MapMemory(dev, m, 4096, 4096, 0, (void **)&q) == VK_SUCCESS && q == p + 4096, "offset map is base+offset (%p vs %p)", (void *)q, (void *)p);
    UnmapMemory(dev, m);
-   CHECK(MapMemory(dev, m, 0, 16, 0, (void **)&q) == VK_SUCCESS && q == p && q[0] == 0x5a && q[65535] == 0xa5,
+   CHECK(MapMemory(dev, m, 0, VK_WHOLE_SIZE, 0, (void **)&q) == VK_SUCCESS && q == p && q[0] == 0x5a && q[65535] == 0xa5,
          "map after unmap keeps contents");
    UnmapMemory(dev, m);
    CHECK(MapMemory(dev, VK_NULL_HANDLE, 0, 16, 0, (void **)&q) == VK_SUCCESS && q == NULL, "map of VK_NULL_HANDLE gives NULL");
@@ -173,6 +173,32 @@ main(int argc, char **argv)
    CHECK(InvalidateMappedMemoryRanges(dev, 3, r) == VK_SUCCESS, "invalidate");
    CHECK(p[0] == 0x77 && p[65535] == 0x77, "data after flush/invalidate");
    UnmapMemory(dev, c);
+   /* WHOLE_SIZE stops at the current partial mapping. The callback-seam test checks
+    * the exact cache bytes; this public client exercises the actual object/entrypoint. */
+   q = NULL;
+   VkResult map_result = MapMemory(dev, c, 4096, 4096, 0, (void **)&q);
+   CHECK(map_result == VK_SUCCESS && q, "partial cached map");
+   if (map_result == VK_SUCCESS && q) {
+      memset(q, 0x45, 4096);
+      VkMappedMemoryRange partial[2] = {
+         {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = c, .offset = 4096, .size = 64},
+         {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = c, .offset = 4160, .size = VK_WHOLE_SIZE},
+      };
+      CHECK(FlushMappedMemoryRanges(dev, 2, partial) == VK_SUCCESS, "flush partial mapping tail");
+      CHECK(InvalidateMappedMemoryRanges(dev, 2, partial) == VK_SUCCESS, "invalidate partial mapping tail");
+      CHECK(q[0] == 0x45 && q[4095] == 0x45, "partial mapping contents");
+   }
+   if (map_result == VK_SUCCESS) UnmapMemory(dev, c);
+   q = NULL;
+   map_result = MapMemory(dev, c, 8192, 128, 0, (void **)&q);
+   CHECK(map_result == VK_SUCCESS && q, "remap shorter cached interval");
+   if (map_result == VK_SUCCESS && q) {
+      VkMappedMemoryRange remap = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = c,
+                                  .offset = 8192, .size = VK_WHOLE_SIZE};
+      CHECK(FlushMappedMemoryRanges(dev, 1, &remap) == VK_SUCCESS, "flush remapped interval");
+      CHECK(InvalidateMappedMemoryRanges(dev, 1, &remap) == VK_SUCCESS, "invalidate remapped interval");
+   }
+   if (map_result == VK_SUCCESS) UnmapMemory(dev, c);
    FreeMemory(dev, c, NULL);
 
    /* ---- allocation limits ---- */

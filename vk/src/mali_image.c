@@ -303,7 +303,14 @@ mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_
    unsigned array = v->layers;
    if (dim == 0) array = v->layers / 6 ? v->layers / 6 : 1;   /* cube: array size counts cubes (payload still holds 6 faces each) */
    if (dim == 3) array = 1;
-   const unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx), h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
+   unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx);
+   unsigned h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
+   /* VkImageViewCreateInfo: an uncompressed view sees one texel per
+    * compressed block, including partial edges of the selected mip.
+    * As in pan_texture_get_extent and emit_generic_plane, adjust only
+    * the texture header. The plane retains the source image extent. */
+   if (!vf.compressed && p->bw > 1) w0 = div_up(w0, p->bw);
+   if (!vf.compressed && p->bh > 1) h0 = div_up(h0, p->bh);
    const unsigned z0 = d->type == VK_IMAGE_TYPE_3D ? minify(d->extent.depth, v->base_level) : 1;
    unsigned swz = 0x688;   /* identity RGBA */
    if (!v->storage) {
