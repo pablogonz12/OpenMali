@@ -2,6 +2,8 @@
 /* M5: VkSampler -> Valhall sampler descriptor (32 B). Base bits match libkbase kb_draw_sampler_nearest_clamp (bits 23, 25) plus the
  * genxml defaults round-to-nearest-even (21) and clamp integer array indices (26). */
 #include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include "mali_image.h"
 
@@ -60,6 +62,19 @@ sampler_compare_func(VkCompareOp op)
    }
 }
 
+/* PanVK selects genxml Performance Trilinear for anisotropic linear
+ * mipmapping. Keep full trilinear by default until the device comparison.
+ * Only eligible samplers read the switch, once per process. */
+static pthread_once_t aniso_once = PTHREAD_ONCE_INIT;
+static bool aniso_perf_trilinear;
+
+static void
+aniso_init(void)
+{
+   const char *e = getenv("MALI_ANISO_PERF_TRILINEAR");
+   aniso_perf_trilinear = e && !strcmp(e, "1");
+}
+
 void
 mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_sampler *s, struct mali_hw_desc *o)
 {
@@ -77,7 +92,11 @@ mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_
    if (ci->minFilter != VK_FILTER_NEAREST || ci->magFilter != VK_FILTER_NEAREST) w0 |= 1u << 21;
    if (ci->minFilter == VK_FILTER_NEAREST) w0 |= 1u << 27;
    if (ci->magFilter == VK_FILTER_NEAREST) w0 |= 1u << 28;
-   if (ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) w0 |= 3u << 30;
+   const bool aniso = ci->anisotropyEnable && ci->maxAnisotropy > 1.0f;
+   if (ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
+      if (aniso) pthread_once(&aniso_once, aniso_init);
+      w0 |= (aniso && aniso_perf_trilinear ? 2u : 3u) << 30;
+   }
    if (s->reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN) w0 |= 2u << 4;
    else if (s->reduction_mode == VK_SAMPLER_REDUCTION_MODE_MAX) w0 |= 3u << 4;
    o->w[0] = w0;
@@ -90,7 +109,7 @@ mali_sampler_pack(unsigned arch, const VkSamplerCreateInfo *ci, const struct vk_
 
    int32_t bias = (int32_t)lrintf(fminf(fmaxf(ci->mipLodBias, -16.0f), 15.99f) * 256.0f);
    uint32_t w2 = (uint32_t)bias & 0xffffu;
-   if (ci->anisotropyEnable && ci->maxAnisotropy > 1.0f) {
+   if (aniso) {
       uint32_t n = (uint32_t)fminf(ci->maxAnisotropy, 16.0f);
       w2 |= ((n - 1u) & 0x1fu) << 16;
       w2 |= 3u << 24;
