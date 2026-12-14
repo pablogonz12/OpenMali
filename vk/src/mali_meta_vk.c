@@ -257,38 +257,62 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
    struct mali_meta_list l = { 0 };
    int r = 0;
    mark_dst_img(cmd, di);
-   for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
-      const VkImageCopy2 *g = &ci->pRegions[i];
-      /* D+S images are two planes: a region naming both aspects copies the depth plane, then the stencil plane */
-      const VkImageAspectFlags am = g->srcSubresource.aspectMask;
-      const bool both = (am & VK_IMAGE_ASPECT_DEPTH_BIT) && (am & VK_IMAGE_ASPECT_STENCIL_BIT);
-      for (unsigned a = 0; a < (both ? 2u : 1u) && !r; a++) {
-         VkImageSubresourceLayers ss = g->srcSubresource, ds = g->dstSubresource;
-         if (both) {
-            ss.aspectMask = ds.aspectMask = a ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-         }
-         struct mali_meta_surf s, d;
-         const struct mali_plane_layout *sp, *dp;
-         if (!img_surf(&s, si, ss, g->srcOffset, &sp) || !img_surf(&d, di, ds, g->dstOffset, &dp) ||
-             sp->bs != dp->bs) {
-            r = -EINVAL;
-            break;
-         }
-         /* The extent is in source texels; a compressed <-> uncompressed copy moves one block per texel (equal block size), so the
-          * destination extent in its own texels is the block count times its block size. */
-         uint32_t ez = zcount(si, ss, g->extent), ex = (g->extent.width + sp->bw - 1) / sp->bw, ey = (g->extent.height + sp->bh - 1) / sp->bh;
-         r = mali_meta_plan_copy(&l, &d, &s, sp->bs, ex, ey, ez);
-         if (!r && di->bc) {
-            VkExtent3D de = g->extent;
-            if (sp->bw != dp->bw || sp->bh != dp->bh) {
-               de.width = ex * dp->bw;
-               de.height = ey * dp->bh;
-            }
-            r = bc_decode(&l, di, ds, g->dstOffset, de);
-         }
-      }
-   }
+   for (uint32_t i = 0; i < ci->regionCount && !r; i++)
+      r = mali_meta_plan_image_copy(&l, si, di, &ci->pRegions[i]);
    emit(cmd, &l, r, "CmdCopyImage2");
+}
+
+int
+mali_meta_plan_image_copy(struct mali_meta_list *l, const struct mali_image *si, const struct mali_image *di,
+                          const VkImageCopy2 *g)
+{
+   const uint32_t samples = si->lay.d.samples;
+   if (samples != di->lay.d.samples)
+      return -EINVAL;
+
+   /* A combined D+S region needs one job per plane, each with its own pitches. */
+   const VkImageAspectFlags am = g->srcSubresource.aspectMask;
+   const bool both = (am & VK_IMAGE_ASPECT_DEPTH_BIT) && (am & VK_IMAGE_ASPECT_STENCIL_BIT);
+   for (unsigned a = 0; a < (both ? 2u : 1u); a++) {
+      VkImageSubresourceLayers ss = g->srcSubresource, ds = g->dstSubresource;
+      if (both)
+         ss.aspectMask = ds.aspectMask = a ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      struct mali_meta_surf s, d;
+      const struct mali_plane_layout *sp, *dp;
+      if (!img_surf(&s, si, ss, g->srcOffset, &sp) || !img_surf(&d, di, ds, g->dstOffset, &dp) ||
+          sp->bs != dp->bs)
+         return -EINVAL;
+
+      /* A copy preserves every sample. MSAA images have a single mip and consecutive
+       * sample surfaces in each layer. Flatten layers and samples into one dispatch. */
+      uint32_t ez = zcount(si, ss, g->extent);
+      if (samples > 1) {
+         const uint64_t src_pitch = sp->slice[ss.mipLevel].surface_stride;
+         const uint64_t dst_pitch = dp->slice[ds.mipLevel].surface_stride;
+         if (src_pitch > UINT32_MAX || dst_pitch > UINT32_MAX || ez > UINT32_MAX / samples ||
+             sp->array_stride != samples * src_pitch || dp->array_stride != samples * dst_pitch)
+            return -ERANGE;
+         s.slice = (uint32_t)src_pitch;
+         d.slice = (uint32_t)dst_pitch;
+         ez *= samples;
+      }
+
+      /* A compressed <-> uncompressed copy moves one block per texel (equal block size). */
+      const uint32_t ex = (g->extent.width + sp->bw - 1) / sp->bw;
+      const uint32_t ey = (g->extent.height + sp->bh - 1) / sp->bh;
+      int r = mali_meta_plan_copy(l, &d, &s, sp->bs, ex, ey, ez);
+      if (!r && di->bc) {
+         VkExtent3D de = g->extent;
+         if (sp->bw != dp->bw || sp->bh != dp->bh) {
+            de.width = ex * dp->bw;
+            de.height = ey * dp->bh;
+         }
+         r = bc_decode(l, di, ds, g->dstOffset, de);
+      }
+      if (r)
+         return r;
+   }
+   return 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL

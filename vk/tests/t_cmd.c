@@ -277,6 +277,51 @@ test_resolve_view_formats(void)
    mali_meta_list_free(&l);
 }
 
+static void
+test_copy_image_samples(void)
+{
+   /* Synthetic 4x layouts so the test also runs with experimental MSAA disabled.
+    * Different row/surface pitches, nonzero offsets and untouched layers on both ends. */
+   enum { SRC_ROW = 64, DST_ROW = 128, SRC_PITCH = SRC_ROW * 4, DST_PITCH = DST_ROW * 5 };
+   uint8_t from[3 * 4 * SRC_PITCH], to[3 * 4 * DST_PITCH], expected[sizeof to];
+   for (unsigned i = 0; i < sizeof from; i++)
+      from[i] = (uint8_t)(i + i / SRC_PITCH);
+   memset(to, 0xa5, sizeof to);
+   memset(expected, 0xa5, sizeof expected);
+   struct mali_image src = {.va = (uintptr_t)from}, dst = {.va = (uintptr_t)to};
+   src.lay.d = (struct mali_image_desc){.type = VK_IMAGE_TYPE_2D, .levels = 1, .layers = 3, .samples = 4};
+   dst.lay.d = src.lay.d;
+   src.lay.size = sizeof from;
+   dst.lay.size = sizeof to;
+   src.lay.nplanes = dst.lay.nplanes = 1;
+   src.lay.plane[0] = (struct mali_plane_layout){.aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+      .bw = 1, .bh = 1, .bs = 4, .array_stride = 4 * SRC_PITCH,
+      .slice = {{.row_stride = SRC_ROW, .surface_stride = SRC_PITCH}}};
+   dst.lay.plane[0] = (struct mali_plane_layout){.aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+      .bw = 1, .bh = 1, .bs = 4, .array_stride = 4 * DST_PITCH,
+      .slice = {{.row_stride = DST_ROW, .surface_stride = DST_PITCH}}};
+   VkImageCopy2 g = {.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2}, .srcOffset = {1, 1, 0},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .dstOffset = {2, 2, 0},
+      .extent = {3, 2, 1}};
+   for (unsigned z = 0; z < 8; z++)
+      for (unsigned y = 0; y < 2; y++)
+         memcpy(expected + z * DST_PITCH + (y + 2) * DST_ROW + 8,
+                from + (z + 4) * SRC_PITCH + (y + 1) * SRC_ROW + 4, 12);
+   struct mali_meta_list l = {0};
+   int err = mali_meta_plan_image_copy(&l, &src, &dst, &g);
+   CHECK(!err && l.n == 1, "4x two-layer copy must use one job");
+   if (!err && l.n == 1) {
+      mali_meta_ref_run(&l.j[0]);
+      CHECK(!memcmp(to, expected, sizeof to), "wrong sample, layer or padding in 4x copy");
+   }
+   mali_meta_list_free(&l);
+   dst.lay.d.samples = 1;
+   err = mali_meta_plan_image_copy(&l, &src, &dst, &g);
+   CHECK(err && !l.n, "copy must reject mismatched sample counts");
+   mali_meta_list_free(&l);
+}
+
 static const float k_pos[12] = {-0.5f, -0.5f, 0, 1, 0.5f, -0.5f, 0, 1, 0, 0.5f, 0, 1};
 
 struct draw { float so[4]; float z; float col[4]; };
@@ -1809,6 +1854,7 @@ int main(int argc, char **argv)
    test_store_op();
    test_stencil_store_stride_baseline();
    test_resolve_region();
+   test_copy_image_samples();
    test_resolve_view_formats();
    fill_compiled();
    if (setup_kb())
