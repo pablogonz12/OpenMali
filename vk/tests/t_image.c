@@ -151,6 +151,45 @@ test_attr(unsigned arch)
    CHECK(g[0] == w0, "attr vs libkbase %08x vs %08x", w0, g[0]);
 }
 
+/* A BLOCK_TEXEL_VIEW_COMPATIBLE image can expose one mip and layer as
+ * uncompressed units the size of its blocks. Keep the physical layout. */
+static void
+test_block_texel_view(unsigned arch)
+{
+   const struct { VkFormat image, raw; } formats[] = {
+      { VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_R32G32_UINT },
+      { VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_FORMAT_R32G32B32A32_UINT },
+   };
+   const struct { unsigned level, w, h, blocks_x, blocks_y; } cases[] = {
+      { 0, 67, 39, 17, 10 }, { 1, 33, 19, 9, 5 }, { 2, 16, 9, 4, 3 }, { 5, 2, 1, 1, 1 },
+   };
+   for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+      struct mali_image_desc d = { formats[i].image, VK_IMAGE_TYPE_2D, { 67, 39, 1 }, 6, 2, 1, false };
+      struct mali_image_layout l;
+      int r = mali_image_layout_init(arch, &d, &l);
+      CHECK(!r, "block layout %u", i);
+      if (r) continue;
+      for (unsigned j = 0; j < sizeof(cases) / sizeof(cases[0]); j++) {
+         const unsigned level = cases[j].level;
+         struct mali_view_desc v = { .format = d.format, .type = VK_IMAGE_VIEW_TYPE_2D, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                     .base_level = level, .levels = 1, .base_layer = 1, .layers = 1 };
+         struct mali_hw_desc tex, native, raw;
+         r = mali_view_emit(arch, &l, 0x10000, &v, &native, 0x20000, &tex);
+         CHECK(!r, "native emit %u level %u", i, level);
+         if (r) continue;
+         const unsigned pixels = (cases[j].w - 1) | ((cases[j].h - 1) << 16);
+         CHECK(tex.w[1] == pixels && native.w[7] == pixels, "native dimensions %u level %u", i, level);
+         v.format = formats[i].raw;
+         r = mali_view_emit(arch, &l, 0x10000, &v, &raw, 0x20000, &tex);
+         CHECK(!r, "raw emit %u level %u", i, level);
+         if (r) continue;
+         const unsigned blocks = (cases[j].blocks_x - 1) | ((cases[j].blocks_y - 1) << 16);
+         CHECK(tex.w[1] == blocks, "block dimensions %u level %u", i, level);
+         CHECK(!memcmp(&raw.w[1], &native.w[1], 7 * sizeof(uint32_t)), "block plane layout %u level %u", i, level);
+      }
+   }
+}
+
 static void
 test_depth(unsigned arch)
 {
@@ -470,6 +509,7 @@ main(int argc, char **argv)
       test_rtfmt(a);
       test_attr(a);
       test_view_min_lod(a);
+      test_block_texel_view(a);
       test_depth(a);
       test_layout(a);
       test_sampler(a);
