@@ -97,6 +97,10 @@ unsigned mali_view_payload_entries(const struct mali_image_layout *l, const stru
 int mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_va, const struct mali_view_desc *v, void *payload,
                    uint64_t payload_va, struct mali_hw_desc *tex);
 
+/* As above, optionally producing the storage header without rewriting the payload. */
+int mali_view_emit_pair(unsigned arch, const struct mali_image_layout *l, uint64_t image_va, const struct mali_view_desc *v, void *payload,
+                        uint64_t payload_va, struct mali_hw_desc *tex, struct mali_hw_desc *storage);
+
 /* Texel buffer (Buffer descriptor, type Structure) for format f over [va, va+range). */
 void mali_pack_texel_buffer(struct mali_hw_desc *d, const struct mali_fmt *f, uint64_t va, uint64_t range);
 

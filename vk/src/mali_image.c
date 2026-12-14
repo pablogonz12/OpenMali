@@ -253,8 +253,8 @@ mali_view_payload_entries(const struct mali_image_layout *l, const struct mali_v
 }
 
 int
-mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_va, const struct mali_view_desc *v, void *payload,
-               uint64_t payload_va, struct mali_hw_desc *tex)
+mali_view_emit_pair(unsigned arch, const struct mali_image_layout *l, uint64_t image_va, const struct mali_view_desc *v, void *payload,
+                    uint64_t payload_va, struct mali_hw_desc *tex, struct mali_hw_desc *storage)
 {
    struct mali_fmt vf;
    if (!mali_format_get(arch, v->format, &vf)) return -EINVAL;
@@ -320,17 +320,31 @@ mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_
    tex->w[0] = 2u | (dim << 4) | (hw << 10);
    tex->w[1] = (w0 - 1) | ((h0 - 1) << 16);
    tex->w[2] = swz | ((unsigned)interleave << 12) | ((levels - 1) << 16);
+   const unsigned sample_bits = dim != 3 && d->samples == 4 ? (2u << 13) : 0u;
    {
       const unsigned minlod = v->storage ? 0 : (unsigned)(fmaxf(v->min_lod - (float)v->base_level, 0.0f) * 256.0f);   /* EXT_image_view_min_lod: minLod counts from image level 0, the descriptor from the view's first level */
       const unsigned maxlod = (levels - 1) * 256u;
-      unsigned log2s = d->samples == 4 ? 2 : 0;
-      tex->w[3] = (minlod & 0x1fff) | ((dim == 3 ? 0u : log2s) << 13) | ((maxlod & 0x1fff) << 16);
+      tex->w[3] = (minlod & 0x1fff) | sample_bits | ((maxlod & 0x1fff) << 16);
    }
    tex->w[4] = (uint32_t)payload_va;
    tex->w[5] = (uint32_t)(payload_va >> 32);
    tex->w[6] = array - 1;
    tex->w[7] = dim == 3 ? z0 - 1 : 0;
+   if (storage) {
+      /* Both headers address the same layer-major payload. Storage always
+       * selects level zero of the view with identity component mapping. */
+      *storage = *tex;
+      storage->w[2] = 0x688u | ((unsigned)interleave << 12);
+      storage->w[3] = sample_bits;
+   }
    return 0;
+}
+
+int
+mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_va, const struct mali_view_desc *v, void *payload,
+               uint64_t payload_va, struct mali_hw_desc *tex)
+{
+   return mali_view_emit_pair(arch, l, image_va, v, payload, payload_va, tex, NULL);
 }
 
 /* ---- seams ---- */
@@ -719,10 +733,7 @@ view_refresh(struct mali_image_view *v)
       v->emitted_for_va = img->va;
       return;
    }
-   mali_view_emit(v->arch, vl, img->va, &v->vd, v->payload, v->payload_va, &v->tex);
-   struct mali_view_desc sd = v->vd;
-   sd.storage = true;
-   mali_view_emit(v->arch, vl, img->va, &sd, v->payload, v->payload_va, &v->storage);   /* same payload, identical content */
+   mali_view_emit_pair(v->arch, vl, img->va, &v->vd, v->payload, v->payload_va, &v->tex, &v->storage);
    v->emitted = true;
    v->emitted_for_va = img->va;
 }
