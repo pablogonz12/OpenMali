@@ -2,7 +2,7 @@
 /* R4-B2: behaviour tests for the DXVK-required core features, one test per feature (the honesty rule: a feature is advertised only
  * with a passing test here or in t_vk_draw). Loader-free like t_vk_draw. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
+ *   t_vk_feat --direct <icd.so> [--spv-dir dir] [--only spill|firstinst|provoking|idx32|aniso|mirror|cubearray|arrtex|inlineub|push256|wide|linerast|tf_reject|tf_write|tf_default|tf_inactive|tf_reset|tf_multi|tf_overflow|storfmt|storfmt_nf|ycbcr|a8|imageless|spec|maint5|cbc|divisor|bda|didx|quadsize|didxbuf|nulld|scalar|ubostd|zinit|demote|subgroup|sgctl|int16|int8|int64|intdot|clip|clip8|samplerate|dparams|gather|gatherlim|fsstore|memmodel|robust2|imgmax] [--robust2]
  *
  * A case whose feature is not advertised prints "skipped" (so it can be run against the driver before the bit is flipped:
  * the flip is made, the test run, and reverted if it fails). Pixels are checked only on hardware (fake backend renders nothing).
@@ -787,7 +787,7 @@ struct tex {
    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set;
 };
 
-/* Create an optimal sampled image, upload `regions` from `data`, make a view / sampler / descriptor set (combined sampler, fragment). */
+/* Create a sampled image, upload `regions` from `data`, make a view / sampler / descriptor set (combined sampler, fragment). */
 static int
 tex_create(struct tgt *t, struct tex *x, const VkImageCreateInfo *ici, VkImageViewType vt, uint32_t layers, const void *data, size_t size,
            const VkBufferImageCopy *regions, uint32_t nreg, const VkSamplerCreateInfo *sci)
@@ -1821,6 +1821,116 @@ test_storfmt_nf(void)
  * luma is a gradient. Three conversions: 709 narrow, 601 full, 709 full with cosited-even siting. Pixels are checked on hardware only. */
 static PFN_vkGetPhysicalDeviceImageFormatProperties2 g_ifp2;
 static PFN_vkGetPhysicalDeviceFormatProperties2 g_fp2;
+
+/* A8 and R8 have the same byte layout but different logical channels. Exercise
+ * both through the public queries, upload, sample, readback and clear paths. */
+static int
+test_a8(void)
+{
+   const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+   CHECK(g_fp2 && g_ifp2, "A8 format query entrypoints");
+   VkFormatProperties3 fp3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+   VkFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &fp3};
+   g_fp2(g_pd, VK_FORMAT_A8_UNORM_KHR, &fp);
+   CHECK(fp.formatProperties.optimalTilingFeatures == need && fp.formatProperties.linearTilingFeatures == need &&
+         !fp.formatProperties.bufferFeatures, "A8 sampled/transfer features %x/%x/%x", fp.formatProperties.optimalTilingFeatures,
+         fp.formatProperties.linearTilingFeatures, fp.formatProperties.bufferFeatures);
+   CHECK(fp3.optimalTilingFeatures == need && fp3.linearTilingFeatures == need && !fp3.bufferFeatures, "A8 flags2 features");
+   VkPhysicalDeviceImageFormatInfo2 qi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = VK_FORMAT_A8_UNORM_KHR, .type = VK_IMAGE_TYPE_2D,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+   VkImageFormatProperties2 ip = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+   const VkImageUsageFlags reject[] = {VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT};
+   const VkImageFormatProperties zero = {0};
+   for (unsigned linear = 0; linear < 2; linear++) {
+      qi.tiling = linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+      CHECK(g_ifp2(g_pd, &qi, &ip) == VK_SUCCESS && ip.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+            "A8 sampled/transfer image query tiling %u", linear);
+      for (unsigned j = 0; j < sizeof reject / sizeof reject[0]; j++) {
+         qi.usage |= reject[j];
+         memset(&ip.imageFormatProperties, 0xab, sizeof ip.imageFormatProperties);
+         CHECK(g_ifp2(g_pd, &qi, &ip) == VK_ERROR_FORMAT_NOT_SUPPORTED &&
+               !memcmp(&ip.imageFormatProperties, &zero, sizeof zero), "A8 refused usage %x tiling %u", reject[j], linear);
+         qi.usage &= ~reject[j];
+      }
+   }
+
+   struct tgt t;
+   if (!tgt_create(&t)) return 0;
+   static const uint8_t data[4] = {0, 85, 170, 255};
+   const VkFormat formats[2] = {VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_R8_UNORM};
+   for (unsigned tiling = 0; tiling < 2; tiling++) {
+      for (unsigned fmt = 0; fmt < 2; fmt++) {
+         for (unsigned linear = 0; linear < 2; linear++) {
+            VkImageCreateInfo ici = img2d(formats[fmt], 4, 1, 1, 1, 0);
+            ici.tiling = tiling ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+            ici.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkBufferImageCopy reg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 1, 1}};
+            VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+               .magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, .minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+               .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+            struct tex x;
+            if (!tex_create(&t, &x, &ici, VK_IMAGE_VIEW_TYPE_2D, 1, data, sizeof data, &reg, 1, &si)) return 0;
+            const float scale[4] = {1, 0, 0, 0.5f};
+            if (!quad_draw(&t, &x, "tex.frag.spv", scale)) return 0;
+            if (!g_fake) {
+               for (unsigned j = 0; j < (linear ? 3u : 4u); j++) {
+                  unsigned px = linear ? (j + 1) * W / 4 : (2 * j + 1) * W / 8;
+                  unsigned value = linear ? 43 + 85 * j : data[j];
+                  const uint8_t *p = pix(&t, px, H / 2);
+                  CHECK(near(p, fmt ? value : 0, 0, 0, fmt ? 255 : value, 3),
+                        "A8/R8 sample format %u tiling %u filter %u x %u: %u,%u,%u,%u", fmt, tiling, linear, px, p[0], p[1], p[2], p[3]);
+               }
+            }
+
+            struct hbuf out = {0};
+            if (!hbuf_create(&out, 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return 0;
+            memset(out.p, 0xab, 8);
+            VkCommandBuffer cb = cb_begin(&t);
+            CHECK(cb, "A8 transfer command buffer");
+            VkImageMemoryBarrier bar = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = x.img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+            CmdCopyImageToBuffer(cb, x.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.b, 1, &reg);
+            bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+            const VkClearColorValue color = {.float32 = {0.75f, 0.5f, 0.125f, 0.25f}};
+            CmdClearColorImage(cb, x.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &bar.subresourceRange);
+            bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+            reg.bufferOffset = 4;
+            CmdCopyImageToBuffer(cb, x.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.b, 1, &reg);
+            VkBufferMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = out.b, .size = 8};
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host, 0, NULL);
+            if (!cb_submit(&t, cb)) return 0;
+            if (!g_fake) {
+               CHECK(!memcmp(out.p, data, sizeof data), "A8/R8 upload and readback format %u tiling %u filter %u", fmt, tiling, linear);
+               for (unsigned j = 4; j < 8; j++)
+                  CHECK(abs((int)out.p[j] - (fmt ? 191 : 64)) <= 1, "A8/R8 clear channel format %u tiling %u filter %u byte %u = %u", fmt, tiling, linear, j, out.p[j]);
+            }
+            hbuf_destroy(&out);
+            tex_destroy(&x);
+         }
+      }
+   }
+   tgt_destroy(&t);
+   printf(g_fake ? "{\"test\":\"a8\",\"formats\":2,\"tilings\":2,\"filters\":2,\"skipped\":\"pixels: fake backend (queries, calls and compile ran)\",\"ok\":true}\n" :
+                  "{\"test\":\"a8\",\"formats\":2,\"tilings\":2,\"filters\":2,\"ok\":true}\n");
+   return 1;
+}
 
 static void
 ycc_ref(int model709, int full, int y, int cb, int cr, int out[3])
@@ -4330,6 +4440,7 @@ main(int argc, char **argv)
    if (ok && CASE_ON("storfmt")) ok &= test_storfmt();
    if (ok && CASE_ON("storfmt_nf")) ok &= test_storfmt_nf();
    if (ok && CASE_ON("ycbcr")) ok &= test_ycbcr();
+   if (ok && g_only && CASE_ON("a8")) ok &= test_a8();   /* explicit only: preserve the default command-stream golden */
    if (ok && CASE_ON("spec")) ok &= test_spec();
    if (ok && CASE_ON("maint5")) ok &= test_maint5();
    if (ok && CASE_ON("bda")) ok &= test_bda();
