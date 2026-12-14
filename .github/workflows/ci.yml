@@ -98,6 +98,9 @@ jobs:
             libvulkan-dev vulkan-tools mesa-vulkan-drivers \
             llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers
 
+      - name: Cross-build failure and sysroot fixtures (host stubs, no toolchain)
+        run: timeout -k 5 120 python3 -I -B vk/cross/test_build_cross.py -v
+
       - name: mdbench completed window accounting (fake clock and callbacks, no device)
         run: |
           cc -std=gnu11 -O2 -Wall -Wextra -Werror bench/mdbench/tests/test_completed_window.c -lm -o "$RUNNER_TEMP/mdbench-completed-window"
