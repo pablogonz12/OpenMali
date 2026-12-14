@@ -517,14 +517,28 @@ mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
    }
 }
 
+/* A valid copy can span bindings, but every populated binding it visits
+ * has the same type. Unknown and storage types stay conservative. */
+static bool
+copy_is_read_only(uint32_t type)
+{
+   switch (type) {
+   case MALI_DT_SAMPLER:
+   case MALI_DT_COMBINED_IMAGE_SAMPLER:
+   case MALI_DT_SAMPLED_IMAGE:
+   case MALI_DT_INPUT_ATTACHMENT:
+   case MALI_DT_UNIFORM_TEXEL_BUFFER:
+   case MALI_DT_UNIFORM_BUFFER:
+   case MALI_DT_UNIFORM_BUFFER_DYNAMIC:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void
 mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_dset *src)
 {
-   /* M15: the destination can now write whatever the source could write */
-   for (unsigned i = 0; i < src->nwrote; i++)
-      mali_dset_mark_write(dst, src->wrote[i]);
-   if (src->wrote_full)
-      dst->wrote_full = true;
    const struct mali_lbinding *sb = &src->layout->b[c->srcBinding], *db = &dst->layout->b[c->dstBinding];
    if (sb->inline_bytes || db->inline_bytes) {   /* inline block: dstArrayElement/srcArrayElement are byte offsets, descriptorCount bytes */
       if (!sb->inline_bytes || !db->inline_bytes || c->srcArrayElement > sb->inline_bytes || c->dstArrayElement > db->inline_bytes ||
@@ -534,6 +548,32 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
               src->cpu + (size_t)(sb->slot + 1) * MALI_DESC_SLOT_SIZE + c->srcArrayElement, c->descriptorCount);
       return;
    }
+   /* M15: copying a texture or UBO must not import unrelated storage
+    * writes or a full-sweep flag. Keep the destination's prior marks. */
+   if (sb->type != db->type || !copy_is_read_only(sb->type)) {
+      for (unsigned i = 0; i < src->nwrote; i++)
+         mali_dset_mark_write(dst, src->wrote[i]);
+      if (src->wrote_full)
+         dst->wrote_full = true;
+   }
+
+   /* A complete run in two ordinary arrays is a single byte copy. Leave
+    * immutable samplers, plane conversions and binding rollover below. */
+   const uint32_t count = c->descriptorCount;
+   if (count > 1 && sb->type == db->type && sb->stride == db->stride &&
+       sb->imm_off == MALI_NO_IMM_SAMPLER && db->imm_off == MALI_NO_IMM_SAMPLER &&
+       count <= sb->count && c->srcArrayElement <= sb->count - count &&
+       count <= db->count && c->dstArrayElement <= db->count - count) {
+      if (sb->stride)
+         memcpy(slot_at(dst, db->slot + c->dstArrayElement * db->stride),
+                slot_at(src, sb->slot + c->srcArrayElement * sb->stride),
+                (size_t)count * sb->stride * MALI_DESC_SLOT_SIZE);
+      else
+         memcpy(&dst->dyn[db->dyn_idx + c->dstArrayElement], &src->dyn[sb->dyn_idx + c->srcArrayElement],
+                (size_t)count * sizeof(*dst->dyn));
+      return;
+   }
+
    /* spec: a copy that runs past the end of a binding continues into the next consecutive binding, on both sides */
    uint32_t sbi = c->srcBinding, dbi = c->dstBinding, se = c->srcArrayElement, de = c->dstArrayElement;
    for (uint32_t i = 0; i < c->descriptorCount; i++) {

@@ -195,6 +195,58 @@ alloc_n(VkDescriptorPool pool, uint32_t n, struct mali_dsl *l, VkDescriptorSet *
    return mali_allocate_descriptor_sets(&g_dev, &ai, out);
 }
 
+/* Use ordinary slot and dynamic arrays with guard elements. A mixed set
+ * may have outstanding storage marks unrelated to the descriptor copied. */
+static void
+test_copy_dependencies(void)
+{
+   static const uint32_t types[] = {
+      MALI_DT_SAMPLER, MALI_DT_COMBINED_IMAGE_SAMPLER, MALI_DT_SAMPLED_IMAGE, MALI_DT_INPUT_ATTACHMENT,
+      MALI_DT_UNIFORM_TEXEL_BUFFER, MALI_DT_UNIFORM_BUFFER, MALI_DT_UNIFORM_BUFFER_DYNAMIC,
+      MALI_DT_STORAGE_IMAGE, MALI_DT_STORAGE_TEXEL_BUFFER, MALI_DT_STORAGE_BUFFER, MALI_DT_STORAGE_BUFFER_DYNAMIC,
+   };
+   for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+      const uint32_t type = types[i], stride = mali_desc_stride(type);
+      const bool storage = type == MALI_DT_STORAGE_IMAGE || type == MALI_DT_STORAGE_TEXEL_BUFFER ||
+                           type == MALI_DT_STORAGE_BUFFER || type == MALI_DT_STORAGE_BUFFER_DYNAMIC;
+      struct mali_lbinding b = { .type = type, .count = 6, .stride = stride, .imm_off = MALI_NO_IMM_SAMPLER };
+      struct mali_dsl layout = { .nbindings = 1, .b = &b };
+      struct mali_hw_desc in[12], out[12], expected[12];
+      struct mali_dyn_buf din[6], dout[6], dexpected[6];
+      for (unsigned k = 0; k < 12; k++) memset(&in[k], k + 1, sizeof(in[k]));
+      for (unsigned k = 0; k < 6; k++) din[k] = (struct mali_dyn_buf){ 0x1000 + k * 256, 96 + k };
+      memset(out, 0x55, sizeof(out));
+      memset(dout, 0x66, sizeof(dout));
+      memcpy(expected, out, sizeof(out));
+      memcpy(dexpected, dout, sizeof(dout));
+      for (unsigned k = 0; k < 3; k++) {
+         if (stride)
+            memcpy(&expected[(k + 2) * stride], &in[(k + 1) * stride], stride * sizeof(*in));
+         else
+            dexpected[k + 2] = din[k + 1];
+      }
+      struct mali_dset src = { .layout = &layout, .cpu = (uint8_t *)in, .dyn = din };
+      struct mali_dset dst = { .layout = &layout, .cpu = (uint8_t *)out, .dyn = dout };
+      struct mali_memory *a = (struct mali_memory *)(void *)&src, *bmem = (struct mali_memory *)(void *)&dst;
+      mali_dset_mark_write(&src, a);
+      mali_dset_mark_write(&dst, bmem);
+      VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcArrayElement = 1,
+                                   .dstArrayElement = 2, .descriptorCount = 3 };
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(!memcmp(out, expected, sizeof(out)) && !memcmp(dout, dexpected, sizeof(dout)), "array copy type %u", type);
+      CHECK(!dst.wrote_full && dst.nwrote == (storage ? 2u : 1u) && dst.wrote[0] == bmem &&
+            (!storage || dst.wrote[1] == a), "copy type %u write dependencies", type);
+      src.wrote_full = true;
+      copy.descriptorCount = 1;
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(dst.wrote_full == storage, "copy type %u full-sweep propagation", type);
+      dst.wrote_full = true;
+      src.wrote_full = false;
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(dst.wrote_full, "copy type %u preserves pending full sweep", type);
+   }
+}
+
 static void
 test_pool_limits(unsigned arch)
 {
@@ -443,7 +495,10 @@ test_inline_template_imm(unsigned arch)
    /* inline copy: byte offsets and counts */
    VkCopyDescriptorSet cp = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = hs[0], .srcBinding = 0, .srcArrayElement = 8, .dstSet = hs[1], .dstBinding = 0,
                               .dstArrayElement = 4, .descriptorCount = 12 };
+   s->wrote_full = true;   /* simulate unrelated storage writes in the source */
    mali_update_descriptor_sets(&g_dev, 0, NULL, 1, &cp);
+   CHECK(!t->wrote_full, "inline copy keeps unrelated write overflow local to the source");
+   s->wrote_full = false;
    CHECK(!memcmp(t->cpu + 32 + 4, data + 8, 12) && t->cpu[32 + 3] == 0 && t->cpu[32 + 16] == 0, "inline copy by bytes");
    cp.descriptorCount = 40;   /* 40 bytes at src offset 8 overruns the block: ignored */
    memset(t->cpu + 32, 0, 40);
@@ -668,6 +723,7 @@ main(int argc, char **argv)
       test_inline_template_imm(a);
    }
    test_sampler_words();
+   test_copy_dependencies();
    test_compile(11);
    test_compile(13);
    clock_gettime(CLOCK_MONOTONIC, &b);
