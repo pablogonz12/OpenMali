@@ -8,5 +8,5 @@
     "benchmark_source": "f0c5338224b2cf4faf87db60b3d95a6f799945df42a920905c30d999003c040d",
     "raw_pairs": "40f96bbed6d7e4b0797c203ff8cfba9c66fb42d9aed8fc7a8b5c59baab072306"
   },
-  "flags": "-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections -ffile-prefix-map=SOURCE_ROOT/= -Wl,--gc-sections -lpthread"
+  "default_flags": "-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections -ffile-prefix-map=SOURCE_ROOT/= -Wl,--gc-sections -lpthread"
 }

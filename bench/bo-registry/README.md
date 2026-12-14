@@ -40,8 +40,12 @@ The permutations are deterministic. `front` always removes current slot zero;
 ## Recorded host result
 
 The committed [raw pairs](results.jsonl) were produced by GCC 14.2.0 on x86-64
-with `-O2`, assertions enabled and no LTO. Full flags, baseline/candidate commits
-and SHA-256 hashes are in [metadata.json](metadata.json). One binary contains
+with `-O2`, assertions enabled and no LTO. Default build flags, the baseline and
+local measured source commits, and SHA-256 hashes are in
+[metadata.json](metadata.json). Flag overrides are not captured in this record;
+record `CFLAGS` and `LDFLAGS` separately when supplying them. Machine provenance
+is limited to the architecture, logical CPU and compiler; CPU model and kernel
+were not recorded. One binary contains
 both before and after paths, so the binary checksum identifies both measured
 implementations. The candidate driver source is unchanged by the later
 benchmark-documentation commit.

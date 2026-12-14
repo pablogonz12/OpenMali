@@ -44,7 +44,7 @@ record = {
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip(),
     "sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest()
                for name, path in files.items()},
-    "flags": "-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections "
+    "default_flags": "-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections "
              "-ffile-prefix-map=SOURCE_ROOT/= -Wl,--gc-sections -lpthread",
 }
 (out / "metadata.json").write_text(json.dumps(record, indent=2) + "\n")
