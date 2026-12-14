@@ -60,10 +60,19 @@ Feature bits, shader lowering and the default 32-entry fast path are unchanged.
   Patch applicability, whitespace, private lint, skill lint, the progress check
   and the unchanged compiler guard passed locally.
 
-The local environment lacks the pinned Mesa build, so the complete patched
-driver build and `vk/check.sh` remain pending. A passing PR CI run before applying
-the hot-file patch verifies the helper and ordinary tree, not the patched
-pipeline entry points. Keep this distinction in integration evidence.
+The local environment lacks the pinned Mesa build. The applied pipeline change
+was therefore tested in temporary draft-branch revision
+`c4d1270f18c463e7b4ecc30618c5e81643b11812` using the pinned Mesa in GitHub CI.
+[Run 49339351149](https://github.com/pablogonz12/OpenMali/actions/runs/49339351149)
+passed the complete driver build and `vk/check.sh`, including explicit
+`spec_many` runs on fake v10, v11 and v13 with the shader cache disabled.
+These runs exercise API calls, compilation and command recording; their pixel
+readback is explicitly skipped. The final PR restores the staged patch layout.
+The aarch64 build and real-device readback, smoke and daily gates remain pending.
+
+A passing CI run on the final staged tree verifies the helper and ordinary
+tree; the named applied revision above supplies the pipeline integration
+evidence. Retain both commit identities when reviewing or integrating the fix.
 
 ## Integration
 
@@ -108,6 +117,13 @@ or cached metadata for the same compiler input, so it needs no compiler-version
 bump. #577 retains caller order above 32 entries, which can miss cache reuse for
 reordered equivalent large maps but does not miscompile them. Check both changes
 together when assembling the integration artifact.
+
+An independent host integration check applied this change and its hot-file patch
+cleanly onto #577 head `09fbc992c2e69ee9d02a0dec7580de96ac9438a1`. The helper's
+5,801 checks, client syntax check and compiler guard passed together. That
+combined stack has not received a full Mesa build or a hardware run. After
+applying the pipeline patch, update the cache helper's old comment that assumes
+the pipeline path is bounded by `MALI_SPEC_MAX`.
 
 ## References
 
