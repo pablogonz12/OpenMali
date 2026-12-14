@@ -238,6 +238,7 @@ mali_MapMemory(VkDevice _device, VkDeviceMemory _mem, VkDeviceSize offset, VkDev
       *ppData = NULL;
       return vk_device_set_lost(&dev->vk, "failed to drain imported memory dependency");
    }
+   mem->mapped_end = size == VK_WHOLE_SIZE ? mem->vk.size : offset + size;
    mem->mapped = true;
    *ppData = (char *)mem->bo.cpu + offset;
    return VK_SUCCESS;
@@ -252,6 +253,7 @@ mali_UnmapMemory(VkDevice _device, VkDeviceMemory _mem)
    if (!mem)
       return;
    mem->mapped = false;
+   mem->mapped_end = 0;
    /* MALI_SYNC_DIRTY: the BO stays dirty (the GPU has not seen these writes yet), but the CPU can no longer write it
     * behind the driver's back, so the sync that covers those bytes may clear the flag. */
    if (mali_device_pdev(dev)->backend->bo_host_unmap)
@@ -261,7 +263,11 @@ mali_UnmapMemory(VkDevice _device, VkDeviceMemory _mem)
 static void
 cache_bounds(struct mali_memory *mem, const VkMappedMemoryRange *r, uint64_t *start, uint64_t *end)
 {
-   uint64_t off = r->offset, len = vk_device_memory_range(&mem->vk, r->offset, r->size);
+   /* Unlike allocation/binding ranges, VK_WHOLE_SIZE here ends at the current mapping,
+    * which can cover only part of the allocation (VkMappedMemoryRange::size). */
+   uint64_t off = r->offset;
+   uint64_t len = r->size == VK_WHOLE_SIZE ? mem->mapped_end - off :
+                  vk_device_memory_range(&mem->vk, off, r->size);
    /* Whole cache lines: round the start down and the end up (the spec makes offset and size
     * multiples of nonCoherentAtomSize, except a range that runs to the end). */
    *start = off & ~(uint64_t)(MALI_LINE - 1);
