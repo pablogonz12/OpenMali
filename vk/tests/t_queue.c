@@ -768,7 +768,10 @@ test_syncfile(void)
 }
 
 /* ---- WSI audit regressions ------------------------------------------------------------------------ */
+static PFN_vkGetDeviceImageSubresourceLayoutKHR GetDeviceImageSubresourceLayoutKHR;
 static PFN_vkBindImageMemory2KHR BindImageMemory2KHR_;   /* only loaded for --only wsiimg (needs VK_KHR_bind_memory2) */
+static PFN_vkCreateImageView CreateImageView;
+static PFN_vkDestroyImageView DestroyImageView;
 
 /* memory fd validation: bad/non-exportable inputs are refused with the spec's error */
 static int
@@ -914,6 +917,11 @@ test_wsiimg(void)
     * pixmap_from_buffer, GBM, zink's winsys import); refusing it made every such import fail. 64 B aligned, so
     * adopted; one byte more is not, so still refused. */
    pl.rowPitch = lay.rowPitch + 64;
+   VkImageSubresource2KHR sub = {.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_KHR, .imageSubresource = sr};
+   VkDeviceImageSubresourceInfoKHR query = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO_KHR,
+                                            .pCreateInfo = &ci, .pSubresource = &sub};
+   VkSubresourceLayout2KHR before = {.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR};
+   GetDeviceImageSubresourceLayoutKHR(dev, &query, &before);
    VkImage wide = VK_NULL_HANDLE;
    CHECK(CreateImage(dev, &ci, NULL, &wide) == VK_SUCCESS, "larger 64 B-aligned row pitch is a legal linear layout");
    if (wide != VK_NULL_HANDLE) {
@@ -921,6 +929,9 @@ test_wsiimg(void)
       GetImageSubresourceLayout(dev, wide, &sr, &wl);
       CHECK(wl.rowPitch == pl.rowPitch, "adopted row pitch %llu != asked %llu", (unsigned long long)wl.rowPitch,
             (unsigned long long)pl.rowPitch);
+      CHECK(before.subresourceLayout.rowPitch == wl.rowPitch && before.subresourceLayout.size == wl.size &&
+            before.subresourceLayout.offset == wl.offset, "maintenance5 explicit pitch %llu vs created %llu",
+            (unsigned long long)before.subresourceLayout.rowPitch, (unsigned long long)wl.rowPitch);
       DestroyImage(dev, wide, NULL);
    }
    pl.rowPitch = lay.rowPitch + 1;
@@ -968,9 +979,52 @@ test_wsiimg(void)
       DestroyImage(dev, p32, NULL);
    }
    ci.extent = (VkExtent3D){64, 64, 1};
+   /* A LINEAR exporter may put its plane after a prefix. Both the unpadded and padded pitch paths must include that
+    * prefix exactly once in the allocation and queried offset, while the plane size covers only its rows. */
+   const VkDeviceSize offsets[] = {64, 4096};
+   for (unsigned o = 0; o < sizeof offsets / sizeof offsets[0]; o++) {
+      for (unsigned padded = 0; padded < 2; padded++) {
+         pl.offset = offsets[o];
+         pl.rowPitch = lay.rowPitch + 64 * padded;
+         GetDeviceImageSubresourceLayoutKHR(dev, &query, &before);
+         VkImage offset_img = VK_NULL_HANDLE;
+         CHECK(CreateImage(dev, &ci, NULL, &offset_img) == VK_SUCCESS, "aligned plane offset %llu, pitch %llu",
+               (unsigned long long)pl.offset, (unsigned long long)pl.rowPitch);
+         VkSubresourceLayout ol;
+         GetImageSubresourceLayout(dev, offset_img, &sr, &ol);
+         CHECK(ol.offset == pl.offset && ol.rowPitch == pl.rowPitch && ol.size == pl.rowPitch * ci.extent.height,
+               "plane prefix included in the offset, not the plane size");
+         CHECK(before.subresourceLayout.offset == ol.offset && before.subresourceLayout.rowPitch == ol.rowPitch &&
+               before.subresourceLayout.size == ol.size, "maintenance5 agrees with the offset image");
+         VkMemoryRequirements omr;
+         GetImageMemoryRequirements(dev, offset_img, &omr);
+         CHECK(omr.size == ol.offset + ol.size, "offset image memory must include its aligned prefix exactly once");
+         VkMemoryAllocateInfo oai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .allocationSize = omr.alignment + omr.size, .memoryTypeIndex = 0};
+         VkDeviceMemory omem = VK_NULL_HANDLE;
+         CHECK(AllocateMemory(dev, &oai, NULL, &omem) == VK_SUCCESS, "allocate offset image memory");
+         VkBindImageMemoryInfo obi = {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = offset_img,
+                                      .memory = omem, .memoryOffset = omr.alignment};
+         CHECK(BindImageMemory2KHR_(dev, 1, &obi) == VK_SUCCESS, "bind offset image after a memory prefix");
+         VkSubresourceLayout bound;
+         GetImageSubresourceLayout(dev, offset_img, &sr, &bound);
+         CHECK(bound.offset == ol.offset && bound.size == ol.size && bound.rowPitch == ol.rowPitch,
+               "plane layout remains relative to the image after binding");
+         VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = offset_img,
+                                      .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ci.format,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+         VkImageView view = VK_NULL_HANDLE;
+         CHECK(CreateImageView(dev, &vci, NULL, &view) == VK_SUCCESS, "view of the offset image");
+         DestroyImageView(dev, view, NULL);
+         DestroyImage(dev, offset_img, NULL);
+         FreeMemory(dev, omem, NULL);
+      }
+   }
    pl.rowPitch = lay.rowPitch;
-   pl.offset = 64;
-   CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "plane offset != 0");
+   pl.offset = 1;
+   CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "misaligned plane offset");
+   pl.offset = UINT64_MAX & ~63ull;
+   CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "plane allocation size overflow");
    pl.offset = 0;
    me.drmFormatModifier = other;
    CHECK(CreateImage(dev, &ci, NULL, &bad) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, "explicit foreign modifier");
@@ -1117,7 +1171,7 @@ main(int argc, char **argv)
    if (!gipa || !negotiate || negotiate(&iv)) { printf("{\"fail\":\"icd entry\"}\n"); return 1; }
 
    PFN_vkCreateInstance CreateInstance = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-   const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = (g_only && !strcmp(g_only, "wsiimg")) ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0};
+   const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = (g_only && !strcmp(g_only, "wsiimg")) ? VK_API_VERSION_1_3 : VK_API_VERSION_1_0};
    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
    const char *iext[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_external_memory_capabilities",
                          "VK_KHR_external_semaphore_capabilities", "VK_KHR_external_fence_capabilities"};
@@ -1146,15 +1200,21 @@ main(int argc, char **argv)
                          "VK_EXT_external_memory_dma_buf", "VK_KHR_external_semaphore",
                          "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence", "VK_KHR_external_fence_fd",
                           /* only enabled for --only wsiimg */
-                          "VK_EXT_image_drm_format_modifier", "VK_KHR_sampler_ycbcr_conversion", "VK_KHR_maintenance1"};
+                          "VK_EXT_image_drm_format_modifier", "VK_KHR_sampler_ycbcr_conversion", "VK_KHR_maintenance1", "VK_KHR_maintenance5"};
    int wsiimg = g_only && !strcmp(g_only, "wsiimg");
    VkPhysicalDeviceTimelineSemaphoreFeatures tf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
+   VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
+                                                  .maintenance5 = VK_TRUE};
+   if (wsiimg) tf.pNext = &m5;
    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &tf, .queueCreateInfoCount = 1,
-                            .pQueueCreateInfos = &qi, .enabledExtensionCount = wsiimg ? 11 : 8, .ppEnabledExtensionNames = dext};
+                            .pQueueCreateInfos = &qi, .enabledExtensionCount = wsiimg ? (uint32_t)(sizeof dext / sizeof dext[0]) : 8, .ppEnabledExtensionNames = dext};
    if (CreateDevice(pd, &di, NULL, &dev) != VK_SUCCESS) { printf("{\"fail\":\"CreateDevice\"}\n"); return 1; }
 #define LOAD(n) n = (PFN_vk##n)GDPA(dev, "vk" #n); if (!n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; }
    DEV_FNS(LOAD)
    if (wsiimg) {
+      LOAD(GetDeviceImageSubresourceLayoutKHR)
+      LOAD(CreateImageView)
+      LOAD(DestroyImageView)
       BindImageMemory2KHR_ = (PFN_vkBindImageMemory2KHR)GDPA(dev, "vkBindImageMemory2");
       if (!BindImageMemory2KHR_) BindImageMemory2KHR_ = (PFN_vkBindImageMemory2KHR)GDPA(dev, "vkBindImageMemory2KHR");
       if (!BindImageMemory2KHR_) { printf("{\"fail\":\"missing vkBindImageMemory2\"}\n"); return 1; }
