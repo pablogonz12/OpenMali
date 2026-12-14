@@ -7,13 +7,17 @@ Needs droiddeckctl: default path ~/Projects/mali-gaming/tools/droiddeckctl, over
 DROIDDECKCTL=<path>. If it is missing or the state query fails the output says "state unavailable"
 (exit 1), which is not the same as "no session".
 
-Read-only: no lock, never starts or stops a session, never changes prefs/env.
-It only calls the read subcommands of droiddeckctl (state, env list, guest,
-cdp eval, pacing) and reads sysfs over adb.
+No lock. Never starts or stops a session or changes prefs/env. The pacing
+collector resets Android SurfaceFlinger timestats. Avoid concurrent captures.
+--menu-cadence also samples MainMenu animation callbacks while pacing runs.
+These windows overlap approximately. Neither counter identifies unique frames.
+The process verdict describes mapped libraries. Steam can have a Mali WebGL
+renderer and software compositing at the same time.
 
   tools/inspect-session --serial <ip:port>
   tools/inspect-session --serial <ip:port> --json
   tools/inspect-session --serial <ip:port> --watch 5
+  tools/inspect-session --serial <ip:port> --menu-cadence
 
 Verdict per process, from /proc/<pid>/maps and environ inside the guest:
   OURS      libvulkan_mali* mapped (our driver)
@@ -24,6 +28,7 @@ Verdict per process, from /proc/<pid>/maps and environ inside the guest:
 first match in the order SOFTWARE-by-env, OURS, BRIDGE, SOFTWARE-by-maps.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -37,11 +42,21 @@ DEFAULT_PACKAGE = "com.ludashi.benchmark"
 ENV_RE = r"^(BL_|MALI_|VK_|LIBGL|GALLIUM|MESA_|ZINK_)"
 DEVFREQ = "/sys/class/misc/mali0/device/devfreq"
 
+# Only retain known switches present on WebHelper itself. Never copy full argv.
+CEF_SWITCHES = (
+    "--disable-gpu", "--disable-gpu-compositing", "--disable-gpu-rasterization",
+    "-cef-disable-gpu", "-cef-disable-gpu-compositing", "--in-process-gpu",
+    "--use-angle=vulkan", "--use-angle=gl", "--use-angle=gl-egl",
+    "--use-angle=swiftshader", "--use-angle=swiftshader-webgl",
+    "--use-gl=angle", "--use-gl=swiftshader", "--use-gl=desktop",
+)
+
 # Runs inside the guest as root; prints one JSON list. Read-only.
 GUEST_SCRIPT = r'''
 import json, os, re
 LIB = re.compile(r"(vulkan|libGL|libEGL|gallium|LLVM|lvp|swrast|mali|droidbridge|_dri\.so)")
 ENV = re.compile(r"%s")
+SWITCHES = %r
 def rd(p):
     try:
         with open(p, "rb") as f:
@@ -112,8 +127,10 @@ for pid, (ppid, args) in sorted(procs.items()):
                 env[k] = v[:160]
     out.append({"pid": pid, "role": role, "maps_readable": maps is not None,
                 "libs": sorted(libs), "mali_dmabuf": dmabuf, "env": env})
+    if exe == "steamwebhelper":
+        out[-1]["cef_switches"] = sorted(set(args).intersection(SWITCHES))
 print(json.dumps(out))
-''' % ENV_RE.replace("%", "%%")
+''' % (ENV_RE, CEF_SWITCHES)
 
 
 def run_ctl(args, serial, timeout=60):
@@ -177,7 +194,94 @@ def verdict(proc):
     return v, icd, gl
 
 
-def collect(serial):
+def cef_summary(procs, renderer):
+    helpers = [p for p in procs if p["role"].startswith("webhelper ")]
+    switches = sorted({s for p in helpers for s in p.get("cef_switches", []) if s in CEF_SWITCHES})
+    disabled = {"--disable-gpu", "--disable-gpu-compositing", "-cef-disable-gpu",
+                "-cef-disable-gpu-compositing"}.intersection(switches)
+    # A mapped ICD, a WebGL context, or a GPU child process cannot prove
+    # that the window compositor survived EGL initialization (issue #450).
+    result = {"compositor": "disable-flag-observed" if disabled else "unverified",
+              "switches": switches, "helpers": len(helpers),
+              "gpuChild": any(p["role"] == "webhelper gpu-process" for p in helpers),
+              "inProcessGpu": "--in-process-gpu" in switches}
+    if not renderer or renderer == "no webgl":
+        result["webgl"] = "unavailable"
+    elif re.search("swiftshader|llvmpipe|softpipe|swrast|lavapipe", str(renderer), re.I):
+        result["webgl"] = "software"
+    elif "mali-own" in str(renderer).lower():
+        result["webgl"] = "mali-own"
+    else:
+        result["webgl"] = "other"
+    return result
+
+
+# Sample only the visible Big Picture page. A callback measures a chance
+# to animate, even if the page ultimately submits no changed pixels.
+RAF_JS = r"""
+new Promise(resolve => {
+  let first, previous, count = 0, longest = 0, handle, timer;
+  function finish(data) {
+    cancelAnimationFrame(handle);
+    clearTimeout(timer);
+    resolve(JSON.stringify(data));
+  }
+  function tick(t) {
+    if (document.visibilityState !== "visible") return finish(null);
+    if (first === undefined) first = t;
+    else {
+      if (!(t > previous)) return finish(null);
+      count++;
+      longest = Math.max(longest, t - previous);
+    }
+    previous = t;
+    if (t - first >= 2000) return finish({count, elapsed: t - first, longest});
+    handle = requestAnimationFrame(tick);
+  }
+  timer = setTimeout(() => finish(null), 4000);
+  handle = requestAnimationFrame(tick);
+})
+"""
+
+
+def menu_session(session):
+    if (session.get("running") and session.get("phase") == "READY" and not session.get("suspended")
+            and (session.get("focus") or {}).get("focusedApp") == 769):
+        return session.get("id")
+    return None
+
+
+def menu_rate(reply):
+    if not reply or reply.get("ok") is not True:
+        return None
+    try:
+        sample = json.loads(reply["value"])
+        n, elapsed, longest = (sample[k] for k in ("count", "elapsed", "longest"))
+        if (type(n) is not int or n < 1 or type(elapsed) not in (int, float) or
+                type(longest) not in (int, float) or not 2000 <= elapsed <= 4000 or
+                not 0 < longest <= elapsed or n > elapsed or n * longest + 0.01 < elapsed):
+            return None
+        return {"intervals": n, "elapsedMs": round(elapsed, 2), "maxGapMs": round(longest, 2),
+                "callbacksPerSecond": round(n * 1000 / elapsed, 1)}
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
+def sample_menu(serial, session, ctl=run_ctl):
+    sid = menu_session(session)
+    if not sid or not serial:
+        return None, "Steam menu focus unverified", None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(ctl, ["cdp", "eval", "--target", "MainMenu", "--timeout", "8", RAF_JS], serial)
+        pc, err = ctl(["pacing", "--seconds", "2"], serial)
+        reply, _ = future.result()
+    state, _ = ctl(["state"], serial)
+    if not state or not state.get("ok") or menu_session(state.get("session") or {}) != sid:
+        return None, "session or focus changed", None
+    return pc, err, menu_rate(reply)
+
+
+def collect(serial, menu_cadence=False):
     r = {"time": time.strftime("%H:%M:%S"), "serial": serial}
     st, err = run_ctl(["state"], serial)
     sess = (st or {}).get("session") or {}
@@ -229,7 +333,11 @@ def collect(serial):
             cerr = cerr or cerr2
     if r["steam_renderer"] is None:
         r["steam_renderer_error"] = cerr or "cdp not ok"
-    pc, perr = run_ctl(["pacing", "--seconds", "2"], serial)
+    r["steam_cef"] = cef_summary(procs, r["steam_renderer"])
+    if menu_cadence:
+        pc, perr, r["menu_animation"] = sample_menu(serial, sess)
+    else:
+        pc, perr = run_ctl(["pacing", "--seconds", "2"], serial)
     if pc and pc.get("ok"):
         pr = pc.get("presentToPresentMs") or {}
         worst = max((int(k) for k in pr), default=None)
@@ -286,8 +394,15 @@ def render(r):
         L.append("procs: " + r["procs_error"])
     L.append("")
     L.append("steam renderer (cdp): %s" % (r["steam_renderer"] or "n/a (%s)" % r.get("steam_renderer_error")))
+    cef = r["steam_cef"]
+    L.append("Steam WebHelper compositor=%s WebGL=%s switches=%s" % (
+        cef["compositor"], cef["webgl"], " ".join(cef["switches"]) or "none observed"))
+    if "menu_animation" in r:
+        m = r["menu_animation"]
+        L.append("MainMenu animation callbacks: " + (
+            "%s/s, longest gap %s ms" % (m["callbacksPerSecond"], m["maxGapMs"]) if m else "unavailable"))
     pc = r["pacing"]
-    L.append("on-screen: %s" % ("%s fps (%s frames, cadence %s ms, off-cadence %s%%, worst gap %s ms)" % (
+    L.append("SurfaceFlinger: %s" % ("%s layer updates/s (%s updates, cadence %s ms, off-cadence %s%%, worst gap %s ms)" % (
         pc["fpsOnScreen"], pc["frames"], pc["cadenceMs"], pc["offCadencePercent"], pc["worstIntervalMs"])
         if pc else "n/a (%s)" % r.get("pacing_error")))
     g = r["gpu"]
@@ -303,13 +418,14 @@ def clean_lines(text):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--serial", help="adb serial, e.g. <ip:port>")
+    ap.add_argument("--menu-cadence", action="store_true", help="pair Steam MainMenu callbacks with layer pacing")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--watch", type=float, metavar="N", help="repeat every N seconds")
     a = ap.parse_args()
     if a.watch is not None and not (math.isfinite(a.watch) and a.watch > 0):
         ap.error("--watch needs a finite interval greater than 0")
     while True:
-        r = collect(a.serial)
+        r = collect(a.serial, a.menu_cadence)
         r["serial"] = r["serial"] or "(auto)"
         print(json.dumps(r, indent=2) if a.json else clean_lines(render(r)), flush=True)
         if not a.watch:
