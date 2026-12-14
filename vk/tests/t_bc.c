@@ -231,6 +231,18 @@ static void t_planner(void)
    CHECK(j->push[3] == dofs && j->push[4] == l.shadow.lv[0].row && j->push[5] == l.shadow.array_stride, "dst push %u vs %llu", j->push[3], (unsigned long long)dofs);
    CHECK(j->bind[0].va == 0x100000 && j->bind[1].va == 0x100000 + l.shadow.base && j->bind[0].size == l.comp.size && j->bind[1].size == l.shadow.size, "binds");
    CHECK(j->groups[0] == 1 && j->groups[1] == 1 && j->groups[2] == 1, "groups %u", j->groups[0]);
+   /* The upload path uses caller storage. Include reserved push words and precise
+    * bindings in the comparison to catch stale stack data. */
+   struct mali_bc_job one;
+   memset(&one, 0xa5, sizeof one);
+   int r = mali_bc_plan_decode_one(&one, &l, 0x100000, 0, 1, 2, (VkOffset3D){ 8, 4, 0 }, (VkExtent3D){ 24, 12, 1 });
+   CHECK(!r && one.sh == j->sh && one.fmt == j->fmt && one.push_bytes == j->push_bytes &&
+         !memcmp(one.push, j->push, sizeof one.push) && !one.push[10] && !one.push[11] &&
+         one.nbind == 2 && !memcmp(one.groups, j->groups, sizeof one.groups), "single BC job metadata");
+   for (unsigned i = 0; i < 2; i++)
+      CHECK(one.bind[i].va == j->bind[i].va && one.bind[i].size == j->bind[i].size, "single BC job binding %u", i);
+   CHECK(mali_bc_plan_decode_one(&one, &l, 0, 0, 1, 2, (VkOffset3D){ 2, 0, 0 }, (VkExtent3D){ 4, 4, 1 }) == -EINVAL,
+         "single BC job must reject misaligned offsets");
    /* edge-reaching extent that is not a multiple of 4 */
    mali_bc_list_free(&jl);
    mali_bc_layout_init(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 13, 9, 1 }, 1, 1, &l);
