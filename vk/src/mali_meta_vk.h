@@ -12,6 +12,8 @@ struct mali_draw;
 int mali_meta_vk_preload(struct mali_cmd_buffer *cmd, enum mali_preload_kind kind, const struct mali_preload_src *src, struct mali_draw *d);
 void mali_meta_cmd_forget(const void *cmd);
 VKAPI_ATTR void VKAPI_CALL mali_CmdCopyBuffer2(VkCommandBuffer, const VkCopyBufferInfo2 *);
+int mali_meta_plan_image_copy(struct mali_meta_list *, const struct mali_image *, const struct mali_image *,
+                              const VkImageCopy2 *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdCopyImage2(VkCommandBuffer, const VkCopyImageInfo2 *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdCopyBufferToImage2(VkCommandBuffer, const VkCopyBufferToImageInfo2 *);
 VKAPI_ATTR void VKAPI_CALL mali_CmdCopyImageToBuffer2(VkCommandBuffer, const VkCopyImageToBufferInfo2 *);
