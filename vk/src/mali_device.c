@@ -185,6 +185,10 @@ mali_CreateDevice_impl(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo
       mali_queue_setup(dev);
    }
 
+   /* No page allocation until the first small view. If the optional lock
+    * cannot be initialized retain dedicated allocations for this device. */
+   const char *pool = getenv("MALI_VIEW_POOL");
+   dev->pool_views = (!pool || strcmp(pool, "0")) && !pthread_mutex_init(&dev->view_lock, NULL);
    *pDevice = mali_device_to_handle(dev);
    return VK_SUCCESS;
 
@@ -230,6 +234,8 @@ mali_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    pdev->backend->device_destroy(dev->kdev);
    mali_queue_device_finish(dev);
    vk_device_finish(&dev->vk);
+   if (dev->pool_views)
+      pthread_mutex_destroy(&dev->view_lock);
    vk_free(&alloc, dev);
 }
 

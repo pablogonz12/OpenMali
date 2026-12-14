@@ -357,6 +357,96 @@ pay_free(struct vk_device *dev, void *cpu, size_t size)
    else free(cpu);
 }
 
+/* pool_alloc in mali_resources.c reserves 64 bytes at the front of a
+ * page. Keep one 64-byte slot per small view, aligned and independent
+ * from both that header and its neighbours. Metadata stays in CPU RAM.
+ * Only non-full pages are on the list. The last view frees its page. */
+#define VIEW_STRIDE 64u
+#define VIEW_BYTES (63u * VIEW_STRIDE)
+#define VIEW_EMPTY (UINT64_MAX >> 1)
+
+struct mali_view_page {
+   struct mali_view_page *prev, *next;
+   uint64_t available;
+   uint64_t va;
+   uint8_t *cpu;
+};
+
+static void
+view_page_link(struct mali_device *dev, struct mali_view_page *page)
+{
+   page->next = dev->view_pages;
+   page->prev = NULL;
+   if (page->next) page->next->prev = page;
+   dev->view_pages = page;
+}
+
+static void
+view_page_unlink(struct mali_device *dev, struct mali_view_page *page)
+{
+   if (page->prev) page->prev->next = page->next;
+   else dev->view_pages = page->next;
+   if (page->next) page->next->prev = page->prev;
+}
+
+void *
+mali_view_pay_alloc(struct mali_device *dev, struct mali_image_view *v, size_t size)
+{
+   v->page = NULL;
+   if (!dev->pool_views || v->ycbcr || size > VIEW_STRIDE || !size)
+      return pay_alloc(&dev->vk, size, &v->payload_va);
+
+   pthread_mutex_lock(&dev->view_lock);
+   struct mali_view_page *p = dev->view_pages;
+   if (!p) {
+      /* Keep the backend allocation outside the list lock. Parallel first
+       * users may create separate pages, never overlapping slots. */
+      pthread_mutex_unlock(&dev->view_lock);
+      p = vk_zalloc(&dev->vk.alloc, sizeof *p, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!p)
+         return pay_alloc(&dev->vk, size, &v->payload_va);
+      p->cpu = pay_alloc(&dev->vk, VIEW_BYTES, &p->va);
+      if (!p->cpu) {
+         vk_free(&dev->vk.alloc, p);
+         return pay_alloc(&dev->vk, size, &v->payload_va);
+      }
+      p->available = VIEW_EMPTY;
+      pthread_mutex_lock(&dev->view_lock);
+      view_page_link(dev, p);
+   }
+   unsigned index = __builtin_ctzll(p->available);
+   p->available &= p->available - 1;
+   if (!p->available) view_page_unlink(dev, p);
+   pthread_mutex_unlock(&dev->view_lock);
+
+   v->page = p;
+   v->payload_va = p->va + index * VIEW_STRIDE;
+   uint8_t *cpu = p->cpu + index * VIEW_STRIDE;
+   memset(cpu, 0, VIEW_STRIDE);
+   return cpu;
+}
+
+void
+mali_view_pay_free(struct mali_device *dev, struct mali_image_view *v)
+{
+   struct mali_view_page *p = v->page;
+   if (!p) {
+      pay_free(&dev->vk, v->payload, (size_t)v->payload_entries * 32);
+      return;
+   }
+   const unsigned index = ((uint8_t *)v->payload - p->cpu) / VIEW_STRIDE;
+   pthread_mutex_lock(&dev->view_lock);
+   if (!p->available) view_page_link(dev, p);
+   p->available |= UINT64_C(1) << index;
+   const bool empty = p->available == VIEW_EMPTY;
+   if (empty) view_page_unlink(dev, p);
+   pthread_mutex_unlock(&dev->view_lock);
+   if (empty) {
+      pay_free(&dev->vk, p->cpu, VIEW_BYTES);
+      vk_free(&dev->vk.alloc, p);
+   }
+}
+
 /* ---- VkImage ---- */
 
 static unsigned
@@ -762,7 +852,7 @@ mali_CreateImageView(VkDevice _dev, const VkImageViewCreateInfo *ci, const VkAll
    if (v->ycbcr) v->vd.aspect = VK_IMAGE_ASPECT_PLANE_0_BIT;   /* payload sizing only: both planes have the same level/layer counts */
    v->payload_entries = mali_view_payload_entries(&img->lay, &v->vd);
    const size_t sz = (size_t)v->payload_entries * 32;
-   v->payload = pay_alloc(&dev->vk, sz, &v->payload_va);
+   v->payload = mali_view_pay_alloc(dev, v, sz);
    if (v->payload && v->ycbcr) {
       v->payload_c_entries = v->payload_entries;
       v->payload_c = pay_alloc(&dev->vk, sz, &v->payload_c_va);
@@ -783,7 +873,7 @@ mali_DestroyImageView(VkDevice _dev, VkImageView h, const VkAllocationCallbacks 
    VK_FROM_HANDLE(mali_device, dev, _dev);
    VK_FROM_HANDLE(mali_image_view, v, h);
    if (!v) return;
-   pay_free(&dev->vk, v->payload, (size_t)v->payload_entries * 32);
+   mali_view_pay_free(dev, v);
    pay_free(&dev->vk, v->payload_c, (size_t)v->payload_c_entries * 32);
    vk_image_view_destroy(&dev->vk, alloc, &v->vk);
 }

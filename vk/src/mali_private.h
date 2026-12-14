@@ -71,6 +71,10 @@ struct mali_device {
    /* M4 (mali_sync.c, mali_memory.c, mali_queue.c) */
    pthread_mutex_t sync_lock; /* guards every mali_sync's state */
    pthread_cond_t sync_cv;    /* a sync got a fence or was signalled */
+   /* Non-full pages for one- and two-entry descriptor payloads. */
+   pthread_mutex_t view_lock;
+   struct mali_view_page *view_pages;
+   bool pool_views;
    int32_t mem_count;         /* live VkDeviceMemory, vs maxMemoryAllocationCount */
    struct mali_hwctx *hw;     /* M9: per-device frame resources (mali_queue.c) */
    int present_fence_fd;      /* dup of the last submission's sync_file: the CPU-side present paths wait it (-1 = none) */
