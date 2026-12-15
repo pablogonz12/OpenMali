@@ -2,12 +2,14 @@
 /* R4-M7: BC1-BC7 (S3TC/RGTC/BPTC) sampled images on Mali (no BC hardware) by decode-to-shadow.
  *
  * Model (same trick as Mesa vk_texcompress_etc2/astc, using linear shadows):
- *   - a BC image owns these regions in one allocation: the compressed data in the real block layout (copies, vkCmdCopyImageToBuffer, buffer<->image
+ *   - a BC image normally owns these regions in one allocation: the compressed data in the real block layout (copies, vkCmdCopyImageToBuffer, buffer<->image
  *     meta paths work unchanged on it, bpt = block bytes, element = block) and a hidden decoded SHADOW (RGBA8 / R8 / RG8 / RGBA16F, linear,
  *     rows padded to whole 4x4 blocks, 64 B aligned).
  *   - after every write to the compressed data (CopyBufferToImage2, CopyImage2 into it, UpdateBuffer cannot, clears are illegal) the command
  *     buffer appends mali_bc_plan_decode() for the written subresources: one compute job per region per shadow, 1 invocation = 1 block, 2 SSBO bindings
  *     (compressed, shadow), 48 B push constants. Frames are serialised (R3 M12), so no barrier is needed before the first sampler read.
+ *   - For sampled uploads with no need for the original blocks, decode directly
+ *     from the transfer source. Only decoded shadows occupy destination memory.
  *   - Uncompressed block views read the original bytes with one texel per block. An explicit
  *     raw-only view list on a sampled upload without blits needs no decoded plane.
  *   - BC views sample the decoded shadow. Mutable UNORM/sRGB twins select the view's transfer function over the same raw bytes.
@@ -86,6 +88,7 @@ struct mali_bc_layout {
    const struct mali_bc_fmt *alternate; /* optional second decode, same strides immediately after shadow */
    uint64_t size;            /* total allocation: comp + zero to two shadows */
    uint32_t alignment;       /* 64 */
+   bool direct_upload;       /* no compressed storage, comp.lv still describes the logical block grid */
    bool block_views;         /* original blocks may be sampled as uncompressed texels */
 };
 #define MALI_BC_ALIGN 64u
@@ -121,6 +124,11 @@ int mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay
 /* Plan the primary shadow in caller storage. Use mali_bc_next_shadow after consuming this job. */
 int mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
                             uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext);
+/* The source starts at the first block being copied. All sizes and pitches are in bytes.
+ * Only for direct_upload destinations. The destination origin never biases the source. */
+struct mali_bc_source { uint64_t va, size, offset, row, slice; };
+int mali_bc_plan_upload(struct mali_bc_job *job, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+                        uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext, const struct mali_bc_source *src);
 /* Retarget a primary job to the second shadow, if any. */
 bool mali_bc_next_shadow(struct mali_bc_job *job, const struct mali_bc_layout *lay);
 /* Whole image: every level, every layer, all shadows. */

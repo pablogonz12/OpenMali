@@ -141,9 +141,23 @@ mali_bc_image_layout(const VkImageCreateInfo *ci, const VkImageFormatListCreateI
    if (blocks && !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return -EINVAL;
    int r = layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, blocks,
                        blocks && raw_only(ci, list), o);
-   if (!r && o->shadow.size && (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+   if (r) return r;
+
+   /* Sampling only observes decoded texels. Keep the original blocks for
+    * transfers out, raw views, aliasing and unknown extension semantics. */
+   const VkImageCreateFlags allowed = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                                      VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+   if (!(ci->flags & ~allowed) && ci->usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
+       ci->tiling == VK_IMAGE_TILING_OPTIMAL && ci->samples == VK_SAMPLE_COUNT_1_BIT && mali_bc_is_bc(ci->format) &&
+       (!ci->pNext || (list && ci->pNext == list && !list->pNext))) {
+      o->direct_upload = true;
+      o->comp.size = 0;
+      o->shadow.base = 0;
+      o->size = o->shadow.size;
+   }
+   if (o->shadow.size && (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
       mali_bc_enable_alternate(o, ci, list);
-   return r;
+   return 0;
 }
 
 void
@@ -177,44 +191,79 @@ mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci
 
 void mali_bc_list_free(struct mali_bc_list *l) { free(l->j); memset(l, 0, sizeof *l); }
 
-int
-mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
-                        uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext)
+/* Rebase large offsets like the meta copy planner. The shader uses 32-bit
+ * byte addresses relative to its binding. Check each used pitch before
+ * multiplication, including source padding between layers or z slices. */
+static int
+bind_upload(struct mali_bc_job *j, const struct mali_bc_source *src, uint32_t bw, uint32_t bh, uint32_t nz)
 {
-   if (!lay->fmt || !lay->shadow.size || level >= lay->levels || nlayers == 0 || layer0 + nlayers > lay->layers) return -EINVAL;
+   const uint64_t bytes = (uint64_t)bw * j->fmt->block_bytes;
+   const uint64_t rebase = src->offset & ~4095ull;
+   const uint64_t off = src->offset - rebase;
+   if (!src->va || ((src->va | src->offset) & 3) || src->offset > src->size)
+      return -EINVAL;
+   if (bh > 1 && (src->row < bytes || (src->row & 3) || src->row > UINT32_MAX))
+      return -EINVAL;
+   uint64_t span = bytes + (bh - 1ull) * src->row;
+   if (nz > 1 && (src->slice < span || (src->slice & 3) || src->slice > UINT32_MAX))
+      return -EINVAL;
+   span += (nz - 1ull) * src->slice;
+   if (span > src->size - src->offset || off + span > UINT32_MAX ||
+       src->va > UINT64_MAX - src->offset - (span - 1))
+      return -ERANGE;
+
+   j->bind[0] = (struct mali_bc_bind){ src->va + rebase, (uint32_t)(off + span) };
+   j->push[0] = (uint32_t)off;
+   j->push[1] = (uint32_t)src->row;
+   j->push[2] = (uint32_t)src->slice;
+   return 0;
+}
+
+static int
+plan_region(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+            uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext, const struct mali_bc_source *src)
+{
+   if (!lay->fmt || !lay->shadow.size || lay->direct_upload != (src != NULL) || level >= lay->levels ||
+       !nlayers || layer0 >= lay->layers || nlayers > lay->layers - layer0)
+      return -EINVAL;
    const struct mali_bc_level *c = &lay->comp.lv[level], *s = &lay->shadow.lv[level];
    const bool is3d = lay->type == VK_IMAGE_TYPE_3D;
    if (off.x < 0 || off.y < 0 || off.z < 0 || !ext.width || !ext.height || !ext.depth) return -EINVAL;
    if (off.x & 3 || off.y & 3) return -EINVAL;
-   if ((uint32_t)off.x + ext.width > c->w || (uint32_t)off.y + ext.height > c->h) return -EINVAL;
+   if (ext.width > c->w || (uint32_t)off.x > c->w - ext.width ||
+       ext.height > c->h || (uint32_t)off.y > c->h - ext.height) return -EINVAL;
    if (((uint32_t)off.x + ext.width) & 3 && (uint32_t)off.x + ext.width != c->w) return -EINVAL;
    if (((uint32_t)off.y + ext.height) & 3 && (uint32_t)off.y + ext.height != c->h) return -EINVAL;
-   uint32_t nz;
-   uint64_t src_z, dst_z, src_base = c->off, dst_base = s->off;
    if (is3d) {
-      if (nlayers != 1 || (uint32_t)off.z + ext.depth > c->d) return -EINVAL;
-      nz = ext.depth; src_z = c->slice; dst_z = s->slice;
-      src_base += (uint64_t)off.z * c->slice; dst_base += (uint64_t)off.z * s->slice;
-   } else {
-      if (off.z != 0 || ext.depth != 1) return -EINVAL;
-      nz = nlayers; src_z = lay->comp.array_stride; dst_z = lay->shadow.array_stride;
-      src_base += (uint64_t)layer0 * src_z; dst_base += (uint64_t)layer0 * dst_z;
+      if (nlayers != 1 || ext.depth > c->d || (uint32_t)off.z > c->d - ext.depth) return -EINVAL;
+   } else if (off.z != 0 || ext.depth != 1) {
+      return -EINVAL;
    }
+   const uint32_t nz = is3d ? ext.depth : nlayers;
+   const uint32_t z0 = is3d ? (uint32_t)off.z : layer0;
+   const uint64_t dst_z = is3d ? s->slice : lay->shadow.array_stride;
    const uint32_t bx0 = (uint32_t)off.x / 4, by0 = (uint32_t)off.y / 4;
    const uint32_t bw = ((uint32_t)off.x + ext.width + 3) / 4 - bx0, bh = ((uint32_t)off.y + ext.height + 3) / 4 - by0;
    const struct mali_bc_fmt *f = lay->fmt;
-   src_base += (uint64_t)by0 * c->row + (uint64_t)bx0 * f->block_bytes;
-   dst_base += (uint64_t)by0 * 4 * s->row + (uint64_t)bx0 * 4 * f->shadow_bpt;
-   if (src_base > 0xffffffffull || dst_base > 0xffffffffull || src_z > 0xffffffffull || dst_z > 0xffffffffull) return -ERANGE;
+   const uint64_t dst_base = s->off + z0 * dst_z + (uint64_t)by0 * 4 * s->row + (uint64_t)bx0 * 4 * f->shadow_bpt;
+   if (dst_base > UINT32_MAX || dst_z > UINT32_MAX) return -ERANGE;
 
    memset(j, 0, sizeof *j);
    j->sh = f->sh; j->fmt = f;
    uint32_t *p = j->push;
-   p[0] = (uint32_t)src_base; p[1] = c->row; p[2] = (uint32_t)src_z;
+   if (src) {
+      int r = bind_upload(j, src, bw, bh, nz);
+      if (r) return r;
+   } else {
+      const uint64_t src_z = is3d ? c->slice : lay->comp.array_stride;
+      const uint64_t src_base = c->off + z0 * src_z + (uint64_t)by0 * c->row + (uint64_t)bx0 * f->block_bytes;
+      if (src_base > UINT32_MAX || src_z > UINT32_MAX) return -ERANGE;
+      j->bind[0] = (struct mali_bc_bind){ image_va + lay->comp.base, (uint32_t)lay->comp.size };
+      p[0] = (uint32_t)src_base; p[1] = c->row; p[2] = (uint32_t)src_z;
+   }
    p[3] = (uint32_t)dst_base; p[4] = s->row; p[5] = (uint32_t)dst_z;
    p[6] = bw; p[7] = bh; p[8] = nz; p[9] = f->mode;
    j->push_bytes = 48;
-   j->bind[0] = (struct mali_bc_bind){ image_va + lay->comp.base, (uint32_t)lay->comp.size };
    j->bind[1] = (struct mali_bc_bind){ image_va + lay->shadow.base, (uint32_t)lay->shadow.size };
    j->nbind = 2;
    uint64_t total = (uint64_t)bw * bh * nz, g = (total + 63) / 64;
@@ -222,6 +271,21 @@ mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay,
    j->groups[1] = (uint32_t)((g + 32767) / 32768);
    j->groups[2] = 1;
    return 0;
+}
+
+int
+mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+                        uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext)
+{
+   return plan_region(j, lay, image_va, level, layer0, nlayers, off, ext, NULL);
+}
+
+int
+mali_bc_plan_upload(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+                    uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext, const struct mali_bc_source *src)
+{
+   if (!src) return -EINVAL;
+   return plan_region(j, lay, image_va, level, layer0, nlayers, off, ext, src);
 }
 
 bool
