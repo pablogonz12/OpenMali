@@ -244,7 +244,8 @@ mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
 {
    CMD(h);
    struct vk_buffer *src = vk_buffer_from_handle(ci->srcBuffer), *dst = vk_buffer_from_handle(ci->dstBuffer);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_buf(cmd, dst);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -263,7 +264,8 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(di->crc_state, CRC_DEAD_COPY);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -310,7 +312,8 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
    struct vk_buffer *buf = vk_buffer_from_handle(ci->srcBuffer);
    struct mali_image *img = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(img->crc_state, CRC_DEAD_COPY);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, img);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -347,7 +350,8 @@ mali_CmdCopyImageToBuffer2(VkCommandBuffer h, const VkCopyImageToBufferInfo2 *ci
    CMD(h);
    struct mali_image *img = mali_image_from_handle(ci->srcImage);
    struct vk_buffer *buf = vk_buffer_from_handle(ci->dstBuffer);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_buf(cmd, buf);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
