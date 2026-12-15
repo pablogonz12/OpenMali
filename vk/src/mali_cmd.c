@@ -520,7 +520,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       m |= MALI_D_PUSH;
    *d = (struct mali_rec){
       .dirty = m,
-      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .sets = pv ? pv->sets : NULL, .dyn = pv ? pv->dyn : NULL,
+      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .dyn = pv ? pv->dyn : NULL,
       .occ_va = cmd->occ_va, .occ_mode = cmd->occ_mode,
       .count = count, .instance_count = inst, .first_vertex = first, .first_instance = first_inst,
    };
@@ -531,7 +531,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       else
          d->push = pv->push;
    }
-   /* Inherit all three pointers, including for draws that might later receive
+   /* Inherit all three snapshots, including for draws that might later receive
     * dirty bits from an indirect draw that expanded to zero draws. */
    if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
       d->dyn = NULL;
@@ -552,7 +552,12 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       memcpy(bb->vb_stride, cmd->vb_stride, sizeof bb->vb_stride);
       d->vb = bb;
    }
-   if (m & MALI_D_SETS) {
+   /* Carry the common single set in the record itself, including on clean
+    * draws that can inherit dirty bits during indirect expansion. */
+   if (cmd->nsets == 1 && cmd->set_bytes[0] && !cmd->ndyn) {
+      d->set0_va = cmd->set_va[0];
+      d->set0_bytes = cmd->set_bytes[0];
+   } else if (m & MALI_D_SETS) {
       struct mali_bsets *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
       if (!bb)
          return false;
@@ -561,6 +566,8 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       memcpy(bb->set_bytes, cmd->set_bytes, sizeof bb->set_bytes);
       bb->ndyn = cmd->ndyn;
       d->sets = bb;
+   } else {
+      d->sets = pv->sets;
    }
    /* VK_EXT_transform_feedback: the pipeline reserves 32 B after the app's push constants for the four XFB buffer
     * addresses; they change per draw (the buffers can be rebound between draws), so patch them into this draw's

@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: MIT
+diff --git a/vk/src/mali_cmd.c b/vk/src/mali_cmd.c
+index e002b2e..6bbdc8a 100644
+--- a/vk/src/mali_cmd.c
++++ b/vk/src/mali_cmd.c
+@@ -520,7 +520,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       m |= MALI_D_PUSH;
+    *d = (struct mali_rec){
+       .dirty = m,
+-      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .sets = pv ? pv->sets : NULL, .dyn = pv ? pv->dyn : NULL,
++      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .dyn = pv ? pv->dyn : NULL,
+       .occ_va = cmd->occ_va, .occ_mode = cmd->occ_mode,
+       .count = count, .instance_count = inst, .first_vertex = first, .first_instance = first_inst,
+    };
+@@ -531,7 +531,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       else
+          d->push = pv->push;
+    }
+-   /* Inherit all three pointers, including for draws that might later receive
++   /* Inherit all three snapshots, including for draws that might later receive
+     * dirty bits from an indirect draw that expanded to zero draws. */
+    if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
+       d->dyn = NULL;
+@@ -552,7 +552,12 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       memcpy(bb->vb_stride, cmd->vb_stride, sizeof bb->vb_stride);
+       d->vb = bb;
+    }
+-   if (m & MALI_D_SETS) {
++   /* Carry the common single set in the record itself, including on clean
++    * draws that can inherit dirty bits during indirect expansion. */
++   if (cmd->nsets == 1 && cmd->set_bytes[0] && !cmd->ndyn) {
++      d->set0_va = cmd->set_va[0];
++      d->set0_bytes = cmd->set_bytes[0];
++   } else if (m & MALI_D_SETS) {
+       struct mali_bsets *bb = mali_frame_blk(fr, sizeof *bb);
+       if (!bb)
+          return false;
+@@ -561,6 +566,8 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       memcpy(bb->set_bytes, cmd->set_bytes, sizeof bb->set_bytes);
+       bb->ndyn = cmd->ndyn;
+       d->sets = bb;
++   } else {
++      d->sets = pv->sets;
+    }
+    /* VK_EXT_transform_feedback: the pipeline reserves 32 B after the app's push constants for the four XFB buffer
+     * addresses; they change per draw (the buffers can be rebound between draws), so patch them into this draw's
+diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
+index 2a220fc..0ecba35 100644
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -1692,11 +1692,18 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
+       memcpy(x->vb_stride, b->vb_stride, sizeof x->vb_stride);
+    }
+    if (m & MALI_D_SETS) {
+-      const struct mali_bsets *b = r->sets;
+-      x->nsets = b->nsets;
+-      memcpy(x->set_va, b->set_va, sizeof x->set_va);
+-      memcpy(x->set_bytes, b->set_bytes, sizeof x->set_bytes);
+-      x->ndyn = b->ndyn;
++      if (r->set0_bytes) {
++         x->nsets = 1;
++         x->set_va[0] = r->set0_va;
++         x->set_bytes[0] = r->set0_bytes;
++         x->ndyn = 0;
++      } else {
++         const struct mali_bsets *b = r->sets;
++         x->nsets = b->nsets;
++         memcpy(x->set_va, b->set_va, sizeof x->set_va);
++         memcpy(x->set_bytes, b->set_bytes, sizeof x->set_bytes);
++         x->ndyn = b->ndyn;
++      }
+    }
+    if ((m & MALI_D_DYNBUF) && r->dyn)
+       memcpy(x->dyn_desc, r->dyn->d, r->dyn->n * sizeof r->dyn->d[0]);
+diff --git a/vk/src/mali_cs_emit.h b/vk/src/mali_cs_emit.h
+index 2acbbac..68ad1f1 100644
+--- a/vk/src/mali_cs_emit.h
++++ b/vk/src/mali_cs_emit.h
+@@ -200,7 +200,10 @@ struct mali_bdyn { uint32_t n; uint32_t d[][8]; };
+ struct mali_rec {
+    const struct mali_bpipe *pipe;
+    const struct mali_bvb *vb;
+-   const struct mali_bsets *sets;
++   union {
++      const struct mali_bsets *sets;
++      uint64_t set0_va;   /* inline when set0_bytes is nonzero */
++   };
+    union {
+       const struct mali_bpush *push;
+       const struct mali_bpush_short *prefix;
+@@ -208,6 +211,7 @@ struct mali_rec {
+    const struct mali_bdyn *dyn;
+    uint32_t dirty;   /* pack with the flags to keep the 64-bit record size unchanged */
+    bool short_push;
++   bool ind_nodrain;   /* MALI_IND_CPU=1: read arguments from the mapping at submit without a drain */
+    bool indexed;
+    bool index_null;
+    uint64_t index_va;
+@@ -221,8 +225,7 @@ struct mali_rec {
+    const uint32_t *ind_count;
+    uint32_t ind_n, ind_stride;
+    uint64_t ind_va;                       /* != 0: this draw's arguments live at this VA, loaded by the CS at execution time */
+-   bool ind_nodrain;                      /* control (MALI_IND_CPU=1): the arguments are read from the mapping at submit with
+-                                           * no drain first, i.e. a compute job's write in this submission is invisible */
++   uint32_t set0_bytes;   /* otherwise zero and sets points at the full snapshot */
+    unsigned occ_mode;
+ };
+
+diff --git a/vk/tests/t_cmd.c b/vk/tests/t_cmd.c
+index db13f9c..0515d99 100644
+--- a/vk/tests/t_cmd.c
++++ b/vk/tests/t_cmd.c
+@@ -1017,9 +1017,10 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
+       return;
+    const struct mali_rec *r = cmd->frames[1].draws;
+    CHECK(!r[0].dyn && !r[1].dyn && !r[2].dyn, "no empty dynamic blocks");
+-   CHECK(r[0].vb == r[1].vb && r[0].sets != r[1].sets, "sets only");
+-   CHECK(r[1].vb != r[2].vb && r[1].sets == r[2].sets, "vertex only");
+-   CHECK(r[2].vb == r[3].vb && r[2].sets != r[3].sets && r[3].dyn, "dynamic count");
++   CHECK(r[0].vb == r[1].vb && !r[0].set0_bytes && r[0].sets && r[1].set0_bytes == a.bytes && r[1].set0_va == a.va, "sets only");
++   CHECK(r[1].vb != r[2].vb && r[2].set0_bytes == a.bytes && r[2].set0_va == a.va, "vertex only");
++   CHECK(r[2].vb == r[3].vb && !r[3].set0_bytes && r[3].sets && r[3].dyn, "dynamic count");
++   CHECK(!r[4].set0_bytes && !r[5].set0_bytes && !r[6].set0_bytes, "dynamic snapshots stay in pool");
+    CHECK(r[3].sets == r[4].sets && r[3].dyn != r[4].dyn && r[4].dyn == r[5].dyn, "dynamic offsets");
+    CHECK(r[5].vb != r[6].vb && r[5].sets == r[6].sets && r[5].dyn == r[6].dyn, "retain dynamic data");
+    struct mali_draw x = {0};
+@@ -1046,6 +1047,20 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
+       records[i].ind_n = 1;
+       records[i].ind_count = &zero;
+    }
++   /* The vertex-only record must retain the inline set when both earlier draws disappear. */
++   struct mali_rec skipped = records[2];
++   records[2] = r[2];
++   struct mali_frame compact = {.draws = records, .ndraws = 3};
++   int inline_rc = mali_cmd_expand_indirect(&compact);
++   CHECK(!inline_rc && compact.ndraws == 1, "expand skipped inline set");
++   if (!inline_rc && compact.ndraws == 1) {
++      struct mali_draw replay = {0};
++      mali_draw_expand(&replay, &compact.draws[0]);
++      CHECK(replay.nsets == 1 && !replay.ndyn && replay.set_va[0] == a.va && replay.set_bytes[0] == a.bytes, "inline set carry");
++   }
++   if (!inline_rc)
++      free(compact.draws);
++   records[2] = skipped;
+    struct mali_frame expanded = {.draws = records, .ndraws = 7};
+    int rc = mali_cmd_expand_indirect(&expanded);
+    CHECK(!rc && expanded.ndraws == 1, "expand skipped counts");
+@@ -1059,6 +1074,40 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
+             replay.ndyn == 1 && !memcmp(replay.dyn_desc[0], x.dyn_desc[0], sizeof x.dyn_desc[0]), "binding carry");
+    }
+    free(expanded.draws);
++
++   /* Zero bytes is the full-block tag. Check a transition through the
++    * inline path into a second binding and an inherited two-set draw. */
++   cmd = mali_cmd_buffer_from_vk(new_cmd(pool, &cb));
++   record_scene(cb, &k_scenes[0], vb);
++   ri = rendering_info(&ca, true);
++   mali_CmdBeginRendering(cb, &ri);
++   struct mali_dset empty = {.va = 0x12000, .arch = ARCH};
++   empty.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
++   set = mali_dset_to_handle(&empty);
++   CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0, 1, &set, 0, NULL);
++   CmdDraw(cb, 3, 1, 0, 0);
++   set = mali_dset_to_handle(&a);
++   CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0, 1, &set, 0, NULL);
++   CmdDraw(cb, 3, 1, 0, 0);
++   set = mali_dset_to_handle(&empty);
++   CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 1, 1, &set, 0, NULL);
++   CmdDraw(cb, 3, 1, 0, 0);
++   CmdDraw(cb, 3, 1, 0, 0);
++   mali_CmdEndRendering(cb);
++   CHECK(EndCommandBuffer(cb) == VK_SUCCESS && cmd->nframes == 2 && cmd->frames[1].ndraws == 4, "set transitions");
++   if (cmd->nframes != 2 || cmd->frames[1].ndraws != 4)
++      return;
++   r = cmd->frames[1].draws;
++   CHECK(!r[0].set0_bytes && r[0].sets && r[1].set0_bytes == a.bytes, "empty to inline");
++   CHECK(!r[2].set0_bytes && !r[3].set0_bytes && r[2].sets && r[2].sets == r[3].sets, "two sets inherited");
++   struct mali_draw y = {0};
++   for (unsigned i = 0; i < 4; i++) {
++      mali_draw_expand(&y, &r[i]);
++      CHECK(y.nsets == (i < 2 ? 1 : 2) && !y.ndyn, "set count %u", i);
++      CHECK(y.set_va[0] == (i ? a.va : empty.va) && y.set_bytes[0] == (i ? a.bytes : 0), "set zero %u", i);
++      if (i >= 2)
++         CHECK(y.set_va[1] == empty.va && !y.set_bytes[1], "second set %u", i);
++   }
+ }
+
+ /* scene with an op (SYNC_SET32 availability, the EndQuery op) recorded inside the render pass: it must retire after the pass frame */

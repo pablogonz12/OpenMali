@@ -297,19 +297,23 @@ jobs:
           done
           git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
           git worktree add --detach "$RUNNER_TEMP/earlier" "$earlier"
-          git worktree add --detach "$RUNNER_TEMP/overwrite" "$previous"
-          git worktree add --detach "$RUNNER_TEMP/recycle" "$previous"
-          git -C "$RUNNER_TEMP/overwrite" apply "$PWD/vk/patches/record-overwrite.patch"
-          git -C "$RUNNER_TEMP/recycle" apply "$PWD/vk/patches/draw-recycle.patch"
-          for variant in overwrite recycle; do
-            git -C "$RUNNER_TEMP/$variant" diff --stat -- vk/src > "$ARM_EVIDENCE/$variant-change.txt"
-          done
-          git -C "$RUNNER_TEMP/previous" apply "$PWD/vk/patches/draw-recycle.patch"
-          git -C "$RUNNER_TEMP/previous" apply "$PWD/vk/patches/record-overwrite.patch"
-          git -C "$RUNNER_TEMP/previous" diff --exit-code "$GITHUB_SHA" -- vk/src libkbase
-          git -C "$RUNNER_TEMP/previous" apply -R "$PWD/vk/patches/record-overwrite.patch"
-          git -C "$RUNNER_TEMP/previous" apply -R "$PWD/vk/patches/draw-recycle.patch"
-          git -C "$RUNNER_TEMP/previous" diff --exit-code
+          git worktree add --detach "$RUNNER_TEMP/inline" "$previous"
+          git -C "$RUNNER_TEMP/inline" apply "$PWD/vk/patches/single-set-prefix.patch"
+          git -C "$RUNNER_TEMP/inline" diff --stat -- vk/src > "$ARM_EVIDENCE/inline-change.txt"
+          git worktree add --detach "$RUNNER_TEMP/inline_overwrite" "$previous"
+          git -C "$RUNNER_TEMP/inline_overwrite" apply "$PWD/vk/patches/record-overwrite.patch"
+          git -C "$RUNNER_TEMP/inline_overwrite" apply "$PWD/vk/patches/single-set-overwrite.patch"
+          git -C "$RUNNER_TEMP/inline_overwrite" diff --stat -- vk/src > "$ARM_EVIDENCE/inline_overwrite-change.txt"
+          git worktree add --detach "$RUNNER_TEMP/inline_recycle" "$previous"
+          git -C "$RUNNER_TEMP/inline_recycle" apply "$PWD/vk/patches/draw-recycle.patch"
+          git -C "$RUNNER_TEMP/inline_recycle" apply "$PWD/vk/patches/single-set-prefix.patch"
+          git -C "$RUNNER_TEMP/inline_recycle" diff --stat -- vk/src > "$ARM_EVIDENCE/inline_recycle-change.txt"
+          git worktree add --detach "$RUNNER_TEMP/proof" "$previous"
+          git -C "$RUNNER_TEMP/proof" apply "$PWD/vk/patches/draw-recycle.patch"
+          git -C "$RUNNER_TEMP/proof" apply "$PWD/vk/patches/record-overwrite.patch"
+          git -C "$RUNNER_TEMP/proof" apply "$PWD/vk/patches/single-set-overwrite.patch"
+          git -C "$RUNNER_TEMP/proof" diff --stat -- vk/src > "$ARM_EVIDENCE/proof-change.txt"
+          git -C "$RUNNER_TEMP/proof" diff --exit-code "$GITHUB_SHA" -- vk/src libkbase
           git worktree add --detach "$RUNNER_TEMP/no-vertex" HEAD
           git -C "$RUNNER_TEMP/no-vertex" apply -R vk/patches/vertex-table.patch
           git -C "$RUNNER_TEMP/no-vertex" diff --stat -- vk/src libkbase > "$ARM_EVIDENCE/vertex-change.txt"
@@ -330,7 +334,7 @@ jobs:
             libkbase/src/draw.c libkbase/src/draw_v13.c -lm -pthread -o "$RUNNER_TEMP/test-reuse"
           MALI_DIRTY_CHECK=1 timeout 120 "$RUNNER_TEMP/test-reuse" | tee "$ARM_EVIDENCE/set-reuse.log"
           bash vk/tests/test-draw-recycle.sh | tee "$ARM_EVIDENCE/draw-recycle.log"
-          for variant in previous earlier overwrite recycle; do
+          for variant in previous earlier inline inline_overwrite inline_recycle; do
             tree="$RUNNER_TEMP/$variant"
             mkdir -p "$tree/third_party"
             ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
@@ -341,8 +345,9 @@ jobs:
           timeout -k 5 120 python3 -I vk/tests/bench_batch_frame.py \
             "$RUNNER_TEMP/previous/vk/out/arm64-ci/libvulkan_mali.so" \
             "$RUNNER_TEMP/earlier/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/overwrite/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/recycle/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/inline/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/inline_overwrite/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/inline_recycle/vk/out/arm64-ci/libvulkan_mali.so" \
             vk/out/arm64-ci/libvulkan_mali.so | tee "$ARM_EVIDENCE/dxvk-frame-arm.log"
 
       - name: Collect binary and build evidence

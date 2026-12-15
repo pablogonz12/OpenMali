@@ -1764,11 +1764,18 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
       memcpy(x->vb_stride, b->vb_stride, sizeof x->vb_stride);
    }
    if (m & MALI_D_SETS) {
-      const struct mali_bsets *b = r->sets;
-      x->nsets = b->nsets;
-      memcpy(x->set_va, b->set_va, sizeof x->set_va);
-      memcpy(x->set_bytes, b->set_bytes, sizeof x->set_bytes);
-      x->ndyn = b->ndyn;
+      if (r->set0_bytes) {
+         x->nsets = 1;
+         x->set_va[0] = r->set0_va;
+         x->set_bytes[0] = r->set0_bytes;
+         x->ndyn = 0;
+      } else {
+         const struct mali_bsets *b = r->sets;
+         x->nsets = b->nsets;
+         memcpy(x->set_va, b->set_va, sizeof x->set_va);
+         memcpy(x->set_bytes, b->set_bytes, sizeof x->set_bytes);
+         x->ndyn = b->ndyn;
+      }
    }
    if ((m & MALI_D_DYNBUF) && r->dyn)
       memcpy(x->dyn_desc, r->dyn->d, r->dyn->n * sizeof r->dyn->d[0]);

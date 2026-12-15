@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: MIT
+diff --git a/vk/src/mali_cmd.c b/vk/src/mali_cmd.c
+index 86ab20d..2d66766 100644
+--- a/vk/src/mali_cmd.c
++++ b/vk/src/mali_cmd.c
+@@ -519,9 +519,9 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+    else if ((m & MALI_D_PIPE) && pv && pv->pipe && pv->pipe->gfx.xfb)
+       m |= MALI_D_PUSH;
+    *d = (struct mali_rec){
+       .dirty = m,
+-      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .sets = pv ? pv->sets : NULL, .dyn = pv ? pv->dyn : NULL,
++      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .dyn = pv ? pv->dyn : NULL,
+       .occ_va = cmd->occ_va, .occ_mode = cmd->occ_mode,
+       .count = count, .instance_count = inst, .first_vertex = first, .first_instance = first_inst,
+    };
+    if (pv && !(m & MALI_D_PUSH)) {
+@@ -530,9 +530,9 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+          d->prefix = pv->prefix;
+       else
+          d->push = pv->push;
+    }
+-   /* Inherit all three pointers, including for draws that might later receive
++   /* Inherit all three snapshots, including for draws that might later receive
+     * dirty bits from an indirect draw that expanded to zero draws. */
+    if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
+       d->dyn = NULL;
+    if ((m & MALI_D_DYNBUF) && cmd->ndyn) {
+@@ -551,17 +551,24 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       memcpy(bb->vb_size, cmd->vb_size, sizeof bb->vb_size);
+       memcpy(bb->vb_stride, cmd->vb_stride, sizeof bb->vb_stride);
+       d->vb = bb;
+    }
+-   if (m & MALI_D_SETS) {
++   /* Carry the common single set in the record itself, including on clean
++    * draws that can inherit dirty bits during indirect expansion. */
++   if (cmd->nsets == 1 && cmd->set_bytes[0] && !cmd->ndyn) {
++      d->set0_va = cmd->set_va[0];
++      d->set0_bytes = cmd->set_bytes[0];
++   } else if (m & MALI_D_SETS) {
+       struct mali_bsets *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
+       if (!bb)
+          return false;
+       bb->nsets = cmd->nsets;
+       memcpy(bb->set_va, cmd->set_va, sizeof bb->set_va);
+       memcpy(bb->set_bytes, cmd->set_bytes, sizeof bb->set_bytes);
+       bb->ndyn = cmd->ndyn;
+       d->sets = bb;
++   } else {
++      d->sets = pv->sets;
+    }
+    /* VK_EXT_transform_feedback: the pipeline reserves 32 B after the app's push constants for the four XFB buffer
+     * addresses; they change per draw (the buffers can be rebound between draws), so patch them into this draw's
+     * push block. */
+diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
+index 24a5be5..63e0648 100644
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -1763,13 +1763,20 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
+       memcpy(x->vb_size, b->vb_size, sizeof x->vb_size);
+       memcpy(x->vb_stride, b->vb_stride, sizeof x->vb_stride);
+    }
+    if (m & MALI_D_SETS) {
+-      const struct mali_bsets *b = r->sets;
+-      x->nsets = b->nsets;
+-      memcpy(x->set_va, b->set_va, sizeof x->set_va);
+-      memcpy(x->set_bytes, b->set_bytes, sizeof x->set_bytes);
+-      x->ndyn = b->ndyn;
++      if (r->set0_bytes) {
++         x->nsets = 1;
++         x->set_va[0] = r->set0_va;
++         x->set_bytes[0] = r->set0_bytes;
++         x->ndyn = 0;
++      } else {
++         const struct mali_bsets *b = r->sets;
++         x->nsets = b->nsets;
++         memcpy(x->set_va, b->set_va, sizeof x->set_va);
++         memcpy(x->set_bytes, b->set_bytes, sizeof x->set_bytes);
++         x->ndyn = b->ndyn;
++      }
+    }
+    if ((m & MALI_D_DYNBUF) && r->dyn)
+       memcpy(x->dyn_desc, r->dyn->d, r->dyn->n * sizeof r->dyn->d[0]);
+    if (m & MALI_D_PUSH) {
+diff --git a/vk/src/mali_cs_emit.h b/vk/src/mali_cs_emit.h
+index f37a4cd..5ec4098 100644
+--- a/vk/src/mali_cs_emit.h
++++ b/vk/src/mali_cs_emit.h
+@@ -199,16 +199,20 @@ struct mali_bdyn { uint32_t n; uint32_t d[][8]; };
+
+ struct mali_rec {
+    const struct mali_bpipe *pipe;
+    const struct mali_bvb *vb;
+-   const struct mali_bsets *sets;
++   union {
++      const struct mali_bsets *sets;
++      uint64_t set0_va;   /* inline when set0_bytes is nonzero */
++   };
+    union {
+       const struct mali_bpush *push;
+       const struct mali_bpush_short *prefix;
+    };
+    const struct mali_bdyn *dyn;
+    uint32_t dirty;   /* pack with the flags to keep the 64-bit record size unchanged */
+    bool short_push;
++   bool ind_nodrain;   /* MALI_IND_CPU=1: read arguments from the mapping at submit without a drain */
+    bool indexed;
+    bool index_null;
+    uint64_t index_va;
+    const uint8_t *index_cpu;
+@@ -220,10 +224,9 @@ struct mali_rec {
+    const uint8_t *ind;
+    const uint32_t *ind_count;
+    uint32_t ind_n, ind_stride;
+    uint64_t ind_va;                       /* != 0: this draw's arguments live at this VA, loaded by the CS at execution time */
+-   bool ind_nodrain;                      /* control (MALI_IND_CPU=1): the arguments are read from the mapping at submit with
+-                                           * no drain first, i.e. a compute job's write in this submission is invisible */
++   uint32_t set0_bytes;   /* otherwise zero and sets points at the full snapshot */
+    unsigned occ_mode;
+ };
+
+ /* A compute dispatch (M11): one per frame record, executed with RUN_COMPUTE. */

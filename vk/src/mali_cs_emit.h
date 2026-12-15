@@ -200,7 +200,10 @@ struct mali_bdyn { uint32_t n; uint32_t d[][8]; };                              
 struct mali_rec {
    const struct mali_bpipe *pipe;
    const struct mali_bvb *vb;
-   const struct mali_bsets *sets;
+   union {
+      const struct mali_bsets *sets;
+      uint64_t set0_va;   /* inline when set0_bytes is nonzero */
+   };
    union {
       const struct mali_bpush *push;
       const struct mali_bpush_short *prefix;
@@ -208,6 +211,7 @@ struct mali_rec {
    const struct mali_bdyn *dyn;
    uint32_t dirty;   /* pack with the flags to keep the 64-bit record size unchanged */
    bool short_push;
+   bool ind_nodrain;   /* MALI_IND_CPU=1: read arguments from the mapping at submit without a drain */
    bool indexed;
    bool index_null;
    uint64_t index_va;
@@ -221,8 +225,7 @@ struct mali_rec {
    const uint32_t *ind_count;
    uint32_t ind_n, ind_stride;
    uint64_t ind_va;                       /* != 0: this draw's arguments live at this VA, loaded by the CS at execution time */
-   bool ind_nodrain;                      /* control (MALI_IND_CPU=1): the arguments are read from the mapping at submit with
-                                           * no drain first, i.e. a compute job's write in this submission is invisible */
+   uint32_t set0_bytes;   /* otherwise zero and sets points at the full snapshot */
    unsigned occ_mode;
 };
 
