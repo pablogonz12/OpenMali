@@ -560,7 +560,7 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
    /* A complete run in two ordinary arrays is a single byte copy. Leave
     * immutable samplers, plane conversions and binding rollover below. */
    const uint32_t count = c->descriptorCount;
-   if (count > 1 && sb->type == db->type && sb->stride == db->stride &&
+   if (count && sb->type == db->type && sb->stride == db->stride &&
        sb->imm_off == MALI_NO_IMM_SAMPLER && db->imm_off == MALI_NO_IMM_SAMPLER &&
        count <= sb->count && c->srcArrayElement <= sb->count - count &&
        count <= db->count && c->dstArrayElement <= db->count - count) {
@@ -568,6 +568,8 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
          memcpy(slot_at(dst, db->slot + c->dstArrayElement * db->stride),
                 slot_at(src, sb->slot + c->srcArrayElement * sb->stride),
                 (size_t)count * sb->stride * MALI_DESC_SLOT_SIZE);
+      else if (count == 1)
+         dst->dyn[db->dyn_idx + c->dstArrayElement] = src->dyn[sb->dyn_idx + c->srcArrayElement];
       else
          memcpy(&dst->dyn[db->dyn_idx + c->dstArrayElement], &src->dyn[sb->dyn_idx + c->srcArrayElement],
                 (size_t)count * sizeof(*dst->dyn));
@@ -576,7 +578,7 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
 
    /* spec: a copy that runs past the end of a binding continues into the next consecutive binding, on both sides */
    uint32_t sbi = c->srcBinding, dbi = c->dstBinding, se = c->srcArrayElement, de = c->dstArrayElement;
-   for (uint32_t i = 0; i < c->descriptorCount; i++) {
+   for (uint32_t i = 0; i < count;) {
       while (sbi < src->layout->nbindings && se >= src->layout->b[sbi].count) {
          se -= src->layout->b[sbi].count;
          sbi++;
@@ -589,13 +591,24 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
       sb = &src->layout->b[sbi];
       db = &dst->layout->b[dbi];
       if (sb->type == MALI_DT_NONE || db->type == MALI_DT_NONE) return;
+      /* Stop a byte run at either binding boundary. Sparse layouts may
+       * leave unrelated slots between bindings, even with equal strides. */
+      uint32_t n = 1;
+      if (count - i > 1 && sb->type == db->type && sb->stride == db->stride &&
+          sb->imm_off == MALI_NO_IMM_SAMPLER && db->imm_off == MALI_NO_IMM_SAMPLER)
+         n = MIN2(count - i, MIN2(sb->count - se, db->count - de));
       if (sb->stride && db->stride)
          memcpy(slot_at(dst, db->slot + de * db->stride), slot_at(src, sb->slot + se * sb->stride),
-                MIN2(sb->stride, db->stride) * MALI_DESC_SLOT_SIZE);
-      else if (!sb->stride && !db->stride)
-         dst->dyn[db->dyn_idx + de] = src->dyn[sb->dyn_idx + se];
-      se++;
-      de++;
+                (size_t)n * MIN2(sb->stride, db->stride) * MALI_DESC_SLOT_SIZE);
+      else if (!sb->stride && !db->stride) {
+         if (n > 1)
+            memcpy(&dst->dyn[db->dyn_idx + de], &src->dyn[sb->dyn_idx + se], (size_t)n * sizeof(*dst->dyn));
+         else
+            dst->dyn[db->dyn_idx + de] = src->dyn[sb->dyn_idx + se];
+      }
+      se += n;
+      de += n;
+      i += n;
    }
 }
 

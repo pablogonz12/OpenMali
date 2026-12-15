@@ -216,6 +216,13 @@ done
 for g in v11 v13; do run "resources $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_resources"; done
 run "resources CRC v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=1 MALI_PROF=1 "$OUT/t_resources"
 run "resources CRC write mode disabled v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=write "$OUT/t_resources"
+# Count actual descriptor-copy runs as well as checking their bytes. This
+# focused host check supplements the complete Mesa-linked t_desc client.
+if [ "$SAN" = 1 ]; then
+   run "descriptor copy runs" 0 -u LD_PRELOAD python3 "$V/tests/test_descriptor_copy.py" --sanitize
+else
+   run "descriptor copy runs" 0 python3 "$V/tests/test_descriptor_copy.py"
+fi
 
 # Small narrow-texel texture matrix (Chromium path masks). The fake backend executes no shader: this proves only that every
 # variant is accepted, recorded and submitted; pixels need a phone (smoke --guest-bin). Copy-plan arithmetic is checked by t_meta.
