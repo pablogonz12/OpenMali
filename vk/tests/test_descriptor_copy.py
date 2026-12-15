@@ -38,8 +38,10 @@ def inputs(ref):
     fields = "\n".join(re.search(r"struct " + name + r" \{.*?\};", header, re.S).group(0)
                        for name in ("mali_hw_desc", "mali_dyn_buf", "mali_dsl", "mali_dset"))
     fields = re.search(r"^#define MALI_DSET_WROTE_MAX .*", header, re.M).group(0) + "\n" + fields
-    body = between(driver, "static struct mali_hw_desc *\nslot_at(", "/* write one element")
-    body += between(driver, "void\nmali_dset_mark_write(", "static void\nwrite_one(")
+    # Stop at each function's closing brace. Adjacent write helpers can change
+    # independently and may depend on resource callbacks absent in this test.
+    body = "".join(between(driver, signature, "\n}\n") + "\n}\n" for signature in (
+        "static struct mali_hw_desc *\nslot_at(", "void\nmali_dset_mark_write("))
     body += between(driver, "static bool\ncopy_is_read_only(", "void\nmali_update_descriptor_sets(")
     return fields, flat, body, driver
 
