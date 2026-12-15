@@ -172,11 +172,18 @@ struct opts_key {   /* everything besides the SPIR-V that changes the output */
    char mesa[24];
 };
 
+static int
+compare_spec_id(const void *a, const void *b)
+{
+   const struct mali_spec_entry *x = a, *y = b;
+   return (x->id > y->id) - (x->id < y->id);
+}
+
 /* A specialization map identifies values by constantID (unique per Vulkan).
  * The caller may repack pData or enumerate entries in a different order.
- * Sort indices only, keeping the input to spirv_to_nir untouched. The bounded
- * sort covers the pipeline path's MALI_SPEC_MAX. Larger direct compiler inputs
- * still key every entry, in caller order, without unbounded stack or sort work. */
+ * Sort scratch only, keeping the input to spirv_to_nir untouched. Small and
+ * already ordered maps need no allocation. If large-map scratch allocation
+ * fails, hashing every entry in caller order remains correct but may miss. */
 static void
 hash_specialization(blake3_hasher *h, const struct mali_compile_opts *o)
 {
@@ -186,8 +193,10 @@ hash_specialization(blake3_hasher *h, const struct mali_compile_opts *o)
    blake3_hasher_update(h, prefix, sizeof prefix);
 
    uint8_t order[32];
-   const bool sort = o->nspec <= sizeof order;
-   if (sort) {
+   const bool small = o->nspec <= sizeof order;
+   const struct mali_spec_entry *entries = o->spec;
+   struct mali_spec_entry *sorted = NULL;
+   if (small) {
       for (unsigned i = 0; i < o->nspec; i++) {
          unsigned j = i;
          while (j && o->spec[order[j - 1]].id > o->spec[i].id) {
@@ -196,13 +205,33 @@ hash_specialization(blake3_hasher *h, const struct mali_compile_opts *o)
          }
          order[j] = (uint8_t)i;
       }
+   } else {
+      bool ordered = true;
+      for (unsigned i = 1; i < o->nspec; i++) {
+         if (entries[i - 1].id > entries[i].id) {
+            ordered = false;
+            break;
+         }
+      }
+      if (!ordered) {
+         const size_t count = o->nspec;
+         if (count <= SIZE_MAX / sizeof *sorted)
+            sorted = malloc(count * sizeof *sorted);
+         if (sorted) {
+            memcpy(sorted, entries, count * sizeof *sorted);
+            qsort(sorted, count, sizeof *sorted, compare_spec_id);
+            entries = sorted;
+         }
+      }
    }
    for (unsigned i = 0; i < o->nspec; i++) {
-      const struct mali_spec_entry *e = &o->spec[sort ? order[i] : i];
+      const struct mali_spec_entry *e = &entries[small ? order[i] : i];
       const uint32_t key[] = { e->id, e->size };
       blake3_hasher_update(h, key, sizeof key);
       blake3_hasher_update(h, (const uint8_t *)o->spec_data + e->offset, e->size);
    }
+   if (sorted)
+      free(sorted);
 }
 
 static void
