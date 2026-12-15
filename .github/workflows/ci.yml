@@ -145,6 +145,8 @@ jobs:
         run: bash vk/tests/check-d24s8-lavapipe.sh
       - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)
         run: bash vk/tests/check-color-partial-lavapipe.sh
+      - name: Raw BC block readback reference (lavapipe software, no device)
+        run: bash vk/tests/check-bc-raw-lavapipe.sh
 
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
@@ -206,7 +208,7 @@ jobs:
             third_party/build-vk
           key: ${{ steps.mesa-cache.outputs.cache-primary-key }}
 
-      - name: BC CPU reference and shader compilation (no GPU)
+      - name: BC CPU reference, shader compilation and direct uploads (software Vulkan)
         if: github.event_name == 'pull_request'
         shell: bash
         env:
@@ -253,6 +255,15 @@ jobs:
             /^t_bc: shaders on the host GPU$/ { gpu++ }
             END { exit !(total == 1 && good == 1 && fixture == 1 && gpu == 0) }
           ' "$area/result.log"
+
+          # Execute the embedded decoder SPIR-V on lavapipe with the direct source bindings.
+          lvp=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#lvp[@]}" = 1
+          test -s "${lvp[0]}"
+          VK_DRIVER_FILES="${lvp[0]}" VK_ICD_FILENAMES="${lvp[0]}" \
+            timeout -k 5 120 "$start/vk/out/native/t_bc" --direct-gpu 2>&1 | tee "$area/direct.log"
+          grep -Fq 'GPU: llvmpipe' "$area/direct.log"
+          grep -Fqx 't_bc: DIRECT_UPLOAD_PASS formats=16 arrays=16 volumes=16' "$area/direct.log"
 
       - name: Depth-LOAD framebuffer layout against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_fbd_genxml.sh

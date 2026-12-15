@@ -4,7 +4,8 @@
  *   2. planner + software reference vs Mesa's util_format decoders, every BC format, 2D arrays + mips + 3D, sub-regions, untouched bytes
  *   3. the REAL SPIR-V shaders executed on the host Vulkan device (if any), whole-allocation byte compare against (2)
  *   4. mali_compile of the four shaders for v11 and v13: limits (work regs / TLS / WLS / push) + regression golden
- * Usage: t_bc [-v] [--no-gpu] [--gen-golden <out.h>]. GPU VAs are host pointers in 1/2; 3 needs a Vulkan loader + ICD (skipped, not failed, otherwise). */
+ * Usage: t_bc [-v] [--no-gpu] [--gen-golden <out.h>]. GPU VAs are host pointers in 1/2; 3 needs a Vulkan loader + ICD (skipped, not failed, otherwise).
+ *        t_bc --direct-gpu runs just the direct upload vectors and requires Vulkan. */
 #include "../src/mali_bc.h"
 #include "../src/mali_compile.h"
 #include "../src/mali_meta.h"
@@ -126,6 +127,37 @@ static void t_formats(void)
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1) != VK_SUCCESS, "%s attachment rejected", f->name);
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, 0, 4) != VK_SUCCESS, "%s msaa rejected", f->name);
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT, 1) != VK_SUCCESS, "%s btvc rejected", f->name);
+      const VkImageCreateFlags block = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+      const VkImageUsageFlags upload = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      for (unsigned ext = 0; ext < 2; ext++) {
+         VkImageCreateFlags flags = block | (ext ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0);
+         CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, upload | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                       flags, 1) == VK_SUCCESS, "%s block views (extended=%u)", f->name, ext);
+         CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, upload | VK_IMAGE_USAGE_STORAGE_BIT,
+                                       flags, 1) == VK_ERROR_FORMAT_NOT_SUPPORTED, "%s raw storage unsupported", f->name);
+      }
+      const VkFormat views[] = { f->block_bytes == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT, f->vk };
+      VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = block, .usage = upload, .format = f->vk,
+                               .imageType = VK_IMAGE_TYPE_2D, .extent = {33, 19, 1}, .mipLevels = 2, .arrayLayers = 2, .samples = 1 };
+      VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pViewFormats = views };
+      struct mali_bc_layout l;
+      CHECK(!mali_bc_image_layout(&ci, NULL, &l) && l.shadow.size, "%s unrestricted", f->name);
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size, "%s empty list", f->name);
+      list.viewFormatCount = 2;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size && !l.alternate, "%s mixed list", f->name);
+      list.viewFormatCount = 1;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && !l.shadow.size && l.size == l.comp.size &&
+            l.comp.lv[0].row == (f->block_bytes == 8 ? 128u : 192u), "%s raw upload", f->name);
+      ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size && !l.alternate, "%s keep blit source", f->name);
+      if (f->vk == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
+         /* A discarded 4 GiB shadow must not trip the per-binding limit. Layout arithmetic only. */
+         ci.extent = (VkExtent3D){16384, 16384, 1};
+         ci.mipLevels = 1;
+         CHECK(mali_bc_image_layout(&ci, &list, &l) == -ERANGE, "oversized blit plane");
+         ci.usage = upload;
+         CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.size == (512ull << 20), "large raw-only BC6H");
+      }
    }
    /* shadow formats */
    CHECK(mali_bc_format(VK_FORMAT_BC7_SRGB_BLOCK)->shadow == VK_FORMAT_R8G8B8A8_SRGB && mali_bc_format(VK_FORMAT_BC1_RGBA_UNORM_BLOCK)->shadow == VK_FORMAT_R8G8B8A8_UNORM, "rgba8 shadow");
@@ -216,8 +248,57 @@ static void t_bc1_mode_pack(void)
    }
 }
 
+/* Large staging offsets, cube layers and two decodes over a shared source.
+ * Only arithmetic and job metadata, no allocation at these addresses. */
+static void t_upload_bounds(void)
+{
+   const VkFormat views[] = { VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC5_SNORM_BLOCK };
+   VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .viewFormatCount = 2, .pViewFormats = views };
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list, .format = views[0],
+      .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+      .imageType = VK_IMAGE_TYPE_2D, .extent = {8, 8, 1}, .arrayLayers = 6, .mipLevels = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   struct mali_bc_layout l;
+   const VkImageCreateFlags flags = ci.flags;
+   ci.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+   CHECK(!mali_bc_image_layout(&ci, &list, &l) && !l.direct_upload && l.comp.size, "retain alias storage");
+   ci.flags = flags;
+   VkExternalMemoryImageCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+   list.pNext = &external;
+   CHECK(!mali_bc_image_layout(&ci, &list, &l) && !l.direct_upload && l.comp.size, "retain extended construction");
+   list.pNext = NULL;
+   CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.direct_upload && l.alternate && l.size == 2 * l.shadow.size,
+         "two cube shadows only");
+   const VkOffset3D zero = {0};
+   struct mali_bc_job j;
+   const uint64_t va = 0x200000;
+   CHECK(mali_bc_plan_decode_one(&j, &l, va, 0, 0, 1, zero, ci.extent) == -EINVAL,
+         "no in-place decode without compressed storage");
+   struct mali_bc_source src = { .va = 0x400000, .offset = 0x100000010ull, .row = 32, .slice = 64 };
+   src.size = src.offset + 128;
+   int r = mali_bc_plan_upload(&j, &l, va, 0, 4, 2, zero, ci.extent, &src);
+   CHECK(!r && j.bind[0].va == src.va + 0x100000000ull && j.bind[0].size == 144 && j.push[0] == 16 &&
+         j.push[3] == 4 * l.shadow.array_stride && j.push[8] == 2 && j.push[9] == 2, "large staging offset");
+   CHECK(!r && mali_bc_next_shadow(&j, &l) && j.push[9] == 3 && j.bind[0].va + j.push[0] == src.va + src.offset &&
+         j.bind[1].va == va + l.shadow.size, "second decode reads original staging bytes");
+   src.slice = UINT64_MAX;
+   CHECK(!mali_bc_plan_upload(&j, &l, va, 0, 0, 1, zero, ci.extent, &src), "unused slice pitch");
+   CHECK(mali_bc_plan_upload(&j, &l, va, 0, 0, 2, zero, ci.extent, &src) != 0, "oversized used pitch");
+   src.slice = 64;
+   src.row = 16;
+   CHECK(mali_bc_plan_upload(&j, &l, va, 0, 0, 1, zero, ci.extent, &src) != 0, "short source row");
+   src.row = 32;
+   src.offset++;
+   CHECK(mali_bc_plan_upload(&j, &l, va, 0, 0, 1, zero, ci.extent, &src) != 0, "misaligned source");
+}
+
 static void t_planner(void)
 {
+   t_upload_bounds();
    struct mali_bc_layout l;
    struct mali_bc_list jl = { 0 };
    mali_bc_layout_init(VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 64, 32, 1 }, 2, 3, &l);
@@ -231,6 +312,18 @@ static void t_planner(void)
    CHECK(j->push[3] == dofs && j->push[4] == l.shadow.lv[0].row && j->push[5] == l.shadow.array_stride, "dst push %u vs %llu", j->push[3], (unsigned long long)dofs);
    CHECK(j->bind[0].va == 0x100000 && j->bind[1].va == 0x100000 + l.shadow.base && j->bind[0].size == l.comp.size && j->bind[1].size == l.shadow.size, "binds");
    CHECK(j->groups[0] == 1 && j->groups[1] == 1 && j->groups[2] == 1, "groups %u", j->groups[0]);
+   /* The upload path uses caller storage. Include reserved push words and precise
+    * bindings in the comparison to catch stale stack data. */
+   struct mali_bc_job one;
+   memset(&one, 0xa5, sizeof one);
+   int r = mali_bc_plan_decode_one(&one, &l, 0x100000, 0, 1, 2, (VkOffset3D){ 8, 4, 0 }, (VkExtent3D){ 24, 12, 1 });
+   CHECK(!r && one.sh == j->sh && one.fmt == j->fmt && one.push_bytes == j->push_bytes &&
+         !memcmp(one.push, j->push, sizeof one.push) && !one.push[10] && !one.push[11] &&
+         one.nbind == 2 && !memcmp(one.groups, j->groups, sizeof one.groups), "single BC job metadata");
+   for (unsigned i = 0; i < 2; i++)
+      CHECK(one.bind[i].va == j->bind[i].va && one.bind[i].size == j->bind[i].size, "single BC job binding %u", i);
+   CHECK(mali_bc_plan_decode_one(&one, &l, 0, 0, 1, 2, (VkOffset3D){ 2, 0, 0 }, (VkExtent3D){ 4, 4, 1 }) == -EINVAL,
+         "single BC job must reject misaligned offsets");
    /* edge-reaching extent that is not a multiple of 4 */
    mali_bc_list_free(&jl);
    mali_bc_layout_init(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 13, 9, 1 }, 1, 1, &l);
@@ -311,6 +404,211 @@ static unsigned count_pattern(const struct img *im, uint64_t lo, uint64_t hi)
 static void run_ref(const struct mali_bc_list *jl)
 {
    for (unsigned i = 0; i < jl->n; i++) mali_bc_ref_run(&jl->j[i], mesa_dec);
+}
+
+struct gpu;
+static int gpu_run(struct gpu *g, const struct mali_bc_list *jl, uint8_t *mem, size_t size, uint64_t image_va);
+
+/* Mip 1 is 14x11. Upload its bottom-right 3x2 blocks in layers or slices 1
+ * and 2, using a staging offset past 4 KiB and padding between rows and slices. */
+static bool t_direct_upload(VkFormat format, VkFormat sampled, bool volume, struct gpu *g)
+{
+   const int before = g_fail;
+   const struct mali_bc_fmt *f = mali_bc_format(sampled);
+   const unsigned bs = f->block_bytes, bpt = f->shadow_bpt;
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = format, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .extent = {28, 22, volume ? 6 : 1},
+      .mipLevels = 3, .arrayLayers = volume ? 1 : 3, .samples = VK_SAMPLE_COUNT_1_BIT,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   struct mali_bc_layout l;
+   VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .viewFormatCount = 1, .pViewFormats = &sampled };
+   if (sampled != format) {
+      ci.pNext = &list;
+      ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      if (volume) ci.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   }
+   ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   CHECK(!mali_bc_image_layout(&ci, ci.pNext, &l) && !l.direct_upload && l.comp.size && l.shadow.base >= l.comp.size &&
+         l.fmt->vk == format && (sampled == format || l.alternate == f),
+         "%s transfer source keeps compressed data", f->name);
+   ci.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   bool ok = !mali_bc_image_layout(&ci, ci.pNext, &l) && l.direct_upload && !l.comp.size && !l.block_views &&
+             !l.shadow.base && l.size && l.size == l.shadow.size && l.fmt == f && !l.alternate;
+   CHECK(ok, "%s direct layout (3D=%d)", f->name, volume);
+   if (!ok) return false;
+
+   /* One allocation so gpu_run can translate both bindings to buffer offsets.
+    * Keep the descriptors page-aligned with guard bytes either side of the image. */
+   const size_t prefix = 8192 - 64, bytes = l.size + 128;
+   uint8_t *staging = aligned_alloc(64, prefix + bytes), *expected = malloc(bytes);
+   CHECK(staging && expected, "%s direct allocation", f->name);
+   if (!staging || !expected) { free(staging); free(expected); return false; }
+   memset(staging, 0, prefix);
+   uint8_t *mem = staging + prefix;
+   struct mali_bc_source src = { .va = (uintptr_t)staging, .offset = 4112, .size = 4112 + 23 * bs,
+                                 .row = 5 * bs, .slice = 15 * bs };
+   bcv_fill(sampled, 731, staging + src.offset, 23, bs, 0);
+   const uint64_t hash = bcv_fnv(staging, prefix, BCV_FNV0);
+   memset(mem, 0xaa, bytes);
+   memcpy(expected, mem, bytes);
+   const uint64_t va = (uintptr_t)(mem + 64);
+   const VkOffset3D off = {4, 4, volume ? 1 : 0};
+   const VkExtent3D ext = {10, 7, volume ? 2 : 1};
+   const unsigned layer = volume ? 0 : 1, count = volume ? 1 : 2;
+   struct mali_bc_job j;
+   src.size--;
+   CHECK(mali_bc_plan_upload(&j, &l, va, 1, layer, count, off, ext, &src) != 0, "%s truncated staging", f->name);
+   src.size++;
+   int r = mali_bc_plan_upload(&j, &l, va, 1, layer, count, off, ext, &src);
+   const struct mali_bc_level *s = &l.shadow.lv[1];
+   const uint64_t stride = volume ? s->slice : l.shadow.array_stride;
+   const uint64_t dst = s->off + stride + 4 * s->row + 4 * bpt;
+   ok = !r && j.fmt == f && j.sh == f->sh && j.push[9] == f->mode &&
+        j.bind[0].va + j.push[0] == src.va + src.offset && j.push[1] == src.row && j.push[2] == src.slice &&
+        j.bind[0].va + j.bind[0].size == src.va + src.size && j.bind[1].va + j.push[3] == va + dst &&
+        j.push[4] == s->row && j.push[5] == stride && j.push[6] == 3 && j.push[7] == 2 && j.push[8] == 2;
+   CHECK(ok, "%s direct job (3D=%d, result=%d)", f->name, volume, r);
+   if (ok) {
+      for (unsigned z = 0; z < 2; z++)
+         for (unsigned y = 0; y < 2; y++)
+            for (unsigned x = 0; x < 3; x++) {
+               uint8_t block[16 * 8];
+               mesa_dec(f, staging + src.offset + z * src.slice + y * src.row + x * bs, block);
+               for (unsigned t = 0; t < 4; t++)
+                  memcpy(expected + 64 + dst + z * stride + (4 * y + t) * s->row + 4 * x * bpt,
+                         block + 4 * t * bpt, 4 * bpt);
+            }
+      if (g) {
+         const struct mali_bc_list one = { .j = &j, .n = 1, .cap = 1 };
+         CHECK(gpu_run(g, &one, staging, prefix + bytes, src.va), "%s direct dispatch (3D=%d)", f->name, volume);
+      } else {
+         mali_bc_ref_run(&j, mesa_dec);
+      }
+      CHECK(!memcmp(mem, expected, bytes), "%s direct pixels or guard mismatch (3D=%d)", f->name, volume);
+      CHECK(hash == bcv_fnv(staging, prefix, BCV_FNV0), "%s staging changed", f->name);
+   }
+   free(expected);
+   free(staging);
+   return g_fail == before;
+}
+
+/* A mutable signed/unsigned pair shares compressed bytes but needs two distinct
+ * decodes. Check both directions, including BC6H where the shadow formats match. */
+static void t_mutable_pair(VkFormat base, VkFormat twin, bool volume)
+{
+   const VkFormat views[] = { base, twin };
+   VkImageFormatListCreateInfo list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pViewFormats = views,
+   };
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = base,
+      .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+      .extent = { 20, 12, volume ? 6 : 1 }, .mipLevels = 5, .arrayLayers = volume ? 1 : 3,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   struct img im = mk_img(base, ci.imageType, ci.extent, ci.mipLevels, ci.arrayLayers, 415);
+   struct mali_bc_layout *l = &im.lay;
+   const char *name = l->fmt->name;
+   const uint64_t single = l->size;
+   /* Raw blocks plus only the opposite decoded view. Retain the block copy,
+    * but decode just once. Blitting still needs the original signedness. */
+   const VkFormat mixed[] = {twin, l->fmt->block_bytes == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT};
+   VkImageFormatListCreateInfo raw = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                      .viewFormatCount = 2, .pViewFormats = mixed};
+   VkImageCreateInfo ri = ci;
+   ri.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   ri.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   ri.pNext = &raw;
+   struct mali_bc_layout rl;
+   struct mali_bc_job only;
+   CHECK(!mali_bc_image_layout(&ri, &raw, &rl) && rl.comp.size && rl.block_views && !rl.direct_upload &&
+         rl.fmt == mali_bc_format(twin) && !rl.alternate && rl.size == rl.comp.size + rl.shadow.size &&
+         !mali_bc_plan_decode_one(&only, &rl, 0x100000, 0, 0, 1, (VkOffset3D){0}, ri.extent) &&
+         only.fmt == rl.fmt && only.push[9] == rl.fmt->mode && !mali_bc_next_shadow(&only, &rl),
+         "%s raw plus opposite signedness", name);
+   ri.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   CHECK(!mali_bc_image_layout(&ri, &raw, &rl) && rl.comp.size && rl.fmt == l->fmt && rl.alternate == mali_bc_format(twin),
+         "%s raw plus opposite signedness and blit", name);
+   mali_bc_enable_alternate(l, &ci, NULL);
+   CHECK(!l->alternate && l->size == single, "%s immutable", name);
+   ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   mali_bc_enable_alternate(l, &ci, NULL);
+   CHECK(!l->alternate && l->size == single, "%s transfer only", name);
+   ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+   list.viewFormatCount = 1;
+   mali_bc_enable_alternate(l, &ci, &list);
+   CHECK(!l->alternate && l->size == single, "%s base only", name);
+   for (unsigned count = 0; count <= 2; count += 2) {
+      struct mali_bc_layout copy = *l;
+      list.viewFormatCount = count;
+      mali_bc_enable_alternate(&copy, &ci, &list);
+      CHECK(copy.alternate == mali_bc_format(twin) && copy.size == single + l->shadow.size,
+            "%s list count %u", name, count);
+   }
+   mali_bc_enable_alternate(l, &ci, NULL);
+   bool ok = l->alternate == mali_bc_format(twin) && l->size == single + l->shadow.size;
+   CHECK(ok, "%s unrestricted pair", name);
+   if (!ok) { free(im.mem); return; }
+
+   struct mali_bc_list jobs = { 0 };
+   const size_t bytes = l->size + 64;
+   uint8_t *expected = malloc(bytes), *mem = aligned_alloc(64, bytes);
+   CHECK(expected && mem, "%s pair allocation", name);
+   if (!expected || !mem) { free(expected); free(mem); free(im.mem); return; }
+   memset(mem, 0xaa, bytes);
+   memcpy(mem, im.mem, l->comp.size);
+   free(im.mem);
+   im.mem = mem;
+   memcpy(expected, mem, bytes);
+   const uint64_t va = (uintptr_t)mem;
+   /* Mip 1 is 10x6. Update just the bottom-right block in layers/slices 1 and 2.
+    * Compare the whole allocation, including untouched mips, padding and guard. */
+   int r = mali_bc_plan_decode(&jobs, l, va, 1, volume ? 0 : 1, volume ? 1 : 2,
+                               (VkOffset3D){ 8, 4, volume ? 1 : 0 }, (VkExtent3D){ 2, 2, volume ? 2 : 1 });
+   CHECK(!r && jobs.n == 2, "%s partial pair jobs %u", name, jobs.n);
+   if (!r && jobs.n == 2) {
+      const struct mali_bc_level *c = &l->comp.lv[1], *s = &l->shadow.lv[1];
+      for (unsigned i = 0; i < 2; i++) {
+         const struct mali_bc_job *j = &jobs.j[i];
+         const struct mali_bc_fmt *f = i ? l->alternate : l->fmt;
+         uint64_t dst = l->shadow.base + i * l->shadow.size;
+         CHECK(j->fmt == f && j->sh == l->fmt->sh && j->push[9] == (l->fmt->mode ^ i) &&
+               j->nbind == 2 && j->bind[0].va == va && j->bind[0].size == l->comp.size &&
+               j->bind[1].va == va + dst && j->bind[1].size == l->shadow.size &&
+               !memcmp(j->push, jobs.j[0].push, 9 * sizeof(uint32_t)) &&
+               !memcmp(j->groups, jobs.j[0].groups, sizeof(j->groups)), "%s job %u", name, i);
+         for (unsigned z = 1; z <= 2; z++) {
+            uint8_t block[16 * 8];
+            uint64_t src = c->off + z * (volume ? c->slice : l->comp.array_stride);
+            uint64_t out = dst + s->off + z * (volume ? s->slice : l->shadow.array_stride);
+            mesa_dec(f, expected + src + c->row + 2 * f->block_bytes, block);
+            for (unsigned y = 0; y < 4; y++)
+               memcpy(expected + out + (4 + y) * s->row + 8 * f->shadow_bpt,
+                      block + y * 4 * f->shadow_bpt, 4 * f->shadow_bpt);
+         }
+      }
+      run_ref(&jobs);
+      CHECK(!memcmp(mem, expected, bytes), "%s partial pair or guard mismatch (3D=%d)", name, volume);
+   }
+   mali_bc_list_free(&jobs);
+   r = mali_bc_plan_decode_all(&jobs, l, va);
+   CHECK(!r && jobs.n == 2 * l->levels, "%s all pair jobs %u", name, jobs.n);
+   if (!r && jobs.n == 2 * l->levels) {
+      run_ref(&jobs);
+      CHECK(!verify(&im, 0, 0, ~0u, ~0u, ~0u, 0, l->layers), "%s primary mips", name);
+      l->fmt = l->alternate;
+      l->shadow.base = single;
+      CHECK(!verify(&im, 0, 0, ~0u, ~0u, ~0u, 0, l->layers), "%s alternate mips", name);
+      CHECK(!memcmp(mem, expected, l->comp.size) && !memcmp(mem + l->size, expected + l->size, 64),
+            "%s compressed bytes or guard changed", name);
+   }
+   mali_bc_list_free(&jobs);
+   free(expected);
+   free(mem);
 }
 
 /* Khronos Data Format 1.3.1 §18.1, Table 105: RGB565 endpoints only, so
@@ -400,10 +698,28 @@ static void t_etc1_cross(void)
    CHECK(n > 50000 && bad == 0, "ETC2 port vs Mesa ETC1 decoder: %u blocks, %u differ", n, bad);
 }
 
+static void t_direct_cases(struct gpu *g)
+{
+   unsigned passed[2] = {0};
+   for (unsigned i = 0; i < 16; i++)
+      for (unsigned volume = 0; volume < 2; volume++)
+         passed[volume] += t_direct_upload(g_all[i], g_all[i], volume, g);
+   CHECK(passed[0] == 16 && passed[1] == 16, "direct uploads: arrays=%u volumes=%u", passed[0], passed[1]);
+   unsigned twins = 0;
+   for (unsigned i = 8; i < 14; i++)
+      for (unsigned volume = 0; volume < 2; volume++)
+         twins += t_direct_upload(g_all[i], g_all[i ^ 1], volume, g);
+   CHECK(twins == 12, "single signedness uploads: %u of 12", twins);
+}
+
 static void t_ref(void)
 {
    t_bc1_rgb_endpoints();
    t_etc1_cross();
+   t_direct_cases(NULL);
+   for (unsigned i = 8; i < 14; i++)
+      for (unsigned volume = 0; volume < 2; volume++)
+         t_mutable_pair(g_all[i], g_all[i ^ 1], volume);
    for (int i = 0; i < NEVERY; i++) {
       VkFormat f = every(i);
       /* 2D array + mips, odd sizes */
@@ -555,7 +871,7 @@ static int gpu_init(struct gpu *g)
       VKC(vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pi, NULL, &g->pipe[s]));
    }
    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 };
-   VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 2048, 1, &ps };
+   VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 2048, 1, &ps };
    VKC(vkCreateDescriptorPool(g->dev, &dpi, NULL, &g->pool));
    VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g->qf };
    VKC(vkCreateCommandPool(g->dev, &cpi, NULL, &g->cp));
@@ -606,17 +922,32 @@ static int gpu_run(struct gpu *g, const struct mali_bc_list *jl, uint8_t *mem, s
       vkCmdPushConstants(cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, j->push);
       vkCmdDispatch(cb, j->groups[0], j->groups[1], j->groups[2]);
    }
+   VkMemoryBarrier readback = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &readback, 0, NULL, 0, NULL);
    VKC(vkEndCommandBuffer(cb));
    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb };
    VKC(vkQueueSubmit(g->q, 1, &si, VK_NULL_HANDLE));
    VKC(vkQueueWaitIdle(g->q));
    memcpy(mem, map, size);
+   vkUnmapMemory(g->dev, dm);
    vkFreeCommandBuffers(g->dev, g->cp, 1, &cb);
    vkFreeDescriptorSets(g->dev, g->pool, jl->n, sets);
    free(sets);
    vkDestroyBuffer(g->dev, buf, NULL);
    vkFreeMemory(g->dev, dm, NULL);
    return 1;
+}
+
+static void gpu_finish(struct gpu *g)
+{
+   vkDestroyCommandPool(g->dev, g->cp, NULL);
+   vkDestroyDescriptorPool(g->dev, g->pool, NULL);
+   for (int i = 0; i < MALI_BC_NSHADERS; i++)
+      vkDestroyPipeline(g->dev, g->pipe[i], NULL);
+   vkDestroyPipelineLayout(g->dev, g->pl, NULL);
+   vkDestroyDescriptorSetLayout(g->dev, g->dsl, NULL);
+   vkDestroyDevice(g->dev, NULL);
+   vkDestroyInstance(g->inst, NULL);
 }
 
 static void gpu_case(struct gpu *g, VkFormat f, VkImageType t, VkExtent3D e, uint32_t lv, uint32_t ly, uint64_t seed, const char *tag)
@@ -653,6 +984,7 @@ static void t_gpu(void)
       gpu_case(&g, every(i), VK_IMAGE_TYPE_3D, (VkExtent3D){ 9, 6, 3 }, 3, 1, 600 + i, "3D");
       gpu_case(&g, every(i), VK_IMAGE_TYPE_2D, (VkExtent3D){ 256, 256, 1 }, 1, 1, 700 + i, "256sq");
    }
+   gpu_finish(&g);
 }
 
 /* ---------- 4. compile ---------- */
@@ -770,6 +1102,16 @@ static int gen_golden(const char *path)
 
 int main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--direct-gpu")) {
+      struct gpu g;
+      if (!gpu_init(&g)) { puts("t_bc: direct uploads require Vulkan"); return 1; }
+      printf("  GPU: %s\n", g.name);
+      t_direct_cases(&g);
+      gpu_finish(&g);
+      if (g_fail) return 1;
+      puts("t_bc: DIRECT_UPLOAD_PASS formats=16 arrays=16 volumes=16");
+      return 0;
+   }
    int no_gpu = 0;
    const char *gold = NULL;
    for (int i = 1; i < argc; i++) {
