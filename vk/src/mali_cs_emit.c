@@ -730,12 +730,12 @@ dwp_of(struct dwp *p, const struct mali_draw *d)
 }
 
 /* True when every register emit_draw_regs writes for `b` is the value the previous draw wrote, except the two SRT pointers
- * (they follow the per-draw dynamic table). The record must renew no state group; the index-buffer fields are per-record
- * (vkCmdBindIndexBuffer sets no dirty bit), so they are part of the key. */
+ * (they follow the sets and dynamic offsets). Set-only changes reuse the static blocks and refresh both SRT pointers.
+ * The index-buffer fields are per-record (vkCmdBindIndexBuffer sets no dirty bit), so they are part of the key. */
 static bool
 same_draw_words(const struct dwp *a, const struct mali_draw *b)
 {
-   if (!a || (b->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC | MALI_D_BIND)))
+   if (!a || (b->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC | MALI_D_VB)))
       return false;
    return a->count == b->count && a->instance_count == b->instance_count && a->first_index == b->first_index &&
           a->first_vertex == b->first_vertex && a->first_instance == b->first_instance && a->occ_mode == b->occ_mode &&

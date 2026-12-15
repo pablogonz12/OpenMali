@@ -295,6 +295,10 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
           middle=43549b67bcd1e4bc7ce6e3cae96728a85a24c225
           git merge-base --is-ancestor "$middle" HEAD
+          reuse=d0e9eb8c192b376d11e1fed7ab5ebd6610c609b7
+          git merge-base --is-ancestor "$reuse" HEAD
+          git worktree add --detach "$RUNNER_TEMP/no-words" "$reuse"
+          git -C "$RUNNER_TEMP/no-words" diff --stat "$GITHUB_SHA" -- vk/src libkbase > "$ARM_EVIDENCE/words-change.txt"
           git worktree add --detach "$RUNNER_TEMP/no-vertex" HEAD
           git -C "$RUNNER_TEMP/no-vertex" apply -R vk/patches/vertex-table.patch
           git -C "$RUNNER_TEMP/no-vertex" diff --stat -- vk/src libkbase > "$ARM_EVIDENCE/vertex-change.txt"
@@ -316,7 +320,7 @@ jobs:
             vk/tests/t_set_reuse.c vk/src/mali_blend.c \
             libkbase/src/draw.c libkbase/src/draw_v13.c -lm -pthread -o "$RUNNER_TEMP/test-reuse"
           MALI_DIRTY_CHECK=1 timeout 120 "$RUNNER_TEMP/test-reuse" | tee "$ARM_EVIDENCE/set-reuse.log"
-          for variant in previous no-vertex no-reuse; do
+          for variant in previous no-words no-reuse; do
             tree="$RUNNER_TEMP/$variant"
             mkdir -p "$tree/third_party"
             ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
@@ -326,7 +330,7 @@ jobs:
           done
           timeout -k 5 120 python3 -I vk/tests/bench_batch_frame.py \
             "$RUNNER_TEMP/previous/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/no-vertex/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/no-words/vk/out/arm64-ci/libvulkan_mali.so" \
             "$RUNNER_TEMP/no-reuse/vk/out/arm64-ci/libvulkan_mali.so" \
             vk/out/arm64-ci/libvulkan_mali.so | tee "$ARM_EVIDENCE/dxvk-frame-arm.log"
 

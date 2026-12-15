@@ -260,8 +260,22 @@ jobs:
       - name: Depth-LOAD framebuffer layout against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_fbd_genxml.sh
 
+      - name: Apply the staged set-reuse reference changes for the validation batch
+        run: git apply --whitespace=error vk/patches/set-reuse-goldens.patch
+
       - name: vk/check.sh (builds the ICD, fake backend)
         run: timeout 600 vk/check.sh
+
+      - name: Inspect decoded draw streams for the validation batch
+        if: always()
+        run: |
+          set -eu
+          for arch in v11 v13; do
+            ref=vk/tests/golden/vk_draw-$arch.txt
+            got=vk/out/native/golden/vk_draw-$arch.txt
+            sha256sum "$ref" "$got"
+            diff -u "$ref" "$got"
+          done
 
       - name: v13 color-LOAD descriptor replay against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_preload_genxml.sh vk/out/native/preload_stream

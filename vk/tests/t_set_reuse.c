@@ -68,7 +68,7 @@ static int test(unsigned arch, unsigned i)
    if (i == PIPE) b.gfx.attr[0].offset = 8;
    if (i == FIXED) b.fx.front_ccw = true;
    if (i == INSTANCE) b.first_instance = 7;
-   if (i == INDIRECT) b.ind_va = 0x900000;
+   b.ind_va = i == INDIRECT ? 0x900000 : 0;
 
    struct ddesc first = {0}, out = {0}, full = {0};
    CHECK(!build_draw_descs(&hw, &f, &a, &first, NULL, NULL));
@@ -87,6 +87,33 @@ static int test(unsigned arch, unsigned i)
       uint64_t va = address(srt + 4 * MALI_DYN_TABLE);
       CHECK(va >= BASE && va - BASE <= sizeof arena - KB_DESC_SET_STRIDE);
       CHECK(!memcmp(arena + (va - BASE), b.dyn_desc[0], KB_DESC_SET_STRIDE));
+   }
+
+   /* On a set switch, reissue both stage pointers even on the short register path.
+    * The shadow should suppress precisely the same words on the full path. */
+   if (i == SET || i == PUSH_SET) {
+      struct dwp prev;
+      dwp_of(&prev, &a);
+      CHECK(same_draw_words(&prev, &b));
+      struct cs fast = {0}, slow = {0};
+      emit_draw_regs(&fast, &hw.env, &f, &a, &first, 0x500000, 0x500100, false);
+      emit_draw_regs(&slow, &hw.env, &f, &a, &first, 0x500000, 0x500100, false);
+      unsigned n = fast.n;
+      emit_draw_regs(&fast, &hw.env, &f, &b, &out, 0x500000, 0x500100, true);
+      emit_draw_regs(&slow, &hw.env, &f, &b, &out, 0x500000, 0x500100, false);
+      CHECK(!fast.err && !slow.err && fast.n == n + 2 && fast.n == slow.n);
+      CHECK(!memcmp(fast.v, slow.v, fast.n * sizeof *fast.v));
+      uint64_t ptr = kb_draw_srt_ptr(out.vst, 1 + b.nsets);
+      unsigned vs_reg = arch == 13 ? KB13_IDVS_VERTEX_SRT : KB_IDVS_VERTEX_SRT;
+      unsigned fs_reg = arch == 13 ? KB13_IDVS_FRAGMENT_SRT : KB_IDVS_FRAGMENT_SRT;
+      CHECK(fast.v[n] == kb_cs_move48(vs_reg, ptr) && fast.v[n + 1] == kb_cs_move48(fs_reg, ptr));
+      free(fast.v);
+      free(slow.v);
+      b.index_va += 64;
+      CHECK(!same_draw_words(&prev, &b));
+      b.index_va = a.index_va;
+      b.dirty |= MALI_D_SC;
+      CHECK(!same_draw_words(&prev, &b));
    }
    return 0;
 }
