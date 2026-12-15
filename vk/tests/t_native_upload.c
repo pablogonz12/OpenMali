@@ -19,10 +19,12 @@ F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F(GetDeviceImageMem
 F(CreateImageView) F(DestroyImageView) F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements)
 F(AllocateMemory) F(FreeMemory) F(MapMemory) F(UnmapMemory) F(BindImageMemory) F(BindBufferMemory)
 F(CreateCommandPool) F(DestroyCommandPool) F(AllocateCommandBuffers) F(FreeCommandBuffers)
-F(BeginCommandBuffer) F(EndCommandBuffer) F(ResetCommandBuffer)
+F(BeginCommandBuffer) F(EndCommandBuffer)
 F(CmdCopyBufferToImage2) F(CmdCopyImage2) F(CmdPipelineBarrier2) F(DestroyDevice)
 
 static VkDevice dev;
+static VkPhysicalDevice physical;
+static PFN_vkGetPhysicalDeviceImageFormatProperties image_properties;
 static VkPhysicalDeviceMemoryProperties memory_props;
 static VkCommandPool pool;
 static unsigned arch, captured_count;
@@ -138,6 +140,12 @@ make_image(VkFormat format, bool volume, unsigned variant)
    if (variant == 1) im.ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
    if (variant == 2) im.ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
    if (variant == 3) im.ci.pNext = &formats;
+   VkImageFormatProperties properties;
+   VK_OK(image_properties(physical, format, im.ci.imageType, im.ci.tiling, im.ci.usage, im.ci.flags, &properties));
+   CHECK(properties.maxExtent.width >= 13 && properties.maxExtent.height >= 9 &&
+      properties.maxExtent.depth >= im.ci.extent.depth && properties.maxMipLevels >= 4 &&
+      properties.maxArrayLayers >= im.ci.arrayLayers && (properties.sampleCounts & VK_SAMPLE_COUNT_1_BIT),
+      "advertised image properties");
    VK_OK(p_CreateImage(dev, &im.ci, NULL, &im.handle));
    im.obj = mali_image_from_handle(im.handle);
    bool shadow = variant != 0 || mali_bc_is_bc(format);
@@ -205,6 +213,17 @@ image_offset(const struct image *im, VkImageSubresourceLayers sub, VkOffset3D p)
 }
 
 static void
+order_writes(VkCommandBuffer cb)
+{
+   VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+   VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+   p_CmdPipelineBarrier2(cb, &d);
+}
+
+static void
 oracle_upload(struct image *im, const uint8_t *src, const VkBufferImageCopy2 *r)
 {
    unsigned row = ((r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width) + 3) / 4 * im->block_bytes;
@@ -263,13 +282,22 @@ image_copy(VkCommandBuffer cb, struct image *dst, const struct image *src)
 }
 
 static void
-replay(const struct memory *mem, unsigned nmem, unsigned expected_copies, unsigned expected_decodes)
+replay(const struct memory *mem, unsigned nmem, const struct image *src, const struct image *dst)
 {
-   unsigned copies = 0, decodes = 0;
+   unsigned copies = 0, source_decodes = 0, destination_decodes = 0;
    mali_meta_ref_oob = 0;
    for (unsigned i = 0; i < captured_count; i++) {
       struct mali_meta_job j = captured[i];
       CHECK(j.nbind == 2, "two bound surfaces");
+      if (j.sh != MALI_META_COPY) {
+         const struct image *im = j.bind[1].va == src->obj->va + src->native_size ? src : dst;
+         const struct mali_bc_fmt *fmt = mali_bc_format(im->ci.format);
+         CHECK(im->obj->bc && j.sh == MALI_META_BC_FIRST + (int)fmt->sh, "fallback decode shader");
+         CHECK(j.bind[0].va == im->obj->va && j.bind[0].size == im->native_size &&
+            j.bind[1].va == im->obj->va + im->native_size && j.bind[1].size == im->bytes - im->native_size,
+            "decode reads native blocks and writes the shadow");
+         if (im == src) source_decodes++; else destination_decodes++;
+      }
       for (unsigned b = 0; b < j.nbind; b++) {
          unsigned k;
          for (k = 0; k < nmem; k++) {
@@ -284,14 +312,11 @@ replay(const struct memory *mem, unsigned nmem, unsigned expected_copies, unsign
       if (j.sh == MALI_META_COPY) {
          mali_meta_ref_run(&j);
          copies++;
-      } else {
-         CHECK(j.sh >= MALI_META_BC_FIRST && j.sh < MALI_META_NSHADERS, "unexpected meta shader");
-         decodes++;
       }
    }
    CHECK(!mali_meta_ref_oob, "copy reference out of bounds");
-   CHECK(copies == expected_copies && decodes == expected_decodes,
-      "copy/decode jobs %u/%u expected %u/%u", copies, decodes, expected_copies, expected_decodes);
+   CHECK(copies == 12 && source_decodes == 4 && destination_decodes == (dst->obj->bc ? 8 : 0),
+      "copy/source-decode/destination-decode jobs %u/%u/%u", copies, source_decodes, destination_decodes);
 }
 
 static void
@@ -310,13 +335,14 @@ test_case(VkFormat format, bool volume, unsigned variant, VkBuffer staging, stru
    transition(cb, &dst, false);
    upload(cb, &src, staging, staging_mem.cpu, false);
    upload(cb, &dst, staging, staging_mem.cpu, false);
+   order_writes(cb);
    upload(cb, &dst, staging, staging_mem.cpu, true);
+   order_writes(cb);
    transition(cb, &src, true);
    image_copy(cb, &dst, &src);
    capture = false;
    VK_OK(p_EndCommandBuffer(cb));
-   unsigned decode_jobs = 4 + (dst.obj->bc ? 8 : 0);
-   replay((struct memory[]){staging_mem, src.mem, dst.mem}, 3, 12, decode_jobs);
+   replay((struct memory[]){staging_mem, src.mem, dst.mem}, 3, &src, &dst);
    CHECK(!memcmp(src.mem.cpu, src.expected, src.mem.size), "source compressed bytes and guards");
    CHECK(!memcmp(dst.mem.cpu, dst.expected, dst.mem.size), "destination compressed bytes and guards");
    printf("{\"test\":\"native_upload_case\",\"arch\":%u,\"format\":%u,\"volume\":%s,\"variant\":%u,"
@@ -340,27 +366,33 @@ main(void)
    VK_OK(ci(&ici, NULL, &inst));
    PFN_vkEnumeratePhysicalDevices en = (PFN_vkEnumeratePhysicalDevices)vk_icdGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
    uint32_t count = 1;
-   VkPhysicalDevice pd;
-   VK_OK(en(inst, &count, &pd));
+   VK_OK(en(inst, &count, &physical));
    CHECK(count == 1, "one fake device");
    PFN_vkGetPhysicalDeviceMemoryProperties mp = (PFN_vkGetPhysicalDeviceMemoryProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties");
-   mp(pd, &memory_props);
+   mp(physical, &memory_props);
+   image_properties = (PFN_vkGetPhysicalDeviceImageFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceImageFormatProperties");
+   PFN_vkGetPhysicalDeviceFeatures gf = (PFN_vkGetPhysicalDeviceFeatures)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures");
+   VkPhysicalDeviceFeatures available;
+   gf(physical, &available);
    PFN_vkCreateDevice cd = (PFN_vkCreateDevice)vk_icdGetInstanceProcAddr(inst, "vkCreateDevice");
    float priority = 1;
    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .synchronization2 = VK_TRUE, .maintenance4 = VK_TRUE};
-   VkPhysicalDeviceFeatures enabled = {.textureCompressionBC = VK_TRUE};
+   /* Without the ETC2 aggregate feature, Vulkan permits individually queried
+    * format support. make_image checks each requested configuration above. */
+   VkPhysicalDeviceFeatures enabled = {.textureCompressionBC = available.textureCompressionBC,
+      .textureCompressionETC2 = available.textureCompressionETC2};
    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pEnabledFeatures = &enabled};
-   VK_OK(cd(pd, &dci, NULL, &dev));
+   VK_OK(cd(physical, &dci, NULL, &dev));
    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)vk_icdGetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
 #define LOAD(n) do { p_##n = (PFN_vk##n)gdpa(dev, "vk" #n); CHECK(p_##n, "vk" #n); } while (0)
    LOAD(CreateImage); LOAD(DestroyImage); LOAD(GetImageMemoryRequirements); LOAD(GetDeviceImageMemoryRequirements);
    LOAD(CreateImageView); LOAD(DestroyImageView); LOAD(CreateBuffer); LOAD(DestroyBuffer); LOAD(GetBufferMemoryRequirements);
    LOAD(AllocateMemory); LOAD(FreeMemory); LOAD(MapMemory); LOAD(UnmapMemory); LOAD(BindImageMemory); LOAD(BindBufferMemory);
    LOAD(CreateCommandPool); LOAD(DestroyCommandPool); LOAD(AllocateCommandBuffers); LOAD(FreeCommandBuffers);
-   LOAD(BeginCommandBuffer); LOAD(EndCommandBuffer); LOAD(ResetCommandBuffer);
+   LOAD(BeginCommandBuffer); LOAD(EndCommandBuffer);
    LOAD(CmdCopyBufferToImage2); LOAD(CmdCopyImage2); LOAD(CmdPipelineBarrier2); LOAD(DestroyDevice);
    arch = mali_device_pdev(mali_device_from_handle(dev))->gpu.arch_major;
    VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
