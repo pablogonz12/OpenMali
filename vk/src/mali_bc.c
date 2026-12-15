@@ -107,25 +107,40 @@ mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t level
    return 0;
 }
 
-void mali_bc_list_free(struct mali_bc_list *l) { free(l->j); memset(l, 0, sizeof *l); }
-
-static struct mali_bc_job *
-job_new(struct mali_bc_list *l)
+void
+mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list)
 {
-   if (l->n == l->cap) {
-      unsigned nc = l->cap ? l->cap * 2 : 8;
-      struct mali_bc_job *p = realloc(l->j, nc * sizeof *p);
-      if (!p) return NULL;
-      l->j = p; l->cap = nc;
+   if (lay->alternate || !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) || !(ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+      return;
+
+   VkFormat other;
+   switch (lay->fmt->vk) {
+   case VK_FORMAT_BC4_UNORM_BLOCK: other = VK_FORMAT_BC4_SNORM_BLOCK; break;
+   case VK_FORMAT_BC4_SNORM_BLOCK: other = VK_FORMAT_BC4_UNORM_BLOCK; break;
+   case VK_FORMAT_BC5_UNORM_BLOCK: other = VK_FORMAT_BC5_SNORM_BLOCK; break;
+   case VK_FORMAT_BC5_SNORM_BLOCK: other = VK_FORMAT_BC5_UNORM_BLOCK; break;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK: other = VK_FORMAT_BC6H_SFLOAT_BLOCK; break;
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK: other = VK_FORMAT_BC6H_UFLOAT_BLOCK; break;
+   default: return;
    }
-   struct mali_bc_job *j = &l->j[l->n++];
-   memset(j, 0, sizeof *j);
-   return j;
+
+   /* A missing or empty view format list leaves the compatibility class unrestricted. */
+   if (list && list->viewFormatCount) {
+      uint32_t i = 0;
+      while (i < list->viewFormatCount && list->pViewFormats[i] != other) i++;
+      if (i == list->viewFormatCount) return;
+   }
+
+   /* Equal strides, separate 32-bit bindings. The allocation size is 64-bit. */
+   lay->alternate = mali_bc_format(other);
+   lay->size += lay->shadow.size;
 }
 
+void mali_bc_list_free(struct mali_bc_list *l) { free(l->j); memset(l, 0, sizeof *l); }
+
 int
-mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level, uint32_t layer0, uint32_t nlayers,
-                    VkOffset3D off, VkExtent3D ext)
+mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+                        uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext)
 {
    if (!lay->fmt || level >= lay->levels || nlayers == 0 || layer0 + nlayers > lay->layers) return -EINVAL;
    const struct mali_bc_level *c = &lay->comp.lv[level], *s = &lay->shadow.lv[level];
@@ -153,8 +168,7 @@ mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, ui
    dst_base += (uint64_t)by0 * 4 * s->row + (uint64_t)bx0 * 4 * f->shadow_bpt;
    if (src_base > 0xffffffffull || dst_base > 0xffffffffull || src_z > 0xffffffffull || dst_z > 0xffffffffull) return -ERANGE;
 
-   struct mali_bc_job *j = job_new(l);
-   if (!j) return -ENOMEM;
+   memset(j, 0, sizeof *j);
    j->sh = f->sh; j->fmt = f;
    uint32_t *p = j->push;
    p[0] = (uint32_t)src_base; p[1] = c->row; p[2] = (uint32_t)src_z;
@@ -168,6 +182,35 @@ mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, ui
    j->groups[0] = g > 32768 ? 32768 : (uint32_t)g;
    j->groups[1] = (uint32_t)((g + 32767) / 32768);
    j->groups[2] = 1;
+   return 0;
+}
+
+bool
+mali_bc_next_shadow(struct mali_bc_job *job, const struct mali_bc_layout *lay)
+{
+   if (!lay->alternate || job->fmt != lay->fmt) return false;
+   job->fmt = lay->alternate;
+   job->push[9] = job->fmt->mode;
+   job->bind[1].va += lay->shadow.size;
+   return true;
+}
+
+int
+mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level, uint32_t layer0, uint32_t nlayers,
+                    VkOffset3D off, VkExtent3D ext)
+{
+   struct mali_bc_job job;
+   int r = mali_bc_plan_decode_one(&job, lay, image_va, level, layer0, nlayers, off, ext);
+   if (r) return r;
+   if (l->cap - l->n < (lay->alternate ? 2u : 1u)) {
+      unsigned nc = l->cap ? l->cap * 2 : 8;
+      struct mali_bc_job *p = realloc(l->j, nc * sizeof *p);
+      if (!p) return -ENOMEM;
+      l->j = p; l->cap = nc;
+   }
+   l->j[l->n++] = job;
+   if (mali_bc_next_shadow(&job, lay))
+      l->j[l->n++] = job;
    return 0;
 }
 
