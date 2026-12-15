@@ -447,60 +447,8 @@ jobs:
           set -euo pipefail
           lib=vk/out/arm64-ci/libvulkan_mali.so
           readelf -hW "$lib" | tee "$ARM_EVIDENCE/elf-header.txt"
-          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64 refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
-  progress:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-      - name: Regenerate the diagram if stale and commit it
-        run: |
-          if python3 tools/progress.py --check; then
-            echo "diagram is current"
-            exit 0
-          fi
-          python3 tools/progress.py
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/progress.svg docs/progress.md
-          git commit -m "docs: refresh progress diagram [skip ci]"
-          git pull --rebase origin main
-          git push origin HEAD:main
- "$ARM_EVIDENCE/elf-header.txt"
-          grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64 refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
-  progress:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-      - name: Regenerate the diagram if stale and commit it
-        run: |
-          if python3 tools/progress.py --check; then
-            echo "diagram is current"
-            exit 0
-          fi
-          python3 tools/progress.py
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/progress.svg docs/progress.md
-          git commit -m "docs: refresh progress diagram [skip ci]"
-          git pull --rebase origin main
-          git push origin HEAD:main
- "$ARM_EVIDENCE/elf-header.txt"
+          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$ARM_EVIDENCE/elf-header.txt"
+          grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$ARM_EVIDENCE/elf-header.txt"
           readelf -dW "$lib" | tee "$ARM_EVIDENCE/elf-dynamic.txt"
           grep -Fq 'Shared library: [libc.so.6]' "$ARM_EVIDENCE/elf-dynamic.txt"
           readelf -VW "$lib" > "$ARM_EVIDENCE/elf-versions.txt"
@@ -521,33 +469,7 @@ jobs:
             if [ "$test" = t_bc ]; then args+=(--no-gpu); fi
             timeout -k 15 600 bash "$helper" "${args[@]}" 2>&1 | tee "$ARM_EVIDENCE/$test.log"
             readelf -hW "vk/out/native/$test" > "$ARM_EVIDENCE/$test.elf"
-            grep -Eq 'Machine: +AArch64 refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
-  progress:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-      - name: Regenerate the diagram if stale and commit it
-        run: |
-          if python3 tools/progress.py --check; then
-            echo "diagram is current"
-            exit 0
-          fi
-          python3 tools/progress.py
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/progress.svg docs/progress.md
-          git commit -m "docs: refresh progress diagram [skip ci]"
-          git pull --rebase origin main
-          git push origin HEAD:main
- "$ARM_EVIDENCE/$test.elf"
+            grep -Eq 'Machine: +AArch64$' "$ARM_EVIDENCE/$test.elf"
             mv vk/out/native "vk/out/unit-$test"
             rm "$helper"
           done
