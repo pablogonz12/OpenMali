@@ -658,6 +658,9 @@ mali_queue_device_init(struct mali_device *dev)
 {
    pthread_condattr_t ca;
 
+   /* Backend creation can fail before queue setup. Its unwind already calls
+    * mali_queue_device_finish, so a zero-filled device must not own fd 0. */
+   dev->present_fence_fd = -1;
    pthread_mutex_init(&dev->sync_lock, NULL);
    pthread_condattr_init(&ca);
    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
@@ -1039,7 +1042,6 @@ mali_device_check_status(struct vk_device *vk)
 void
 mali_queue_setup(struct mali_device *dev)
 {
-   dev->present_fence_fd = -1;
    dev->queue.vk.driver_submit = mali_queue_submit;
    dev->vk.check_status = mali_device_check_status;
 }
