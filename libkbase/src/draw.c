@@ -190,25 +190,6 @@ void kb_draw_fau_push(uint32_t *fau, unsigned byte_off, const float *v, unsigned
 	memcpy(fau + byte_off / 4, v, n * 4);
 }
 
-uint32_t kb_draw_dcd0(const struct kb_dcd_opts *o)
-{
-	return (o->allow_fpk ? 1u : 0u) | (o->allow_fpk_killed ? 2u : 0u) | ((o->pixel_kill & 3u) << 2) | ((o->zs_update & 3u) << 4) |
-	       (o->front_ccw ? 1u << 16 : 0u) | (1u << 23) /* scissor to bounding box */ | (1u << 26) /* cull zero area */;
-}
-uint32_t kb_draw_dcd1(uint16_t sample_mask, unsigned rt_mask) { return sample_mask | ((rt_mask & 0x7ffu) << 16); }
-uint32_t kb_draw_dcd2(unsigned rd, unsigned wr, int nss, int nsd)
-{
-	return (rd & 0xfff) | ((wr & 0xfffu) << 12) | (nss ? 1u << 24 : 0) | (nsd ? 1u << 25 : 0);
-}
-uint32_t kb_draw_prim_flags_triangles(int secondary)
-{
-	return 8u | (1u << 16) | (1u << 17) | (secondary ? 1u << 18 : 0) | (1u << 22);   /* Triangles, depth cull, FIFO basic */
-}
-uint64_t kb_draw_scissor(unsigned x0, unsigned y0, unsigned x1, unsigned y1)
-{
-	return (uint64_t)(x0 | (y0 << 16)) | ((uint64_t)(x1 | (y1 << 16)) << 32);
-}
-
 /* Mesa src/panfrost/genxml/v11.xml, emitted by lib/pan_texture.c (Generic Plane :426-459, Texture :1272-1339) */
 uint32_t kb_tex_row_stride_rgba8(unsigned w)
 {

@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "kbase_cs.h"
-#include "kbase_draw.h"
+#include "kbase_draw_v13.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -34,9 +34,28 @@ static void test_draw_packers(void)
 	CHECK(kb_draw_fau_ptr(0x2000, 7) == 0x0400000000002000ull, "odd FAU length");
 }
 
+/* Golden control words independent of both versions of the packers. */
+static void test_draw_controls(void)
+{
+	const struct kb_dcd_opts opts = {.pixel_kill = 7, .zs_update = 6, .allow_fpk_killed = 1, .front_ccw = 1};
+	CHECK(kb_draw_dcd0(&opts) == 0x0481002e, "DCD0 mask, update, kill and winding");
+	CHECK(kb_draw_dcd0(&(struct kb_dcd_opts){.allow_fpk = 1}) == 0x04800001, "DCD0 forward pixel kill");
+	CHECK(kb_draw_dcd1(0x82a5, 0x9801) == 0x000182a5, "DCD1 sample and target masks");
+	CHECK(kb_draw_dcd2(0x1abc, 0x2def, 1, 0) == 0x01defabc, "DCD2 stencil, read and write masks");
+	CHECK(kb_v13_dcd2(0x1abc, 0x2def, 0, 1, 1, 0) == 0x06defabc, "v13 DCD2 depth and HSR cull");
+	CHECK(kb_v13_dcd2(0, 1, 1, 1, 0, 1) == 0x0b001000, "v13 DCD2 HSR culled");
+	CHECK(kb_draw_prim_flags_triangles(1) == 0x470008 && kb_draw_prim_flags_triangles(0) == 0x430008,
+	      "triangle flags with and without secondary shader");
+	CHECK(kb_v13_prim_flags_triangles() == 0x430008, "v13 triangle flags");
+	CHECK(kb_draw_scissor(9, 17, 1919, 1079) == 0x0437077f00110009ull, "scissor inclusive maxima");
+	CHECK(kb_v13_viewport_hi(9, 17, 1919, 1079) == 0x0437077f00110009ull, "v13 viewport XY");
+	CHECK(kb_v13_viewport_lo(1.0f, -0.0f) == 0x800000003f800000ull, "v13 reversed depth with negative zero");
+}
+
 int main(void)
 {
 	test_draw_packers();
+	test_draw_controls();
 	uint32_t z[KB_ZSD_SIZE / 4];
 	uint64_t gate = kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER);
 	CHECK(gate == 0x3500444610000000ull, "SYNC_WAIT64 gate encoding: %llx", (unsigned long long)gate);
