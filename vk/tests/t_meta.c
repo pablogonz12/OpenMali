@@ -2,6 +2,7 @@
 /* M12 offline tests: meta planner + software reference vs analytic expectations, shader compile (v11/v13), descriptor/push bytes.
  * Usage: t_meta [-v]. No GPU, GPU VAs are host pointers. */
 #include "../src/mali_meta.h"
+#include "../src/mali_bc.h"
 #include "../src/mali_compile.h"
 
 #include <math.h>
@@ -97,6 +98,51 @@ static void t_buffer_copy(void)
       mali_meta_list_free(&l);
       free(a); free(b); free(e);
    }
+}
+
+static void t_copy_list(void)
+{
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   memset(jobs, 0xa5, sizeof jobs);
+   struct mali_meta_list l = mali_meta_copy_list(jobs, 1);
+   uint32_t src[4] = { 1, 2, 3, 4 }, dst[16] = { 0 };
+   struct mali_meta_surf s = S(src, sizeof src, 0, 16, 16), d = S(dst, sizeof dst, 0, 16, 16);
+   CHECK(!mali_meta_plan_copy(&l, &d, &s, 16, 1, 1, 1) && l.j == jobs && l.n == 1,
+         "one copy uses caller storage");
+   CHECK(jobs[1].push[0] == 0xa5a5a5a5u && jobs[2].push[0] == 0xa5a5a5a5u, "unused jobs untouched");
+   /* A retained BC5 block and both possible signedness decodes. */
+   struct mali_bc_job bc = { .sh = MALI_BC_BC4, .push_bytes = 48, .nbind = 2, .groups = { 1, 1, 1 } };
+   for (unsigned i = 0; i < 2; i++) {
+      bc.push[9] = 2 + i;
+      CHECK(!mali_meta_list_add_bc(&l, &bc), "append BC5 decode %u", i);
+   }
+   CHECK(l.j == jobs && l.n == 3 && jobs[1].push[9] == 2 && jobs[2].push[9] == 3, "copy and two BC5 decodes fit");
+   mali_meta_list_free(&l);
+   CHECK(!l.j && !l.cap && !l.n && !l.borrowed, "borrowed list released");
+
+   /* Preserve the staged update across both a spill and normal heap growth. */
+   l = mali_meta_copy_list(jobs, 1);
+   CHECK(!mali_meta_plan_update(&l, &d, 4, src), "stage before spill");
+   src[0] = 99;
+   for (unsigned i = 1; i < 16; i++) {
+      d.off = i * 4;
+      CHECK(!mali_meta_plan_fill(&l, &d, 4, i + 1), "append fill %u", i);
+   }
+   CHECK(l.n == 16 && l.j != jobs && !l.borrowed, "list moved to heap");
+   run(&l);
+   for (unsigned i = 0; i < 16; i++)
+      CHECK(dst[i] == i + 1, "job %u preserved after growth", i);
+   mali_meta_list_free(&l);
+
+   /* Abandon a partial command with an owned payload in caller storage. */
+   l = mali_meta_copy_list(jobs, 1);
+   CHECK(!mali_meta_plan_update(&l, &d, 4, src) && mali_meta_plan_fill(&l, &d, 3, 0) != 0 && l.n == 1,
+         "reject invalid job after a staged update");
+   mali_meta_list_free(&l);
+   l = mali_meta_copy_list(jobs, 2);
+   CHECK(!l.j && !l.cap && !l.borrowed && !mali_meta_plan_fill(&l, &d, 4, 1) && l.j != jobs,
+         "multi-region commands start on heap");
+   mali_meta_list_free(&l);
 }
 
 static void t_fill_update(void)
@@ -383,6 +429,7 @@ int main(int argc, char **argv)
    t_compile(13);
    t_materialize();
    t_buffer_copy();
+   t_copy_list();
    t_fill_update();
    t_narrow_rect();
    t_image_copy();
