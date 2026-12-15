@@ -107,6 +107,7 @@ struct mali_cmd_buffer {
 
    struct mali_gfx_state gfx;
    bool have_gfx;
+   bool wide_push;   /* sticky until reset: either graphics stage wrote beyond the short prefix */
    uint64_t vb_va[MALI_MAX_VB];
    uint32_t vb_size[MALI_MAX_VB];
    uint32_t vb_stride[MALI_MAX_VB];   /* stride from vkCmdBindVertexBuffers2/3KHR setStride (used when the pipeline's VERTEX_INPUT_BINDING_STRIDE is dynamic) */

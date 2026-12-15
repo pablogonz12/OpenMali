@@ -247,6 +247,27 @@ test_copy_dependencies(void)
       CHECK(dst.wrote_full, "copy type %u preserves pending full sweep", type);
    }
 
+   /* A full destination must distinguish duplicate storage marks from
+    * a new write. The latter requires a sweep even if the source does not. */
+   {
+      struct mali_lbinding b = { .type = MALI_DT_STORAGE_BUFFER, .count = 2,
+                                 .stride = 1, .imm_off = MALI_NO_IMM_SAMPLER };
+      struct mali_dsl layout = { .nbindings = 1, .b = &b };
+      struct mali_hw_desc in[2] = {0}, out[2] = {0};
+      struct mali_dset src = { .layout = &layout, .cpu = (uint8_t *)in };
+      struct mali_dset dst = { .layout = &layout, .cpu = (uint8_t *)out };
+      uint64_t ids[MALI_DSET_WROTE_MAX + 1] = {0};
+      for (unsigned i = 0; i < MALI_DSET_WROTE_MAX; i++)
+         mali_dset_mark_write(&dst, (struct mali_memory *)(void *)&ids[i]);
+      mali_dset_mark_write(&src, dst.wrote[MALI_DSET_WROTE_MAX - 1]);
+      VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .descriptorCount = 2 };
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(dst.nwrote == MALI_DSET_WROTE_MAX && !dst.wrote_full, "duplicate mark at capacity");
+      mali_dset_mark_write(&src, (struct mali_memory *)(void *)&ids[MALI_DSET_WROTE_MAX]);
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(dst.nwrote == MALI_DSET_WROTE_MAX && dst.wrote_full && !src.wrote_full, "new mark at capacity");
+   }
+
    /* A copy can cross different binding boundaries at each end. Leave
     * guard slots between bindings so a blind three-slot copy is visible. */
    const struct mali_lbinding img = { .type = MALI_DT_SAMPLED_IMAGE, .stride = 1, .imm_off = MALI_NO_IMM_SAMPLER };

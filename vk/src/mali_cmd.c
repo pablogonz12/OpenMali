@@ -182,6 +182,7 @@ reset_state(struct mali_cmd_buffer *cmd)
    memset(cmd->vb_size, 0, sizeof cmd->vb_size);
    memset(cmd->vb_stride, 0, sizeof cmd->vb_stride);
    memset(cmd->push, 0, sizeof cmd->push);
+   cmd->wide_push = false;
    /* the TF range is recording state like the bindings above: a reset buffer that kept the old handles would patch a
     * freed buffer's address into the next draw (mali_cmd.c: the XFB patch below), so it goes with the push block. */
    memset(&cmd->tf, 0, sizeof cmd->tf);
@@ -439,6 +440,8 @@ mali_CmdPushConstants(VkCommandBuffer h, VkPipelineLayout layout, VkShaderStageF
       unsupported(cmd, "push constant range");
       return;
    }
+   if ((stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) && off + size > MALI_SHORT_PUSH)
+      cmd->wide_push = true;
    /* Per-stage view: bytes written with stageFlags without a stage are invisible to that stage (Vulkan push constant semantics) */
    if ((stages & VK_SHADER_STAGE_VERTEX_BIT) && memcmp(cmd->push[0] + off, data, size)) {
       memcpy(cmd->push[0] + off, data, size);
@@ -507,12 +510,26 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
    }
    if (!pv)
       m = MALI_D_ALL;
+   /* Set the recorded mask before snapshotting it. XFB publishes fresh addresses
+    * on every draw, and the next non-XFB draw must restore the application bytes. */
+   const bool xfb = cmd->have_gfx && cmd->gfx.xfb;
+   if (xfb)
+      m |= MALI_D_PIPE | MALI_D_PUSH;
+   else if ((m & MALI_D_PIPE) && pv && pv->pipe && pv->pipe->gfx.xfb)
+      m |= MALI_D_PUSH;
    *d = (struct mali_rec){
       .dirty = m,
-      .pipe = pv ? pv->pipe : NULL, .bind = pv ? pv->bind : NULL, .push = pv ? pv->push : NULL, .dyn = pv ? pv->dyn : NULL,
+      .pipe = pv ? pv->pipe : NULL, .bind = pv ? pv->bind : NULL, .dyn = pv ? pv->dyn : NULL,
       .occ_va = cmd->occ_va, .occ_mode = cmd->occ_mode,
       .count = count, .instance_count = inst, .first_vertex = first, .first_instance = first_inst,
    };
+   if (pv && !(m & MALI_D_PUSH)) {
+      d->short_push = pv->short_push;
+      if (pv->short_push)
+         d->prefix = pv->prefix;
+      else
+         d->push = pv->push;
+   }
    if (m & (MALI_D_BIND | MALI_D_DYNBUF)) {
       struct mali_bdyn *bd = mali_frame_blk(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
       if (!bd)
@@ -537,7 +554,6 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
    /* VK_EXT_transform_feedback: the pipeline reserves 32 B after the app's push constants for the four XFB buffer
     * addresses; they change per draw (the buffers can be rebound between draws), so patch them into this draw's
     * push block. */
-   const bool xfb = cmd->have_gfx && cmd->gfx.xfb;
    const unsigned xfb_pc = xfb ? cmd->gfx.xfb_pc : 0;
    /* No range open: run the pipeline's second, non-XFB vertex program instead of lowering the stores with zero bases.
     * The push block is still republished, so a draw that reuses the previous record cannot inherit a live range's
@@ -545,11 +561,17 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
    const bool xfb_off = xfb && !cmd->tf.active && cmd->gfx.vs_plain;
    if (xfb && !xfb_off && xfb_pc + 32 > MALI_PUSH_MAX)
       return false;
-   /* Both the push block and the pipeline block are republished for every XFB draw: which of the two vertex programs
-    * runs changes with the range, so inheriting the previous draw's blocks would run the wrong one. */
-   if (xfb)
-      m |= MALI_D_PIPE | MALI_D_PUSH;
-   if (m & MALI_D_PUSH) {
+   /* Preserve the full stage views across pipeline switches. The two tails are known
+    * zero only until the first wide graphics write. XFB always needs its address slots. */
+   if ((m & MALI_D_PUSH) && !cmd->wide_push && !xfb) {
+      struct mali_bpush_short *bu = mali_frame_blk(fr, sizeof *bu);
+      if (!bu)
+         return false;
+      memcpy(bu->push[0], cmd->push[0], MALI_SHORT_PUSH);
+      memcpy(bu->push[1], cmd->push[1], MALI_SHORT_PUSH);
+      d->prefix = bu;
+      d->short_push = true;
+   } else if (m & MALI_D_PUSH) {
       struct mali_bpush *bu = mali_frame_blk(fr, sizeof *bu);
       if (!bu)
          return false;
@@ -569,6 +591,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
                  (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
       }
       d->push = bu;
+      d->short_push = false;
    }
    if (m & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC)) {
       struct mali_bpipe *bp = mali_frame_blk(fr, sizeof *bp);

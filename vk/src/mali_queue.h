@@ -16,6 +16,10 @@ struct mali_sync {
 
 extern const struct vk_sync_type mali_sync_type;
 
+/* Duplicate the fence and publish its queue owner under the same lock.
+ * A NULL owner denotes a foreign sync_file. */
+VkResult mali_sync_attach_fence(struct vk_device *vk, struct vk_sync *sync, int fd, const struct vk_queue *owner);
+
 /* Fills pdev->sync_types / timeline_type and sets vk.supported_sync_types. */
 void mali_sync_init_physical(struct mali_physical_device *pdev);
 

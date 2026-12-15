@@ -1683,8 +1683,16 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
    }
    if (m & (MALI_D_BIND | MALI_D_DYNBUF))
       memcpy(x->dyn_desc, r->dyn->d, r->dyn->n * sizeof r->dyn->d[0]);
-   if (m & MALI_D_PUSH)
-      memcpy(x->push, r->push->push, sizeof x->push);
+   if (m & MALI_D_PUSH) {
+      if (r->short_push) {
+         for (unsigned s = 0; s < 2; s++) {
+            memcpy(x->push[s], r->prefix->push[s], MALI_SHORT_PUSH);
+            memset(x->push[s] + MALI_SHORT_PUSH, 0, MALI_PUSH_MAX - MALI_SHORT_PUSH);
+         }
+      } else {
+         memcpy(x->push, r->push->push, sizeof x->push);
+      }
+   }
    x->dirty = m;
    x->indexed = r->indexed; x->index_null = r->index_null; x->index_va = r->index_va; x->index_cpu = r->index_cpu; x->index_bytes = r->index_bytes;
    x->index_size = r->index_size; x->first_index = r->first_index;

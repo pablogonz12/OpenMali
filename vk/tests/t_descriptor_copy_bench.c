@@ -76,12 +76,15 @@ main(void)
       {"sampled array 16", MALI_DT_SAMPLED_IMAGE, 16, false},
       {"combined array 16", MALI_DT_COMBINED_IMAGE_SAMPLER, 16, false},
       {"dynamic array 16", MALI_DT_UNIFORM_BUFFER_DYNAMIC, 16, false},
+      {"storage array 16", MALI_DT_STORAGE_BUFFER, 16, false},
       {"sampled single", MALI_DT_SAMPLED_IMAGE, 1, false},
       {"combined single", MALI_DT_COMBINED_IMAGE_SAMPLER, 1, false},
       {"dynamic single", MALI_DT_UNIFORM_BUFFER_DYNAMIC, 1, false},
+      {"storage single", MALI_DT_STORAGE_BUFFER, 1, false},
    };
    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
-      struct fixture old, next;
+      /* Give both implementations identical cache-line offsets. */
+      _Alignas(64) struct fixture old, next;
       init_fixture(&old, cases[c].type, cases[c].count, cases[c].sparse);
       init_fixture(&next, cases[c].type, cases[c].count, cases[c].sparse);
       for (unsigned k = 0; k < 20000; k++) {

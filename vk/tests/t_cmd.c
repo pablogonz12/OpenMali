@@ -610,6 +610,91 @@ static void record_scene(VkCommandBuffer cb, const struct scene *sc, VkBuffer vb
    mali_CmdEndRendering(cb);
 }
 
+/* Check the record itself and expand onto dirty storage, including a full-width
+ * record between short ones and a high-offset write surviving later low writes. */
+static void
+test_push_prefix(VkBuffer vb)
+{
+   DFN(CmdPushConstants);
+   DFN(EndCommandBuffer);
+   DFN(BeginCommandBuffer);
+   DFN(CreateCommandPool);
+   DFN(DestroyCommandPool);
+   DFN(CmdDraw);
+   VkCommandPool pool;
+   VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                  .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+   CHECK(CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS, "push pool");
+   VkCommandBuffer cb;
+   struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(new_cmd(pool, &cb));
+   uint32_t marker = 0xbada5510u;
+   CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_COMPUTE_BIT, 252, 4, &marker);
+   CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_FRAGMENT_BIT, 28, 4, &marker);
+   record_scene(cb, &k_scenes[1], vb);
+   CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_VERTEX_BIT, 252, 4, &marker);
+   record_scene(cb, &k_scenes[1], vb);
+   CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_FRAGMENT_BIT, 32, 4, &marker);
+   record_scene(cb, &k_scenes[1], vb);
+   CHECK(EndCommandBuffer(cb) == VK_SUCCESS && cmd->nframes == 3, "push frames %u", cmd->nframes);
+   CHECK(sizeof(struct mali_bpush_short) == 64, "short push size");
+   if (cmd->nframes != 3) {
+      DestroyCommandPool(dev, pool, NULL);
+      return;
+   }
+   for (unsigned f = 0; f < 3; f++) {
+      CHECK(cmd->frames[f].ndraws == 2, "push draw count");
+      for (unsigned i = 0; i < 2 && i < cmd->frames[f].ndraws; i++) {
+         const struct mali_rec *r = &cmd->frames[f].draws[i];
+         CHECK(r->short_push == (f == 0) && (r->dirty & MALI_D_PUSH), "push storage %u/%u", f, i);
+         struct mali_draw x = {0};
+         memset(x.push, 0xab, sizeof x.push);
+         mali_draw_expand(&x, r);
+         uint8_t expected[2][MALI_PUSH_MAX] = {0};
+         const struct draw *d = &k_scenes[1].d[i];
+         memcpy(expected[0], d->so, sizeof d->so);
+         memcpy(expected[0] + 16, &d->z, sizeof d->z);
+         memcpy(expected[1], d->col, sizeof d->col);
+         memcpy(expected[1] + 28, &marker, 4);
+         if (f >= 1)
+            memcpy(expected[0] + 252, &marker, 4);
+         if (f == 2)
+            memcpy(expected[1] + 32, &marker, 4);
+         CHECK(!memcmp(x.push, expected, sizeof expected), "push stage bytes %u/%u", f, i);
+      }
+   }
+
+   /* Rerecord after a wide write. Model the XFB flags on the mock pipeline,
+    * without changing the app push bytes or issuing any hardware work. */
+   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   CHECK(BeginCommandBuffer(cb, &bi) == VK_SUCCESS, "push reset");
+   cmd->vk.dynamic_graphics_state.rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+   record_scene(cb, &k_scenes[0], vb);
+   VkRenderingAttachmentInfo ca;
+   VkRenderingInfo ri = rendering_info(&ca, true);
+   mali_CmdBeginRendering(cb, &ri);
+   CmdDraw(cb, 3, 1, 0, 0);
+   CmdDraw(cb, 3, 1, 0, 0);
+   cmd->gfx.xfb = true;
+   cmd->gfx.xfb_pc = 32;
+   cmd->dirty |= MALI_D_PIPE;
+   CmdDraw(cb, 3, 1, 0, 0);
+   CmdDraw(cb, 3, 1, 0, 0);
+   cmd->gfx.xfb = false;
+   cmd->dirty |= MALI_D_PIPE;
+   CmdDraw(cb, 3, 1, 0, 0);
+   mali_CmdEndRendering(cb);
+   CHECK(EndCommandBuffer(cb) == VK_SUCCESS && cmd->nframes == 2 && cmd->frames[1].ndraws == 5, "push reset frames");
+   if (cmd->nframes == 2 && cmd->frames[1].ndraws == 5) {
+      const struct mali_rec *r = cmd->frames[1].draws;
+      CHECK(r[0].short_push && r[1].short_push && r[0].prefix == r[1].prefix &&
+            !(r[1].dirty & MALI_D_PUSH), "reuse unchanged short push after reset");
+      CHECK(!r[2].short_push && !r[3].short_push && (r[2].dirty & MALI_D_PUSH) &&
+            (r[3].dirty & MALI_D_PUSH) && (r[3].dirty & MALI_D_PIPE), "refresh XFB state");
+      CHECK(r[4].short_push && (r[4].dirty & MALI_D_PUSH), "restore app push after XFB");
+   }
+   DestroyCommandPool(dev, pool, NULL);
+}
+
 /* An actual bound, eligible image, with the existing fake view resolver and
  * command submission fixture. Run each case in a fresh process for counters. */
 static void
@@ -2047,6 +2132,7 @@ int main(int argc, char **argv)
                "fill/update not marked GPU-written (nwrote %u, want 1 at the buffer's memory)", cfm->nwrote);
          g_fake_buf_mem = NULL;
       }
+      test_push_prefix(vbh);
       /* 1. unsupported features surface as VK_ERROR_FEATURE_NOT_PRESENT at vkEndCommandBuffer, they never crash */
       VkCommandBuffer c2;
       new_cmd(pool, &c2);

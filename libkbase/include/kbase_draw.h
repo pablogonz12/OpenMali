@@ -57,20 +57,55 @@ void kb_draw_spd(uint32_t *d, unsigned stage, uint64_t binary_va, unsigned work_
 void kb_draw_spd_vs_varying(uint32_t *d, uint64_t binary_va, unsigned work_regs, uint64_t preload);
 /* Local Storage (32 B, 64-aligned) with no TLS and no workgroup memory: what panvk points IDVS TSD_0 (r24) at. */
 void kb_draw_local_storage_none(uint32_t *d);
+/* Keep the small per-draw packers visible to non-LTO callers. draw.c
+ * also emits the same bodies as external symbols for existing clients. */
+#ifdef KB_DRAW_DEFINE_PACKERS
+#define KB_DRAW_PACK
+#else
+#define KB_DRAW_PACK static inline
+#endif
+
 /* Attribute (32 B), 1D per-vertex attribute reading from vertex-buffer descriptor `buffer_index` of resource table `table`. */
-void kb_draw_attr_1d(uint32_t *d, uint32_t pixfmt, unsigned table, unsigned buffer_index, uint32_t offset, uint32_t stride);
+KB_DRAW_PACK void kb_draw_attr_1d(uint32_t *d, uint32_t pixfmt, unsigned table, unsigned buffer_index, uint32_t offset, uint32_t stride)
+{
+	d[0] = 5u | (1u << 4) | (1u << 8) | (pixfmt << 10);       /* type Attribute, 1D, offset enable */
+	d[1] = table;                                            /* frequency Vertex = 0 */
+	d[2] = offset;
+	d[3] = buffer_index;
+	d[4] = stride;
+	d[5] = d[6] = d[7] = 0;
+}
 /* Turn a kb_draw_attr_1d attribute into an instance-rate one with `divisor` >= 1 (1 = plain instance counter, POT = type 2, NPOT = type 3).
  * Divisor 0 has no hardware form: the caller uses divisor 1 with stride 0 (panvk). */
 void kb_draw_attr_instance(uint32_t *d, uint32_t divisor);
 void kb_draw_attr_instance_base(uint32_t *d, uint32_t divisor, uint32_t stride, uint32_t first_instance);
 /* Attribute used as "unused" filler (invalid table 17 -> out-of-bounds behaviour). */
-void kb_draw_attr_unused(uint32_t *d);
+KB_DRAW_PACK void kb_draw_attr_unused(uint32_t *d)
+{
+	d[0] = 5u | (KB_PIXFMT_R16F_RGBA << 10);
+	d[1] = 17;
+	d[2] = d[3] = d[4] = d[5] = d[6] = d[7] = 0;
+}
 /* Attribute of type "vertex packet": the FS's view of the hardware varying buffer (table 61). */
 void kb_draw_attr_varying(uint32_t *d, uint32_t pixfmt, uint32_t varying_offset, uint32_t attr_stride);
 /* Buffer (32 B, simple). */
-void kb_draw_buffer(uint32_t *d, uint64_t va, uint32_t size);
+KB_DRAW_PACK void kb_draw_buffer(uint32_t *d, uint64_t va, uint32_t size)
+{
+	d[0] = 9u | (1u << 4);
+	d[1] = size;
+	d[2] = (uint32_t)va;
+	d[3] = (uint32_t)(va >> 32);
+	d[4] = d[5] = d[6] = d[7] = 0;
+}
 /* Resource table entry (16 B). */
-void kb_draw_resource(uint32_t *d, uint64_t va, uint64_t size_bytes, int contains_descriptors);
+KB_DRAW_PACK void kb_draw_resource(uint32_t *d, uint64_t va, uint64_t size, int contains)
+{
+	d[0] = (uint32_t)va;
+	d[1] = (uint32_t)(va >> 32) & 0x00ffffffu;
+	if (contains) d[1] |= 1u << 24;
+	d[2] = (uint32_t)size;
+	d[3] = (uint32_t)(size >> 32);
+}
 /* Blend (16 B, 64-aligned) for RT 0, plain overwrite, fixed-function path in "opaque" mode, enable | round to FB precision,
  * conversion memory format RGBA8_TB, all four channels written. Bit-identical to panvk's descriptor for an RGBA8 UNORM target. */
 void kb_draw_blend_opaque_rgba8(uint32_t *d);
@@ -93,13 +128,36 @@ void kb_draw_fau_viewport(uint32_t *fau, float w, float h, float zscale, float z
 void kb_draw_fau_push(uint32_t *fau, unsigned byte_off, const float *v, unsigned n);      /* n floats at FAU byte offset byte_off (multiple of 4) */
 
 struct kb_dcd_opts { unsigned pixel_kill, zs_update; int allow_fpk, allow_fpk_killed, front_ccw; };   /* kill/update: 0 force early, 2 weak early, 3 force late */
-uint32_t kb_draw_dcd0(const struct kb_dcd_opts *o);
-uint32_t kb_draw_dcd1(uint16_t sample_mask, unsigned rt_mask);
-uint32_t kb_draw_dcd2(unsigned read_mask, unsigned write_mask, int no_shader_stencil_read, int no_shader_depth_read);
-uint32_t kb_draw_prim_flags_triangles(int secondary_shader);
-uint64_t kb_draw_scissor(unsigned minx, unsigned miny, unsigned maxx, unsigned maxy);   /* 2 words, max inclusive */
-uint64_t kb_draw_srt_ptr(uint64_t table_va, unsigned entries);                          /* entries are rounded up to KB_RES_TABLE_ALIGN */
-uint64_t kb_draw_fau_ptr(uint64_t fau_va, unsigned words32);                            /* 64-bit entry count in bits 63:56 */
+KB_DRAW_PACK uint32_t kb_draw_dcd0(const struct kb_dcd_opts *o)
+{
+	return (o->allow_fpk ? 1u : 0u) | (o->allow_fpk_killed ? 2u : 0u) | ((o->pixel_kill & 3u) << 2) | ((o->zs_update & 3u) << 4) |
+	       (o->front_ccw ? 1u << 16 : 0u) | (1u << 23) /* scissor to bounding box */ | (1u << 26) /* cull zero area */;
+}
+KB_DRAW_PACK uint32_t kb_draw_dcd1(uint16_t sample_mask, unsigned rt_mask) { return sample_mask | ((rt_mask & 0x7ffu) << 16); }
+KB_DRAW_PACK uint32_t kb_draw_dcd2(unsigned rd, unsigned wr, int nss, int nsd)
+{
+	return (rd & 0xfff) | ((wr & 0xfffu) << 12) | (nss ? 1u << 24 : 0) | (nsd ? 1u << 25 : 0);
+}
+KB_DRAW_PACK uint32_t kb_draw_prim_flags_triangles(int secondary)
+{
+	return 8u | (1u << 16) | (1u << 17) | (secondary ? 1u << 18 : 0) | (1u << 22);   /* Triangles, depth cull, FIFO basic */
+}
+/* Two words, maxima inclusive. */
+KB_DRAW_PACK uint64_t kb_draw_scissor(unsigned x0, unsigned y0, unsigned x1, unsigned y1)
+{
+	return (uint64_t)(x0 | (y0 << 16)) | ((uint64_t)(x1 | (y1 << 16)) << 32);
+}
+/* Resource entry counts are rounded up to KB_RES_TABLE_ALIGN. */
+KB_DRAW_PACK uint64_t kb_draw_srt_ptr(uint64_t va, unsigned n)
+{
+	return va | ((n + KB_RES_TABLE_ALIGN - 1) & ~(KB_RES_TABLE_ALIGN - 1));
+}
+/* Count of 64-bit entries in bits 63:56. */
+KB_DRAW_PACK uint64_t kb_draw_fau_ptr(uint64_t va, unsigned words32)
+{
+	return va | ((uint64_t)((words32 + 1) / 2) << 56);
+}
+#undef KB_DRAW_PACK
 /* Tiler hierarchy mask derived from the effective fragment tile, as pan_desc.c. tile_log2 is log2 of the tile AREA in
  * pixels (the driver's env->tile_log2: 10 = 32x32, 12 = 64x64): 32x32 -> 0xfe, 64x64 -> 0xfc, 128x128 -> 0xf8.
  * Mask bit n enables the bin level of (16 << n)^2 pixels. */

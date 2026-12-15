@@ -161,6 +161,28 @@ same(const void *a, const void *b, size_t n, const char *what)
    return 1;
 }
 
+/* Watch the submit thread's unlocks while the lock is still held. A waiter
+ * must not see a queue fence with the NULL owner used for foreign imports. */
+static _Thread_local struct {
+   struct mali_device *device;
+   struct mali_sync *signals;
+   unsigned unlocks;
+   bool missing_owner;
+} observe;
+
+extern int __real_pthread_mutex_unlock(pthread_mutex_t *);
+int __wrap_pthread_mutex_unlock(pthread_mutex_t *);
+int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex)
+{
+   if (observe.device && mutex == &observe.device->sync_lock) {
+      observe.unlocks++;
+      for (unsigned i = 0; i < 2; i++)
+         if (observe.signals[i].fd >= 0 && observe.signals[i].owner != &observe.device->queue.vk)
+            observe.missing_owner = true;
+   }
+   return __real_pthread_mutex_unlock(mutex);
+}
+
 /* Drive the queue callback directly on this otherwise idle device. The fake
  * backend returns an EFD_CLOEXEC eventfd. A submit-side dup drops that flag.
  * The signal imports and a present reader must outlive slot replacement. */
@@ -184,7 +206,17 @@ test_present_fence_ownership(struct mali_device *md)
       signals[i].stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    }
    struct vk_queue_submit submit = {.signal_count = 2, .signals = signals};
-   CHECK(q->driver_submit(q, &submit) == VK_SUCCESS, "first signal submit");
+   observe.device = md;
+   observe.signals = s;
+   observe.unlocks = 0;
+   observe.missing_owner = false;
+   VkResult result = q->driver_submit(q, &submit);
+   observe.device = NULL;
+   observe.signals = NULL;
+   CHECK(result == VK_SUCCESS, "first signal submit");
+   CHECK(!observe.missing_owner && observe.unlocks && observe.unlocks <= 3,
+         "publish owner with fd, two signals plus present, unlocks=%u", observe.unlocks);
+   printf("{\"test\":\"queue_signal_publication\",\"signals\":2,\"unlocks\":%u,\"ok\":true}\n", observe.unlocks);
    int first = md->present_fence_fd;
    CHECK(first >= 0 && fcntl(first, F_GETFD) == FD_CLOEXEC, "retain fake backend fence flags");
    int reader = mali_queue_last_fence_dup(md);
@@ -207,6 +239,11 @@ test_present_fence_ownership(struct mali_device *md)
       CHECK(poll(&p, 1, 1000) == 1 && (p.revents & POLLIN), "live signalled fence %u", i);
    }
    close(reader);
+   CHECK(vk_sync_import_sync_file(&md->vk, &s[0].vk, md->present_fence_fd) == VK_SUCCESS &&
+         s[0].fd >= 0 && s[0].fd != md->present_fence_fd && !s[0].signaled && !s[0].owner,
+         "foreign import clears previous queue owner");
+   CHECK(vk_sync_import_sync_file(&md->vk, &s[1].vk, -1) == VK_SUCCESS &&
+         s[1].fd < 0 && s[1].signaled && !s[1].owner, "signalled import clears previous queue owner");
    for (unsigned i = 0; i < 3; i++)
       vk_sync_finish(&md->vk, &s[i].vk);
    CHECK(fcntl(md->present_fence_fd, F_GETFD) == FD_CLOEXEC, "signal teardown preserves device handle");

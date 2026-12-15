@@ -892,12 +892,10 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    VkResult res = VK_SUCCESS;
    for (uint32_t i = 0; i < submit->signal_count && res == VK_SUCCESS; i++) {
       struct vk_sync *s = submit->signals[i].sync;
-      res = vk_sync_import_sync_file(&dev->vk, s, fd);
-      if (res == VK_SUCCESS && s->type == &mali_sync_type && fd >= 0) {
-         pthread_mutex_lock(&dev->sync_lock);
-         container_of(s, struct mali_sync, vk)->owner = vq;
-         pthread_mutex_unlock(&dev->sync_lock);
-      }
+      if (s->type == &mali_sync_type && fd >= 0)
+         res = mali_sync_attach_fence(&dev->vk, s, fd, vq);
+      else
+         res = vk_sync_import_sync_file(&dev->vk, s, fd);
       if (res == VK_SUCCESS)
          *imported = i + 1;
    }

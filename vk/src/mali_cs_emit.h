@@ -190,6 +190,8 @@ struct mali_draw {
 struct mali_bpipe { struct mali_fixed fx; struct mali_gfx_state gfx; float vp[6]; int32_t sc[4]; };           /* PIPE|FX|VP|SC */
 struct mali_bbind { uint64_t vb_va[MALI_MAX_VB]; uint32_t vb_size[MALI_MAX_VB]; uint32_t vb_stride[MALI_MAX_VB]; unsigned nsets; uint64_t set_va[MALI_CMD_SETS];
                     uint32_t set_bytes[MALI_CMD_SETS]; unsigned ndyn; };                                         /* BIND */
+#define MALI_SHORT_PUSH 32
+struct mali_bpush_short { uint8_t push[2][MALI_SHORT_PUSH]; };
 struct mali_bpush { uint8_t push[2][MALI_PUSH_MAX]; };                                                           /* PUSH */
 struct mali_bdyn { uint32_t n; uint32_t d[][8]; };                                                               /* BIND|DYNBUF: n entries */
 
@@ -197,8 +199,12 @@ struct mali_rec {
    uint32_t dirty;
    const struct mali_bpipe *pipe;
    const struct mali_bbind *bind;
-   const struct mali_bpush *push;
+   union {
+      const struct mali_bpush *push;
+      const struct mali_bpush_short *prefix;
+   };
    const struct mali_bdyn *dyn;
+   bool short_push;
    bool indexed;
    bool index_null;
    uint64_t index_va;

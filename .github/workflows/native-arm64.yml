@@ -267,13 +267,36 @@ jobs:
       - name: 'Batch validation only: paired ARM descriptor CPU measurements'
         run: |
           set -euo pipefail
-          # Compare the same helper and data against the last pre-rollover
-          # revision of #580. Timing is diagnostic and has no pass threshold.
-          baseline=dd4e9c5fd6a2bd396e2ab080123fc3ff45944961
-          git cat-file -e "$baseline^{commit}"
           lscpu > "$ARM_EVIDENCE/cpu.txt"
+          # Fixed preceding heads. There are no timing thresholds.
           timeout -k 5 120 python3 -I vk/tests/test_descriptor_copy.py \
-            --benchmark-against "$baseline" | tee "$ARM_EVIDENCE/descriptor-copy-arm.log"
+            --benchmark-against a4e5792d9ee190ee0edb9cf1e0a1722013e65259 | tee "$ARM_EVIDENCE/descriptor-copy-arm.log"
+          timeout -k 5 120 python3 -I vk/tests/test_descriptor_copy.py \
+            --benchmark-against dd4e9c5fd6a2bd396e2ab080123fc3ff45944961 | tee "$ARM_EVIDENCE/descriptor-copy-older.log"
+          timeout -k 5 120 python3 -I vk/tests/bench_draw_regs.py \
+            --benchmark-against 8dc0db1fc5bec7bfcfd8dc7955193f9d89904176 | tee "$ARM_EVIDENCE/draw-regs-arm.log"
+
+      - name: 'Batch validation only: compare complete ARM64 drivers on the v13 fake backend'
+        run: |
+          set -euo pipefail
+          previous=50dda1c0b8fdd3f5b56835e54567dc154823aef9
+          git merge-base --is-ancestor "$previous" HEAD
+          git diff --exit-code "$previous" HEAD -- vk/tests/t_vk_draw.c
+          git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
+          git worktree add --detach "$RUNNER_TEMP/no-prefix" HEAD
+          git -C "$RUNNER_TEMP/no-prefix" apply -R vk/patches/short-push.patch
+          git -C "$RUNNER_TEMP/no-prefix" diff --stat > "$ARM_EVIDENCE/reverted-push.txt"
+          for variant in previous no-prefix; do
+            tree="$RUNNER_TEMP/$variant"
+            ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
+            MESA_SRC="$PWD/third_party/mesa" MESA_BUILD="$PWD/third_party/build-vk" \
+              timeout -k 15 600 bash "$tree/vk/build.sh" 2>&1 | tee "$ARM_EVIDENCE/$variant-build.log"
+            if grep -F 'warning:' "$ARM_EVIDENCE/$variant-build.log"; then exit 1; fi
+          done
+          timeout -k 5 120 python3 -I vk/tests/bench_batch_frame.py \
+            "$RUNNER_TEMP/previous/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/no-prefix/vk/out/arm64-ci/libvulkan_mali.so" \
+            vk/out/arm64-ci/libvulkan_mali.so | tee "$ARM_EVIDENCE/dxvk-frame-arm.log"
 
       - name: Collect binary and build evidence
         if: always()

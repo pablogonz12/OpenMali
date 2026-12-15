@@ -3,6 +3,7 @@
  * timeline semaphores) uses this as its point type. */
 #include "mali_queue.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -173,10 +174,13 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
    }
 }
 
-/* Attach a fence (caller keeps ownership of fd; -1 = signalled). */
-static VkResult
-mali_sync_import_sync_file(struct vk_device *vk, struct vk_sync *sync, int sync_file)
+/* The caller keeps its fd. Publish the duplicate and owner together so a
+ * waiter cannot mistake a local signal for an imported fence, or a later
+ * reset/move/import get tagged with a stale queue owner. */
+VkResult
+mali_sync_attach_fence(struct vk_device *vk, struct vk_sync *sync, int sync_file, const struct vk_queue *owner)
 {
+   assert(sync->type == &mali_sync_type && !(sync->flags & VK_SYNC_IS_TIMELINE));
    struct mali_device *dev = to_dev(vk);
    struct mali_sync *s = to_sync(sync);
    int d = -1;
@@ -190,11 +194,17 @@ mali_sync_import_sync_file(struct vk_device *vk, struct vk_sync *sync, int sync_
    if (s->fd >= 0)
       close(s->fd);
    s->fd = d;
-   s->owner = NULL;
+   s->owner = d >= 0 ? owner : NULL;
    s->signaled = d < 0;
    pthread_cond_broadcast(&dev->sync_cv);
    pthread_mutex_unlock(&dev->sync_lock);
    return VK_SUCCESS;
+}
+
+static VkResult
+mali_sync_import_sync_file(struct vk_device *vk, struct vk_sync *sync, int sync_file)
+{
+   return mali_sync_attach_fence(vk, sync, sync_file, NULL);
 }
 
 static VkResult
