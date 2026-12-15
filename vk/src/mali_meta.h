@@ -40,7 +40,28 @@ struct mali_meta_job {
    uint32_t inline_len;
 };
 
-struct mali_meta_list { struct mali_meta_job *j; unsigned n, cap; };
+struct mali_meta_list {
+   struct mali_meta_job *j;
+   unsigned n, cap;
+   bool borrowed;   /* Applies only to j. Each live job still owns its inline_data. */
+};
+
+/* A single region can need a compressed copy and two decoded views. The
+ * caller keeps jobs alive through mali_meta_list_free(). Only appended jobs
+ * are initialized. Multi-region commands start on the usual heap path. */
+#define MALI_META_COPY_JOBS 3u
+static inline struct mali_meta_list
+mali_meta_copy_list(struct mali_meta_job jobs[MALI_META_COPY_JOBS], uint32_t region_count)
+{
+   struct mali_meta_list l = { NULL, 0, 0, false };
+   if (region_count == 1) {
+      l.j = jobs;
+      l.cap = MALI_META_COPY_JOBS;
+      l.borrowed = true;
+   }
+   return l;
+}
+
 void mali_meta_list_free(struct mali_meta_list *l);
 
 /* A linear surface: byte `off` from `va` is the first texel, rows `row` bytes apart, slices (z or array layer) `slice` bytes apart.
