@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: MIT
+diff --git a/vk/src/mali_cmd.c b/vk/src/mali_cmd.c
+index 9b1f7cf..e6f10d8 100644
+--- a/vk/src/mali_cmd.c
++++ b/vk/src/mali_cmd.c
+@@ -519,7 +519,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+    if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
+       d->dyn = NULL;
+    if ((m & MALI_D_DYNBUF) && cmd->ndyn) {
+-      struct mali_bdyn *bd = mali_frame_blk(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
++      struct mali_bdyn *bd = mali_frame_blk_overwrite(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
+       if (!bd)
+          return false;
+       bd->n = cmd->ndyn;
+@@ -527,7 +527,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       d->dyn = bd;
+    }
+    if (m & MALI_D_VB) {
+-      struct mali_bvb *bb = mali_frame_blk(fr, sizeof *bb);
++      struct mali_bvb *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
+       if (!bb)
+          return false;
+       memcpy(bb->vb_va, cmd->vb_va, sizeof bb->vb_va);
+@@ -541,7 +541,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+       d->set0_va = cmd->set_va[0];
+       d->set0_bytes = cmd->set_bytes[0];
+    } else if (m & MALI_D_SETS) {
+-      struct mali_bsets *bb = mali_frame_blk(fr, sizeof *bb);
++      struct mali_bsets *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
+       if (!bb)
+          return false;
+       bb->nsets = cmd->nsets;
+@@ -568,7 +568,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
+    if (xfb)
+       m |= MALI_D_PIPE | MALI_D_PUSH;
+    if (m & MALI_D_PUSH) {
+-      struct mali_bpush *bu = mali_frame_blk(fr, sizeof *bu);
++      struct mali_bpush *bu = mali_frame_blk_overwrite(fr, sizeof *bu);
+       if (!bu)
+          return false;
+       memcpy(bu->push, cmd->push, sizeof bu->push);
+diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
+index 250de26..0e97758 100644
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -1529,7 +1529,7 @@ struct mali_pool {
+
+ /* Standard 64 KiB pool chunks are recycled through a small process-wide free list instead of calloc/free per frame: a 3000-draw frame
+  * needs ~16 chunks, and returning them to glibc every frame cost a brk trim + fresh zero pages (page faults) on the next one. Blocks
+- * are memset individually in mali_frame_blk, so the chunks need no zeroing. At most MALI_POOL_KEEP chunks are kept (4 MiB). */
++ * are cleared by mali_frame_blk or fully overwritten by the caller. At most MALI_POOL_KEEP chunks are kept (4 MiB). */
+ #define MALI_POOL_CHUNK (64u << 10)
+ #define MALI_POOL_KEEP 64
+ static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -1582,7 +1582,7 @@ mali_frame_pool_cached(void)   /* test hook: chunks parked in the free list */
+ }
+
+ void *
+-mali_frame_blk(struct mali_frame *f, size_t n)
++mali_frame_blk_overwrite(struct mali_frame *f, size_t n)
+ {
+    n = (n + 15) & ~(size_t)15;
+    struct mali_pool *p = f->pool;
+@@ -1595,7 +1595,15 @@ mali_frame_blk(struct mali_frame *f, size_t n)
+    }
+    void *r = p->mem + p->used;
+    p->used += n;
+-   memset(r, 0, n);   /* the pool is calloc'd per chunk, but blocks are small: keep padding deterministic */
++   return r;
++}
++
++void *
++mali_frame_blk(struct mali_frame *f, size_t n)
++{
++   void *r = mali_frame_blk_overwrite(f, n);
++   if (r)
++      memset(r, 0, (n + 15) & ~(size_t)15);
+    return r;
+ }
+
+diff --git a/vk/src/mali_cs_emit.h b/vk/src/mali_cs_emit.h
+index 2ae4d14..c45ec81 100644
+--- a/vk/src/mali_cs_emit.h
++++ b/vk/src/mali_cs_emit.h
+@@ -316,6 +316,9 @@ void mali_frame_note_rec(struct mali_frame *f, const struct mali_rec *r);
+ int mali_frame_add_draw(struct mali_frame *f, const struct mali_draw *d);   /* full draw (preload): new blocks, dirty ALL. 0 or -ENOMEM */
+ int mali_frame_add_rec(struct mali_frame *f, const struct mali_rec *r);     /* 0 or -ENOMEM */
+ unsigned mali_frame_pool_cached(void);                                      /* test hook: recycled pool chunks parked */
++/* Only for snapshots whose caller initializes every member before publication.
++ * Recycled storage and any trailing alignment bytes are unspecified. */
++void *mali_frame_blk_overwrite(struct mali_frame *f, size_t n);
+ void *mali_frame_blk(struct mali_frame *f, size_t n);                       /* zeroed block from the frame pool, NULL on ENOMEM */
+ /* Updates the running full draw `x` (zero-initialised before the first rec of a frame) with the groups rec `r` renewed. */
+ void mali_draw_expand(struct mali_draw *x, const struct mali_rec *r);
+diff --git a/vk/tests/t_cmd.c b/vk/tests/t_cmd.c
+index 32a41d7..5e9df47 100644
+--- a/vk/tests/t_cmd.c
++++ b/vk/tests/t_cmd.c
+@@ -905,6 +905,13 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
+    VkRenderingAttachmentInfo ca;
+    VkRenderingInfo ri = rendering_info(&ca, true);
+    mali_CmdBeginRendering(cb, &ri);
++   /* Make stale contents visible in the following binding snapshots. */
++   struct mali_frame poison = {0};
++   void *chunk = mali_frame_blk(&poison, 8192);
++   CHECK(chunk, "binding poison");
++   if (chunk)
++      memset(chunk, 0xab, 8192);
++   mali_frame_finish(&poison);
+    struct mali_dsl layout = {.dyn_count = 1};
+    struct mali_dyn_buf dyn = {.va = 0x20000, .size = 128};
+    struct mali_dset a = {.va = 0x10000, .bytes = 32, .arch = ARCH};
+@@ -942,6 +949,9 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
+    for (unsigned i = 0; i < 7; i++) {
+       mali_draw_expand(&x, &r[i]);
+       CHECK(x.vb_va[0] == F.vb.gpu_va + (i < 2 ? 0 : i < 6 ? 4 : 8), "expanded vertex %u", i);
++      CHECK(!x.vb_va[1] && !x.vb_size[1] && !x.vb_stride[1] &&
++            x.set_va[1] == cmd->set_va[1] && x.set_bytes[1] == cmd->set_bytes[1],
++            "unused bindings inherited pool bytes %u", i);
+       CHECK(x.nsets == (i != 0) && x.ndyn == (i >= 3), "expanded counts %u", i);
+       if (i)
+          CHECK(x.set_va[0] == (i < 3 ? a.va : b.va) && x.set_bytes[0] == (i < 3 ? a.bytes : b.bytes), "expanded set %u", i);
+@@ -2136,6 +2146,14 @@ int main(int argc, char **argv)
+       memset(a, 0xAB, 4096);
+       mali_frame_finish(&pf);
+       CHECK(mali_frame_pool_cached() == c0 + 1, "pool chunk not recycled: %u -> %u", c0, mali_frame_pool_cached());
++      /* A complete overwrite must not clear the recycled bytes first. The
++       * ordinary block API still clears every byte, after an unaligned size. */
++      uint8_t *raw = mali_frame_blk_overwrite(&pf, sizeof(struct mali_bsets));
++      CHECK(raw == a && raw && raw[0] == 0xab && raw[sizeof(struct mali_bsets) - 1] == 0xab, "overwrite block cleared");
++      uint8_t *next = mali_frame_blk(&pf, 17);
++      CHECK(next && !((uintptr_t)next & 15) && next[0] == 0 && next[16] == 0,
++            "zeroed neighbor of overwrite block");
++      mali_frame_finish(&pf);
+       uint8_t *b = mali_frame_blk(&pf, 4096);
+       CHECK(b == a && mali_frame_pool_cached() == c0, "pool chunk not reused (%p vs %p)", (void *)b, (void *)a);
+       int nz = 0;
