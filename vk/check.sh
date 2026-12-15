@@ -449,8 +449,9 @@ rm -f "$GDIR/geom.jsonl"
 if [ "$SAN" = 1 ] || [ "$TSAN" = 1 ]; then
    echo "skip  build-t_*.sh tests (not sanitized)"
 else
-   for t in afbc arena bbox bc cmd compile desc earlyzs hmask image memsync meta pipeline_spec preload_mode qpool query query_wait sample_mask txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
-   for t in bc bo_registration bo_registry bopool cmd compile desc image memsync meta qpool query txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
+   for t in afbc arena bbox bc cmd compile desc earlyzs hmask image memsync meta pipeline_spec preload_mode qpool query query_wait sample_mask txf txf_cc bo_registration bo_registry bopool; do
+      run "t_$t" 0 "$V/tests/build-t_$t.sh"
+   done
    run "t_import_race (TSan)" 0 "$V/tests/build-t_import_race.sh"
    # Unity 2023.2 capability probe: every format it hands to vkCreateImage, and the swapchain contract (surface rows only when the tree
    # has a WSI platform; the plain build skips them with a message, the x11 run is tests/xwsi-host.sh's job).

@@ -110,31 +110,36 @@ mark_storage_writes(uint32_t nw, const VkWriteDescriptorSet *w)
       struct mali_dset *ds = mali_dset_from_handle(w[i].dstSet);
       if (!ds)
          continue;
-      for (uint32_t e = 0; e < w[i].descriptorCount; e++) {
-         switch (w[i].descriptorType) {
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      /* Only storage descriptors need a per-element walk. */
+      switch (w[i].descriptorType) {
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         for (uint32_t e = 0; e < w[i].descriptorCount; e++) {
             if (w[i].pBufferInfo && w[i].pBufferInfo[e].buffer) {
                struct mali_buffer *mb = mali_buffer_from_handle(w[i].pBufferInfo[e].buffer);
                if (mb) mali_dset_mark_write(ds, mb->mem);
             }
-            break;
-         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         }
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         for (uint32_t e = 0; e < w[i].descriptorCount; e++) {
             if (w[i].pImageInfo && w[i].pImageInfo[e].imageView) {
                struct mali_image_view *iv = mali_image_view_from_handle(w[i].pImageInfo[e].imageView);
                if (iv && iv->vk.image)
                   mali_dset_mark_write(ds, container_of(iv->vk.image, struct mali_image, vk)->mem);
             }
-            break;
-         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         }
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         for (uint32_t e = 0; e < w[i].descriptorCount; e++) {
             if (w[i].pTexelBufferView && w[i].pTexelBufferView[e]) {
                struct mali_buffer_view *vb = mali_buffer_view_from_handle(w[i].pTexelBufferView[e]);
                if (vb && vb->vk.buffer)
                   mali_dset_mark_write(ds, container_of(vb->vk.buffer, struct mali_buffer, vk)->mem);
             }
-            break;
-         default: break;
          }
+         break;
+      default: break;
       }
    }
 }

@@ -785,7 +785,15 @@ mali_CreateImageView(VkDevice _dev, const VkImageViewCreateInfo *ci, const VkAll
       v->vd.layers = v->vk.layer_count;
    }
    if (img->bc && !img->native_view) {
-      v->vd.format = img->bc_lay.fmt->shadow;
+      /* BC decoders write raw channel bytes. For a mutable UNORM/sRGB pair
+       * the view selects the transfer function on that same decoded plane.
+       * Equal byte counts alone do not imply identical decoding (BC4/5
+       * signedness, BC1 RGB versus RGBA, or BC6H signedness). */
+      const struct mali_bc_fmt *base = img->bc_lay.fmt;
+      const struct mali_bc_fmt *view = v->vd.format == base->vk ? NULL : mali_bc_format(v->vd.format);
+      v->vd.format = view && view->srgb != base->srgb && view->sh == base->sh &&
+                     view->mode == base->mode && view->shadow_bpt == base->shadow_bpt
+                     ? view->shadow : base->shadow;
       v->vd.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
    }
    v->ycbcr = v->vk.format == MALI_YCBCR_FORMAT && (v->vk.aspects & VK_IMAGE_ASPECT_PLANE_0_BIT) && (v->vk.aspects & VK_IMAGE_ASPECT_PLANE_1_BIT);
