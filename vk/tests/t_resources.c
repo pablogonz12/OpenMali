@@ -4,6 +4,9 @@
  * packers' output. White-box: linked statically with the driver objects (build.sh), calls the entrypoints through
  * vk_icdGetInstanceProcAddr exactly like a loader would, and reads the set memory through the driver's own structs.
  *   t_resources            (needs MALI_BACKEND=fake and MALI_FAKE_GPU=v11|v13 in the environment). Exit 0 = pass. */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +75,52 @@ same(const void *a, const void *b, size_t n, const char *what)
    return 1;
 }
 
+/* Drive the queue callback directly on this otherwise idle device. The fake
+ * backend returns an EFD_CLOEXEC eventfd. A submit-side dup drops that flag.
+ * The signal imports and a present reader must outlive slot replacement. */
+static int
+test_present_fence_ownership(struct mali_device *md)
+{
+   struct vk_queue *q = &md->queue.vk;
+   CHECK(mali_queue_last_fence_dup(md) == -1, "new device has no present fence");
+   struct mali_sync s[3];
+   struct vk_sync_signal signals[3] = {0};
+   for (unsigned i = 0; i < 3; i++) {
+      CHECK(vk_sync_init(&md->vk, &s[i].vk, &mali_sync_type, 0, 0) == VK_SUCCESS, "init sync");
+      signals[i].sync = &s[i].vk;
+      signals[i].stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   }
+   struct vk_queue_submit submit = {.signal_count = 2, .signals = signals};
+   CHECK(q->driver_submit(q, &submit) == VK_SUCCESS, "first signal submit");
+   int first = md->present_fence_fd;
+   CHECK(first >= 0 && fcntl(first, F_GETFD) == FD_CLOEXEC, "retain fake backend fence flags");
+   int reader = mali_queue_last_fence_dup(md);
+   CHECK(reader >= 0 && reader != first && s[0].fd != first && s[1].fd != first &&
+         s[0].fd != s[1].fd && s[0].owner == q && s[1].owner == q, "independent signal and reader handles");
+   if (!getenv("MALI_FENCE_ALWAYS")) {
+      struct vk_queue_submit empty = {0};
+      CHECK(q->driver_submit(q, &empty) == VK_SUCCESS && md->present_fence_fd == first,
+            "unfenced submit preserves present fence");
+   }
+   submit.signal_count = 1;
+   submit.signals = &signals[2];
+   CHECK(q->driver_submit(q, &submit) == VK_SUCCESS, "replacement signal submit");
+   CHECK(fcntl(first, F_GETFD) == -1 && errno == EBADF, "old device handle released");
+   CHECK(md->present_fence_fd != s[2].fd && fcntl(md->present_fence_fd, F_GETFD) == FD_CLOEXEC,
+         "new device handle retained");
+   int fds[] = {reader, s[0].fd, s[1].fd, s[2].fd, md->present_fence_fd};
+   for (unsigned i = 0; i < 5; i++) {
+      struct pollfd p = {.fd = fds[i], .events = POLLIN};
+      CHECK(poll(&p, 1, 1000) == 1 && (p.revents & POLLIN), "live signalled fence %u", i);
+   }
+   close(reader);
+   for (unsigned i = 0; i < 3; i++)
+      vk_sync_finish(&md->vk, &s[i].vk);
+   CHECK(fcntl(md->present_fence_fd, F_GETFD) == FD_CLOEXEC, "signal teardown preserves device handle");
+   printf("{\"test\":\"present_fence_ownership\",\"ok\":true}\n");
+   return 0;
+}
+
 static int
 run(void)
 {
@@ -97,6 +146,7 @@ run(void)
    LOAD(CreateDescriptorUpdateTemplateKHR); LOAD(DestroyDescriptorUpdateTemplateKHR); LOAD(UpdateDescriptorSetWithTemplateKHR);
    LOAD(CreatePipelineLayout); LOAD(DestroyPipelineLayout); LOAD(DestroyDevice);
    struct mali_device *md = mali_device_from_handle(dev);
+   if (test_present_fence_ownership(md)) return 1;
    const unsigned arch = mali_device_pdev(md)->gpu.arch_major;
 
    /* buffer */

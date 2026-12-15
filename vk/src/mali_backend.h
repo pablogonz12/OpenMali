@@ -96,7 +96,7 @@ struct mali_backend_ops {
    void *(*va_cpu)(struct mali_kdev *kdev, uint64_t va, size_t size);
 
    /* One submission whose command stream is only FLUSH_CACHE2(+wait) and a signal of a fresh fence.
-    * *fence_fd gets a sync_file that signals when it retires. Serialised by the backend. */
+    * On success the caller owns *fence_fd, a sync_file that signals on retirement. Serialised by the backend. */
    int (*submit_signal)(struct mali_kdev *kdev, int *fence_fd);
    /* Optional (NULL = unsupported). Make everything submitted to the queue AFTER this call run only once the foreign
     * sync_file has signalled, without blocking the caller: the kernel waits for the fence (KCPU FENCE_WAIT) and then
