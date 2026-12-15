@@ -145,6 +145,8 @@ jobs:
         run: bash vk/tests/check-d24s8-lavapipe.sh
       - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)
         run: bash vk/tests/check-color-partial-lavapipe.sh
+      - name: Raw BC block readback reference (lavapipe software, no device)
+        run: bash vk/tests/check-bc-raw-lavapipe.sh
 
       - name: Benchmark presentation path evidence (synthetic app, no device)
         run: python3 tools/bench/test_suite_presentation.py
@@ -206,7 +208,7 @@ jobs:
             third_party/build-vk
           key: ${{ steps.mesa-cache.outputs.cache-primary-key }}
 
-      - name: BC CPU reference and shader compilation (no GPU)
+      - name: BC CPU reference, shader compilation and direct uploads (software Vulkan)
         if: github.event_name == 'pull_request'
         shell: bash
         env:
@@ -254,6 +256,15 @@ jobs:
             END { exit !(total == 1 && good == 1 && fixture == 1 && gpu == 0) }
           ' "$area/result.log"
 
+          # Execute the embedded decoder SPIR-V on lavapipe with the direct source bindings.
+          lvp=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#lvp[@]}" = 1
+          test -s "${lvp[0]}"
+          VK_DRIVER_FILES="${lvp[0]}" VK_ICD_FILENAMES="${lvp[0]}" \
+            timeout -k 5 120 "$start/vk/out/native/t_bc" --direct-gpu 2>&1 | tee "$area/direct.log"
+          grep -Fq 'GPU: llvmpipe' "$area/direct.log"
+          grep -Fqx 't_bc: DIRECT_UPLOAD_PASS formats=16 arrays=16 volumes=16' "$area/direct.log"
+
       - name: Depth-LOAD framebuffer layout against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_fbd_genxml.sh
 
@@ -277,6 +288,283 @@ jobs:
 
       - name: v13 mutable-format clear and draw conversion against Mesa genxml (no GPU)
         run: timeout 60 vk/tests/build-t_vfmt_genxml.sh
+
+      - name: Require 16 Zink BC uploads and subupdates per fake architecture
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/x8-bc-copy-integration'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code 2276417598b4b2373c6ef767549c5d2b4a10b019 HEAD -- vk libkbase
+          git rev-parse HEAD HEAD^{tree} HEAD:vk
+          sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev libgles2 libegl-mesa0 libgl1-mesa-dri
+          dpkg-query -W libegl-mesa0 libgl1-mesa-dri
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          sha256sum vk/out/native/libvulkan_mali.so
+          for gpu in v10 v11 v13; do
+            echo "Checking Zink BC via $gpu"
+            ZINK_BC=1 MALI_META_DBG=1 bash vk/tests/zink-host.sh "$PWD/vk/out/native" "$gpu" 2>&1 | tee "$RUNNER_TEMP/zink-$gpu.log"
+            grep -qx 'BC uploads and draws passed: 16' "$RUNNER_TEMP/zink-$gpu.log"
+          done
+
+  # Only for the combined driver validation PR. The checkout must contain
+  # the exact driver sources and tests of the recorded integration commit.
+  arm64-validation:
+    if: github.event_name == 'pull_request' && github.head_ref == 'codex/x8-bc-copy-integration'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      MALI_TARGET: arm64-ci
+      MALI_JOBS: '4'
+      MALI_NO_CCACHE: '1'
+      ARM_EVIDENCE: vk/out/arm64-evidence
+      EXPECTED_INTEGRATION: 2276417598b4b2373c6ef767549c5d2b4a10b019
+      LC_ALL: C
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check integrated sources and AArch64 runner
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          git merge-base --is-ancestor "$EXPECTED_INTEGRATION" HEAD
+          git diff --exit-code "$EXPECTED_INTEGRATION" HEAD -- vk libkbase
+          git rev-parse HEAD HEAD^{tree} HEAD:vk
+          mkdir -p "$ARM_EVIDENCE"
+
+      - name: Install native build packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config git bison flex glslang-tools binutils \
+            python3-venv python3-dev libdrm-dev libelf-dev libudev-dev \
+            libzstd-dev libexpat1-dev zlib1g-dev libvulkan-dev \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers
+          cc --version > "$ARM_EVIDENCE/compiler.txt"
+          c++ --version >> "$ARM_EVIDENCE/compiler.txt"
+          ld --version >> "$ARM_EVIDENCE/compiler.txt"
+          dpkg-query -W -f='${binary:Package} ${Version} ${Architecture}\n' \
+            gcc g++ libc6 libstdc++6 libdrm-dev libelf-dev libudev-dev \
+            libzstd-dev libexpat1-dev zlib1g-dev libvulkan-dev \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools spirv-headers \
+            > "$ARM_EVIDENCE/packages.txt"
+
+      # Never restore the x86 Mesa cache. PRs only read; main may save after success.
+      - name: Restore native ARM64 Mesa cache
+        id: mesa-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            third_party/mesa
+            third_party/build-vk
+          key: mesa-${{ env.MESA_COMMIT }}-ubuntu24-${{ runner.arch }}-native-v1
+
+      - name: Python build tools
+        run: |
+          python3 -m venv third_party/venv
+          third_party/venv/bin/pip install --quiet meson==1.12.1 ninja==1.13.2 mako==1.4.3 pyyaml==6.0.3 packaging
+          third_party/venv/bin/pip freeze > "$ARM_EVIDENCE/python-tools.txt"
+
+      - name: Fetch pinned Mesa
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Carrier-only recovery for a stalled upstream fetch. The mirror's
+          # mesa-26.3.0 tag was independently verified against this exact pin.
+          mesa_stage=
+          trap 'if [ -n "$mesa_stage" ]; then rm -rf -- "$mesa_stage"; fi' EXIT
+          for mesa_source in https://gitlab.freedesktop.org/mesa/mesa.git https://github.com/chaotic-cx/mesa-mirror.git; do
+            mesa_stage=$(mktemp -d third_party/.mesa-fetch.XXXXXXXX)
+            echo "Fetching $MESA_TAG from $mesa_source (120-second limit)"
+            if timeout --kill-after=15s 120 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 \
+                clone --depth 1 --branch "$MESA_TAG" "$mesa_source" "$mesa_stage/mesa"; then
+              mesa_actual=$(git -C "$mesa_stage/mesa" rev-parse HEAD)
+              if [ "$mesa_actual" != "$MESA_COMMIT" ]; then
+                echo "Mesa pin mismatch from $mesa_source: expected $MESA_COMMIT, got $mesa_actual" >&2
+                exit 1
+              fi
+              printf '%s\n' "$MESA_COMMIT" > "$mesa_stage/mesa/.openmali-source-pin"
+              rm -rf "$mesa_stage/mesa/.git"
+              if [ -e third_party/mesa ] || [ -L third_party/mesa ]; then
+                echo "Refusing to replace unexpected third_party/mesa" >&2
+                exit 1
+              fi
+              mv -T -- "$mesa_stage/mesa" third_party/mesa
+              printf 'source=%s\ncommit=%s\n' "$mesa_source" "$MESA_COMMIT" > "$ARM_EVIDENCE/mesa-fetch.txt"
+              exit 0
+            fi
+            rm -rf -- "$mesa_stage"
+            mesa_stage=
+          done
+          echo "Unable to fetch pinned Mesa from either source" >&2
+          exit 1
+
+      - name: Verify Mesa cache identity
+        run: |
+          test "$(cat third_party/mesa/.openmali-source-pin)" = "$MESA_COMMIT"
+          cp third_party/mesa/.openmali-source-pin "$ARM_EVIDENCE/mesa-source.txt"
+
+      - name: Build native ARM64 Mesa libraries
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/third_party/venv/bin:$PATH"
+          meson setup third_party/build-vk third_party/mesa \
+            -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers=panfrost \
+            -Dtools= -Dglx=disabled -Dplatforms= -Degl=disabled -Dgbm=disabled \
+            -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dllvm=enabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dpanfrost-rust=false \
+            -Dmesa-clc=enabled -Db_ndebug=false
+          timeout --kill-after=30s 1800 ninja -j 4 -C third_party/build-vk \
+            src/panfrost/vulkan/libvulkan_panfrost.so 2>&1 | tee "$ARM_EVIDENCE/mesa-build.log"
+
+      - name: Build ICD and compare ARM64 diagnostics against main
+        run: |
+          set -euo pipefail
+          exec 9>"$ARM_EVIDENCE/icd-commands.log"
+          BASH_XTRACEFD=9 timeout --kill-after=15s 1200 bash -x vk/build.sh \
+            2>&1 | tee "$ARM_EVIDENCE/icd-build.log"
+          exec 9>&-
+          # Compile an untouched main checkout with the same Mesa and compiler
+          # if diagnostics are present. Only exact, reproduced warnings from
+          # the unchanged draw code can count as pre-existing.
+          if grep -Fq 'warning:' "$ARM_EVIDENCE/icd-build.log"; then
+            base=b501aaa09defddd3889fc3db4ec0fced5ae6e7ab
+            git diff --exit-code "$base" HEAD -- vk/src/mali_cs_emit.c
+            before="$RUNNER_TEMP/main"
+            git worktree add --quiet --detach "$before" "$base"
+            ln -s "$PWD/third_party" "$before/third_party"
+            timeout -k 15 1200 bash "$before/vk/build.sh" 2>&1 | tee "$ARM_EVIDENCE/main-build.log"
+            python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          root = Path(os.environ["ARM_EVIDENCE"])
+          def warnings(name):
+              text = (root / (name + "-build.log")).read_text()
+              text = re.sub(r"\x1b\[[0-9;]*[mK]", "", text)
+              lines = [line.split("/vk/src/")[-1] for line in text.splitlines() if "warning:" in line]
+              for line in lines:
+                  if not re.fullmatch(r"mali_cs_emit\.c:\d+:\d+: warning: 'dwp_prev\.(index_va|ind_va)' may be used uninitialized \[-Wmaybe-uninitialized\]", line):
+                      raise SystemExit("Unexpected compiler warning: " + line)
+              return sorted(lines)
+          before, after = warnings("main"), warnings("icd")
+          if not before or before != after:
+              raise SystemExit(f"Warning mismatch: {before} vs {after}")
+          print("Identical diagnostics on main and integration:", *after, sep="\n")
+          PY
+            # Verify the proposed initialization separately, without changing
+            # the driver under test. Leave the emitter to its assigned owner.
+            copy="$RUNNER_TEMP/initialized"
+            git worktree add --quiet --detach "$copy" "$EXPECTED_INTEGRATION"
+            ln -s "$PWD/third_party" "$copy/third_party"
+            sed -i 's/struct dwp dwp_prev, dwp_cur;/struct dwp dwp_prev = {0}, dwp_cur;/' "$copy/vk/src/mali_cs_emit.c"
+            git -C "$copy" diff -- vk/src/mali_cs_emit.c
+            timeout -k 15 1200 bash "$copy/vk/build.sh" 2>&1 | tee "$ARM_EVIDENCE/initialized.log"
+            if grep -Fq 'warning:' "$ARM_EVIDENCE/initialized.log"; then exit 1; fi
+            echo "::warning::Two draw diagnostics also present on main. Explicit initialization was warning-free in an isolated build. Tests use the unmodified integration."
+          fi
+
+      - name: Check AArch64 ELF and glibc dependencies
+        run: |
+          set -euo pipefail
+          lib=vk/out/arm64-ci/libvulkan_mali.so
+          readelf -hW "$lib" | tee "$ARM_EVIDENCE/elf-header.txt"
+          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$ARM_EVIDENCE/elf-header.txt"
+          grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$ARM_EVIDENCE/elf-header.txt"
+          readelf -dW "$lib" | tee "$ARM_EVIDENCE/elf-dynamic.txt"
+          grep -Fq 'Shared library: [libc.so.6]' "$ARM_EVIDENCE/elf-dynamic.txt"
+          readelf -VW "$lib" > "$ARM_EVIDENCE/elf-versions.txt"
+
+      - name: ARM64 descriptor, BC and meta units
+        run: |
+          set -euo pipefail
+          # Like the #605 build, leave out Mesa's two x86-only archives.
+          # Use disposable copies of the helpers. Preserve all sources and
+          # ensure no stale object can hide a failed parallel compile.
+          for test in t_desc t_meta t_bc; do
+            helper=$(mktemp "vk/tests/arm-$test.XXXXXXXX")
+            sed -e 's@ src/util/libmesa_util_clflush.a src/util/libmesa_util_clflushopt.a @ @' \
+              "vk/tests/build-$test.sh" > "$helper"
+            ! grep -Fq 'libmesa_util_clflush' "$helper" || exit 1
+            test ! -e vk/out/native
+            if [ "$test" = t_bc ]; then
+              # First run the untouched upstream golden check on both builds.
+              # A host-specific BC7 hash must also occur on unmodified main.
+              base=b501aaa09defddd3889fc3db4ec0fced5ae6e7ab
+              before="$RUNNER_TEMP/main"
+              if [ ! -e "$before" ]; then
+                git worktree add --quiet --detach "$before" "$base"
+                ln -s "$PWD/third_party" "$before/third_party"
+              fi
+              test "$(git -C "$before" rev-parse HEAD)" = "$base"
+              git diff --exit-code "$base" HEAD -- vk/shader/golden_bc.h vk/src/mali_bc_spv.h vk/tests/t_bc_vec.h
+              test ! -e "$before/vk/out/native"
+              cp "$helper" "$before/$helper"
+              for variant in main candidate; do
+                root=$PWD
+                checks=5604
+                if [ "$variant" = main ]; then root=$before; checks=4918; fi
+                raw="$ARM_EVIDENCE/$variant-raw.log"
+                status=0
+                timeout -k 15 600 bash "$root/$helper" --no-gpu > "$raw" 2>&1 || status=$?
+                cat "$raw"
+                test -x "$root/vk/out/native/t_bc"
+                if [ "$status" = 0 ]; then
+                  grep -Fqx "t_bc: $checks checks, 0 failures (GPU shader execution NOT run)" "$raw"
+                else
+                  test "$status" = 1
+                  grep -Fqx "t_bc: $checks checks, 2 failures (GPU shader execution NOT run)" "$raw"
+                  for arch in v11 v13; do
+                    grep -Fq ": $arch bc7 differs from golden (bin 14976/14976 regs 32/32 tls 1504/1504)" "$raw"
+                  done
+                fi
+                echo "$status" > "$ARM_EVIDENCE/$variant-status"
+                # Generate in scratch only. These contain both v11/v13 shader
+                # fingerprints and the packed CPU reference vectors.
+                timeout -k 5 120 "$root/vk/out/native/t_bc" --no-gpu --gen-golden "$ARM_EVIDENCE/$variant.h"
+                test -s "$ARM_EVIDENCE/$variant.h"
+                sha256sum "$ARM_EVIDENCE/$variant.h"
+              done
+              cmp "$ARM_EVIDENCE/main-status" "$ARM_EVIDENCE/candidate-status"
+              cmp "$ARM_EVIDENCE/main.h" "$ARM_EVIDENCE/candidate.h"
+              if [ "$(cat "$ARM_EVIDENCE/main-status")" = 1 ]; then
+                echo "::warning::The stock v11 and v13 BC7 hashes differ on native ARM64 for both builds. Same-run main and candidate shader statistics and pixel vectors match exactly."
+                head -n 25 "$ARM_EVIDENCE/main.h"
+              fi
+              git -C "$before" diff --exit-code -- vk libkbase
+            else
+              timeout -k 15 600 bash "$helper" 2>&1 | tee "$ARM_EVIDENCE/$test.log"
+            fi
+            readelf -hW "vk/out/native/$test" > "$ARM_EVIDENCE/$test.elf"
+            grep -Eq 'Machine: +AArch64$' "$ARM_EVIDENCE/$test.elf"
+            mv vk/out/native "vk/out/unit-$test"
+            rm "$helper"
+          done
+
+      - name: ARM64 resource tests and 20 meta loops per architecture
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          out=vk/out/arm64-ci
+          sha256sum "$out"/{libvulkan_mali.so,t_resources,t_vk_meta}
+          export MALI_BACKEND=fake
+          for gpu in v10 v11 v13; do
+            echo "Testing $gpu"
+            export MALI_FAKE_GPU=$gpu
+            timeout -k 5 120 "$out/t_resources"
+            timeout -k 5 120 "$out/t_vk_meta" --direct "$out/libvulkan_mali.so" --loop 20
+          done
+          git diff --exit-code "$EXPECTED_INTEGRATION" -- vk libkbase
 
   # Job C: refresh docs/progress.svg on main. The only job with write access; never runs on pull requests.
   progress:

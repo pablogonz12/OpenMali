@@ -196,14 +196,19 @@ lvl(uint32_t v, uint32_t l)
 static uint32_t
 zcount(const struct mali_image *img, VkImageSubresourceLayers sub, VkExtent3D e)
 {
-   return img->lay.d.type == VK_IMAGE_TYPE_3D ? e.depth : sub.layerCount;
+   if (img->lay.d.type == VK_IMAGE_TYPE_3D) return e.depth;
+   if (sub.layerCount == VK_REMAINING_ARRAY_LAYERS)
+      return sub.baseArrayLayer < img->lay.d.layers ? img->lay.d.layers - sub.baseArrayLayer : 0;
+   return sub.layerCount;
 }
 
-/* ---- BC decode (R4-M7): after a write to the compressed region, decode the touched blocks into the shadow ---- */
+/* Decode the touched blocks from the retained image or the transfer source. */
 static int
-bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e)
+bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e,
+          const struct mali_bc_source *src)
 {
-   struct mali_bc_list bl = { 0 };
+   if (!img->bc_lay.shadow.size) return 0;   /* raw block views read the copy directly */
+   struct mali_bc_job job;
    const bool is3d = img->lay.d.type == VK_IMAGE_TYPE_3D;
    int r;
    if (!img->va)
@@ -216,16 +221,20 @@ bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubreso
    e4.height = ((uint32_t)(o.y - o4.y) + e.height + 3) & ~3u;
    if ((uint32_t)o4.x + e4.width > lv.width) e4.width = lv.width - (uint32_t)o4.x;
    if ((uint32_t)o4.y + e4.height > lv.height) e4.height = lv.height - (uint32_t)o4.y;
-   if (is3d) {
-      r = mali_bc_plan_decode(&bl, &img->bc_lay, img->va, sub.mipLevel, 0, 1, o4, e4);
-   } else {
+   const uint32_t first = is3d ? 0 : sub.baseArrayLayer;
+   const uint32_t count = is3d ? 1 : zcount(img, sub, e);
+   if (!is3d) {
       o4.z = 0;
       e4.depth = 1;
-      r = mali_bc_plan_decode(&bl, &img->bc_lay, img->va, sub.mipLevel, sub.baseArrayLayer, sub.layerCount, o4, e4);
    }
-   for (unsigned i = 0; !r && i < bl.n; i++)
-      r = mali_meta_list_add_bc(l, &bl.j[i]);
-   mali_bc_list_free(&bl);
+   if (src)
+      r = mali_bc_plan_upload(&job, &img->bc_lay, img->va, sub.mipLevel, first, count, o4, e4, src);
+   else
+      r = mali_bc_plan_decode_one(&job, &img->bc_lay, img->va, sub.mipLevel, first, count, o4, e4);
+   if (r) return r;
+   r = mali_meta_list_add_bc(l, &job);
+   if (!r && mali_bc_next_shadow(&job, &img->bc_lay))
+      r = mali_meta_list_add_bc(l, &job);
    return r;
 }
 
@@ -235,7 +244,8 @@ mali_CmdCopyBuffer2(VkCommandBuffer h, const VkCopyBufferInfo2 *ci)
 {
    CMD(h);
    struct vk_buffer *src = vk_buffer_from_handle(ci->srcBuffer), *dst = vk_buffer_from_handle(ci->dstBuffer);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_buf(cmd, dst);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -254,7 +264,8 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
    CMD(h);
    struct mali_image *si = mali_image_from_handle(ci->srcImage), *di = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(di->crc_state, CRC_DEAD_COPY);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, di);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -277,14 +288,17 @@ mali_CmdCopyImage2(VkCommandBuffer h, const VkCopyImageInfo2 *ci)
          /* The extent is in source texels; a compressed <-> uncompressed copy moves one block per texel (equal block size), so the
           * destination extent in its own texels is the block count times its block size. */
          uint32_t ez = zcount(si, ss, g->extent), ex = (g->extent.width + sp->bw - 1) / sp->bw, ey = (g->extent.height + sp->bh - 1) / sp->bh;
-         r = mali_meta_plan_copy(&l, &d, &s, sp->bs, ex, ey, ez);
+         const bool direct = di->bc && di->bc_lay.direct_upload;
+         if (!direct)
+            r = mali_meta_plan_copy(&l, &d, &s, sp->bs, ex, ey, ez);
          if (!r && di->bc) {
             VkExtent3D de = g->extent;
             if (sp->bw != dp->bw || sp->bh != dp->bh) {
                de.width = ex * dp->bw;
                de.height = ey * dp->bh;
             }
-            r = bc_decode(&l, di, ds, g->dstOffset, de);
+            const struct mali_bc_source src = { s.va, s.size, s.off, s.row, s.slice };
+            r = bc_decode(&l, di, ds, g->dstOffset, de, direct ? &src : NULL);
          }
       }
    }
@@ -298,7 +312,8 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
    struct vk_buffer *buf = vk_buffer_from_handle(ci->srcBuffer);
    struct mali_image *img = mali_image_from_handle(ci->dstImage);
    mali_crc_kill(img->crc_state, CRC_DEAD_COPY);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_img(cmd, img);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {
@@ -313,11 +328,18 @@ mali_CmdCopyBufferToImage2(VkCommandBuffer h, const VkCopyBufferToImageInfo2 *ci
       uint32_t rl = g->bufferRowLength ? g->bufferRowLength : g->imageExtent.width;
       uint32_t ih = g->bufferImageHeight ? g->bufferImageHeight : g->imageExtent.height;
       buf_surf(&s, buf, g->bufferOffset);
-      s.row = (rl + p->bw - 1) / p->bw * p->bs;
-      s.slice = (ih + p->bh - 1) / p->bh * s.row;
-      r = mali_meta_plan_copy(&l, &d, &s, p->bs, ex, ey, zcount(img, g->imageSubresource, g->imageExtent));
-      if (!r && img->bc)
-         r = bc_decode(&l, img, g->imageSubresource, g->imageOffset, g->imageExtent);
+      if (img->bc && img->bc_lay.direct_upload) {
+         const uint64_t row = ((uint64_t)rl + p->bw - 1) / p->bw * p->bs;
+         const uint64_t slice = ((uint64_t)ih + p->bh - 1) / p->bh * row;
+         const struct mali_bc_source src = { s.va, s.size, s.off, row, slice };
+         r = bc_decode(&l, img, g->imageSubresource, g->imageOffset, g->imageExtent, &src);
+      } else {
+         s.row = (rl + p->bw - 1) / p->bw * p->bs;
+         s.slice = (ih + p->bh - 1) / p->bh * s.row;
+         r = mali_meta_plan_copy(&l, &d, &s, p->bs, ex, ey, zcount(img, g->imageSubresource, g->imageExtent));
+         if (!r && img->bc)
+            r = bc_decode(&l, img, g->imageSubresource, g->imageOffset, g->imageExtent, NULL);
+      }
    }
    emit(cmd, &l, r, "CmdCopyBufferToImage2");
 }
@@ -328,7 +350,8 @@ mali_CmdCopyImageToBuffer2(VkCommandBuffer h, const VkCopyImageToBufferInfo2 *ci
    CMD(h);
    struct mali_image *img = mali_image_from_handle(ci->srcImage);
    struct vk_buffer *buf = vk_buffer_from_handle(ci->dstBuffer);
-   struct mali_meta_list l = { 0 };
+   struct mali_meta_job jobs[MALI_META_COPY_JOBS];
+   struct mali_meta_list l = mali_meta_copy_list(jobs, ci->regionCount);
    int r = 0;
    mark_dst_buf(cmd, buf);
    for (uint32_t i = 0; i < ci->regionCount && !r; i++) {

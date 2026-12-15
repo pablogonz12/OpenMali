@@ -327,7 +327,7 @@ mali_image_format_properties(unsigned arch, VkFormat format, VkImageType type, V
    out->maxMipLevels = log2_floor(maxdim) + 1;
    out->maxArrayLayers = type == VK_IMAGE_TYPE_3D ? 1 : MALI_MAX_LAYERS;
    out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-   out->maxResourceSize = 1ull << 31;
+   out->maxResourceSize = MALI_MAX_RESOURCE_SIZE;
 
    if (f.ycbcr) {
       out->maxMipLevels = 1;

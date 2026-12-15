@@ -256,7 +256,6 @@ mali_create_descriptor_pool(struct vk_device *dev, unsigned arch, const VkDescri
 static void
 dset_free(struct vk_device *dev, struct mali_dset *s)
 {
-   vk_free(&dev->alloc, s->dyn);
    vk_descriptor_set_layout_unref(dev, &s->layout->vk);
    vk_object_free(dev, NULL, s);
 }
@@ -321,15 +320,16 @@ alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struc
    }
    uint32_t end = *link ? (*link)->off : p->cap;
    if (end < at || end - at < bytes) return VK_ERROR_OUT_OF_POOL_MEMORY;
-   struct mali_dset *s = vk_object_zalloc(dev, NULL, sizeof *s, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   /* Dynamic buffer addresses and ranges live exactly as long as their set.
+    * Keep them in its zeroed host allocation, outside the GPU descriptor pool. */
+   _Static_assert(_Alignof(struct mali_dset) >= _Alignof(struct mali_dyn_buf), "dynamic buffer alignment");
+   size_t ndyn = l->dyn_count;
+   if (ndyn > (SIZE_MAX - sizeof(struct mali_dset)) / sizeof(struct mali_dyn_buf))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   size_t size = sizeof(struct mali_dset) + ndyn * sizeof(struct mali_dyn_buf);
+   struct mali_dset *s = vk_object_zalloc(dev, NULL, size, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (l->dyn_count) {
-      s->dyn = vk_zalloc(&dev->alloc, l->dyn_count * sizeof *s->dyn, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!s->dyn) {
-         vk_object_free(dev, NULL, s);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-   }
+   if (ndyn) s->dyn = (struct mali_dyn_buf *)(s + 1);
    s->layout = (struct mali_dsl *)vk_descriptor_set_layout_ref(&l->vk);
    s->pool = p;
    s->off = at;
