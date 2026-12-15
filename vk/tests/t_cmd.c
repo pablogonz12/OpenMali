@@ -8,6 +8,7 @@
  *   t_cmdNN --extra          additional checks (clear-only frame, ClearAttachments, unsupported-feature errors, descriptor set, v-offset)
  * Env: KB_FAKE_DUMP / KB_FAKE_ARCH (libkbase backend_fake.c). */
 #include <errno.h>
+#include <limits.h>
 #include <sys/ioctl.h>
 #include <math.h>
 #include <stdint.h>
@@ -56,6 +57,26 @@ static int g_fail;
          printf("\"}\n");                                                                                                      \
       }                                                                                                                        \
    } while (0)
+
+/* Count CS growth and inject realloc failure only on the test thread. */
+static _Thread_local bool count_realloc, fail_realloc;
+static _Thread_local unsigned realloc_calls;
+static _Thread_local bool fail_populated_realloc;
+static _Thread_local unsigned populated_realloc_failures;
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size)
+{
+   if (count_realloc)
+      realloc_calls++;
+   if (fail_realloc)
+      return NULL;
+   if (fail_populated_realloc && ptr) {
+      populated_realloc_failures++;
+      return NULL;
+   }
+   return __real_realloc(ptr, size);
+}
 
 /* Interpret only the memory operations in a compute CS: the fake backend does
  * not execute GPU instructions. VAs are synthetic and all accesses checked. */
@@ -975,6 +996,92 @@ test_gate_cpu_read(VkCommandPool pool, VkBuffer vb)
    printf("{\"test\":\"gate_cpu_read\",\"pass\":%s}\n", g_fail ? "false" : "true");
 }
 
+/* Exercise the real setters and snapshots without submitting the mock descriptor
+ * handles. The next record must also stand alone after a skipped indirect draw. */
+static void
+test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
+{
+   DFN(CmdBindVertexBuffers);
+   DFN(CmdBindDescriptorSets);
+   DFN(CmdDraw);
+   DFN(EndCommandBuffer);
+   VkCommandBuffer cb;
+   struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(new_cmd(pool, &cb));
+   record_scene(cb, &k_scenes[0], vb);
+   VkRenderingAttachmentInfo ca;
+   VkRenderingInfo ri = rendering_info(&ca, true);
+   mali_CmdBeginRendering(cb, &ri);
+   struct mali_dsl layout = {.dyn_count = 1};
+   struct mali_dyn_buf dyn = {.va = 0x20000, .size = 128};
+   struct mali_dset a = {.va = 0x10000, .bytes = 32, .arch = ARCH};
+   struct mali_dset b = {.va = 0x11000, .bytes = 64, .arch = ARCH, .layout = &layout, .dyn = &dyn};
+   a.base.type = b.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
+   VkDescriptorSet set = mali_dset_to_handle(&a);
+   CmdDraw(cb, 3, 1, 0, 0);
+   CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0, 1, &set, 0, NULL);
+   CmdDraw(cb, 3, 1, 0, 0);
+   VkDeviceSize off = 4;
+   CmdBindVertexBuffers(cb, 0, 1, &vb, &off);
+   CmdDraw(cb, 3, 1, 0, 0);
+   set = mali_dset_to_handle(&b);
+   for (unsigned i = 0; i < 3; i++) {
+      uint32_t offset = i ? 16 : 0;
+      CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0, 1, &set, 1, &offset);
+      CmdDraw(cb, 3, 1, 0, 0);
+   }
+   off = 8;
+   CmdBindVertexBuffers(cb, 0, 1, &vb, &off);
+   CmdDraw(cb, 3, 1, 0, 0);
+   mali_CmdEndRendering(cb);
+   CHECK(EndCommandBuffer(cb) == VK_SUCCESS && cmd->nframes == 2 && cmd->frames[1].ndraws == 7, "binding frames");
+   if (cmd->nframes != 2 || cmd->frames[1].ndraws != 7)
+      return;
+   const struct mali_rec *r = cmd->frames[1].draws;
+   CHECK(!r[0].dyn && !r[1].dyn && !r[2].dyn, "no empty dynamic blocks");
+   CHECK(r[0].vb == r[1].vb && r[0].sets != r[1].sets, "sets only");
+   CHECK(r[1].vb != r[2].vb && r[1].sets == r[2].sets, "vertex only");
+   CHECK(r[2].vb == r[3].vb && r[2].sets != r[3].sets && r[3].dyn, "dynamic count");
+   CHECK(r[3].sets == r[4].sets && r[3].dyn != r[4].dyn && r[4].dyn == r[5].dyn, "dynamic offsets");
+   CHECK(r[5].vb != r[6].vb && r[5].sets == r[6].sets && r[5].dyn == r[6].dyn, "retain dynamic data");
+   struct mali_draw x = {0};
+   for (unsigned i = 0; i < 7; i++) {
+      mali_draw_expand(&x, &r[i]);
+      CHECK(x.vb_va[0] == F.vb.gpu_va + (i < 2 ? 0 : i < 6 ? 4 : 8), "expanded vertex %u", i);
+      CHECK(x.nsets == (i != 0) && x.ndyn == (i >= 3), "expanded counts %u", i);
+      if (i)
+         CHECK(x.set_va[0] == (i < 3 ? a.va : b.va) && x.set_bytes[0] == (i < 3 ? a.bytes : b.bytes), "expanded set %u", i);
+      if (i >= 3) {
+         struct mali_hw_desc expected;
+         mali_dyn_buf_pack(ARCH, &expected, &dyn, i == 3 ? 0 : 16);
+         CHECK(!memcmp(x.dyn_desc[0], expected.w, sizeof expected.w), "expanded dyn %u", i);
+      }
+   }
+   /* A count buffer can make an entire indirect record disappear before
+    * its first command. Both the initial state and later changes must survive. */
+   const uint32_t zero = 0, args[] = {3, 1, 0, 0};
+   struct mali_rec records[7];
+   memcpy(records, r, sizeof records);
+   for (unsigned i = 0; i < 6; i++) {
+      records[i].ind = (const uint8_t *)args;
+      records[i].ind_stride = sizeof args;
+      records[i].ind_n = 1;
+      records[i].ind_count = &zero;
+   }
+   struct mali_frame expanded = {.draws = records, .ndraws = 7};
+   int rc = mali_cmd_expand_indirect(&expanded);
+   CHECK(!rc && expanded.ndraws == 1, "expand skipped counts");
+   if (rc)
+      return;
+   if (expanded.ndraws == 1) {
+      CHECK(expanded.draws[0].dirty == MALI_D_ALL, "carry skipped draw state");
+      struct mali_draw replay = {0};
+      mali_draw_expand(&replay, &expanded.draws[0]);
+      CHECK(replay.vb_va[0] == x.vb_va[0] && replay.set_va[0] == x.set_va[0] &&
+            replay.ndyn == 1 && !memcmp(replay.dyn_desc[0], x.dyn_desc[0], sizeof x.dyn_desc[0]), "binding carry");
+   }
+   free(expanded.draws);
+}
+
 /* scene with an op (SYNC_SET32 availability, the EndQuery op) recorded inside the render pass: it must retire after the pass frame */
 static void record_scene_ops(VkCommandBuffer cb, const struct scene *sc, VkBuffer vbuf)
 {
@@ -1059,6 +1166,243 @@ static struct mali_hw make_hw(void)
                               .heap_chunk_size = F.heap.chunk_size, .geo_cpu = F.geo.cpu, .geo_va = F.geo.gpu_va,
                               .sync_va = F.sync.gpu_va};
    return hw;
+}
+
+static struct {
+   const uint64_t *words[2];
+   unsigned counts[2], submits, drains;
+   uint32_t args[4];
+} drain_spy;
+
+static int
+spy_submit_drain_batch(void *u, const uint64_t *words, unsigned count, unsigned frames)
+{
+   (void)u;
+   unsigned index = drain_spy.submits++;
+   CHECK(index < 2 && drain_spy.drains == index, "prefix must submit before drain and suffix after it");
+   CHECK(frames == 1, "drain batch %u frame count=%u", index, frames);
+   if (index < 2)
+      CHECK(count == drain_spy.counts[index] && !memcmp(words, drain_spy.words[index], count * sizeof *words),
+            "drain batch %u differs from expected frame, words=%u expected=%u", index, count, drain_spy.counts[index]);
+   return 0;
+}
+
+static void
+spy_drain_batch(void *u)
+{
+   (void)u;
+   CHECK(drain_spy.submits == 1 && drain_spy.drains == 0, "drain must follow exactly one prefix submit");
+   drain_spy.drains++;
+   /* The producer's arguments become visible at retirement. Before drain
+    * they specify an empty draw, which would change the suffix words. */
+   drain_spy.args[0] = 6;
+   drain_spy.args[1] = 1;
+}
+
+static void
+test_submit_drain(const struct mali_frame *prefix, const struct mali_frame *invalid)
+{
+   struct mali_hw hw = make_hw();
+   const struct kb_arena saved = F.ar;
+   struct mali_frame batch[] = {*prefix, *prefix, *invalid};
+   struct mali_rec direct = prefix->draws[0];
+   direct.count = 6;
+   direct.instance_count = 1;
+   batch[1].draws = &direct;
+
+   uint64_t *expected[2] = {0};
+   memset(&drain_spy, 0, sizeof drain_spy);
+   hw_job_begin(&F);
+   int rc = mali_frame_build(&hw, &batch[0], &expected[0], &drain_spy.counts[0]);
+   if (!rc)
+      rc = mali_frame_build(&hw, &batch[1], &expected[1], &drain_spy.counts[1]);
+   CHECK(!rc && drain_spy.counts[0] && drain_spy.counts[1], "drain reference builds rc=%d", rc);
+   if (rc || !drain_spy.counts[0] || !drain_spy.counts[1])
+      goto out;
+   drain_spy.words[0] = expected[0];
+   drain_spy.words[1] = expected[1];
+
+   struct mali_rec indirect = prefix->draws[0];
+   indirect.ind = (const uint8_t *)drain_spy.args;
+   indirect.ind_n = 1;
+   indirect.ind_stride = sizeof drain_spy.args;
+   batch[1].draws = &indirect;
+   mali_frame_note_rec(&batch[1], &indirect);
+   CHECK(batch[1].any_ind_cpu, "drain test must use CPU indirect expansion");
+
+   struct mali_hw spy = hw;
+   spy.submit_multi = spy_submit_drain_batch;
+   spy.drain = spy_drain_batch;
+   mali_cmd_set_hw(&spy);
+   for (unsigned late_error = 0; late_error < 2; late_error++) {
+      F.ar = saved;
+      memset(drain_spy.args, 0, sizeof drain_spy.args);
+      drain_spy.submits = drain_spy.drains = 0;
+      struct mali_cmd_buffer cmd = {.frames = batch, .nframes = 2 + late_error};
+      VkResult result = mali_cmd_submit(&cmd.vk);
+      VkResult want = late_error ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
+      CHECK(result == want && drain_spy.submits == 2 - late_error && drain_spy.drains == 1,
+            "drain batch late_error=%u result=%d submits=%u drains=%u",
+            late_error, result, drain_spy.submits, drain_spy.drains);
+   }
+   mali_cmd_set_hw(&hw);
+out:
+   F.ar = saved;
+   free(expected[0]);
+   free(expected[1]);
+}
+
+static void
+test_frame_append(void)
+{
+   enum { frames = 16 };
+   struct mali_hw hw = make_hw();
+   struct mali_frame f = {.width = W, .height = H, .area = {0, 0, W, H}, .has_colour = true, .samples = 1};
+   f.colour.va = F.rt.gpu_va;
+   f.colour.row_stride = W * 4;
+   struct mali_draw d = {.gfx = {.vs = &g_vs, .fs = &g_fs, .prim = 8, .samples = 1},
+                         .count = 3, .instance_count = 1};
+   int rc = mali_frame_add_draw(&f, &d);
+   CHECK(!rc, "append test draw setup");
+   if (rc)
+      return;
+
+   /* Use identical descriptor addresses so even MOVEs of equal values in
+    * successive frames must be present in each frame's byte comparison. */
+   const struct kb_arena saved = F.ar;
+   uint64_t *ref[frames] = {0};
+   unsigned count[frames] = {0};
+   struct mali_cs_buffer buf = {0};
+   realloc_calls = 0;
+   count_realloc = true;
+   for (unsigned i = 0; i < frames; i++) {
+      F.ar = saved;
+      hw_job_begin(&F);
+      rc = mali_frame_build(&hw, &f, &ref[i], &count[i]);
+      CHECK(!rc && count[i], "standalone frame %u rc=%d", i, rc);
+      if (rc || !count[i])
+         goto out;
+   }
+   unsigned standalone_calls = realloc_calls;
+   realloc_calls = 0;
+   for (unsigned pass = 0; pass < 2; pass++) {
+      unsigned offset = 0;
+      buf.count = 0;
+      for (unsigned i = 0; i < frames; i++) {
+         F.ar = saved;
+         hw_job_begin(&F);
+         rc = mali_frame_append(&hw, &f, &buf);
+         CHECK(!rc && buf.count == offset + count[i], "append frame %u rc=%d", i, rc);
+         if (rc || buf.count != offset + count[i])
+            goto out;
+         CHECK(!memcmp(buf.words + offset, ref[i], count[i] * sizeof *buf.words),
+               "frame %u bytes differ from standalone build", i);
+         offset += count[i];
+      }
+      if (!pass) {
+         CHECK(realloc_calls > 0 && realloc_calls < standalone_calls, "append should reduce CS realloc calls");
+         printf("{\"test\":\"frame_append\",\"arch\":%d,\"standalone_growth\":%u,\"append_growth\":%u}\n",
+                ARCH, standalone_calls, realloc_calls);
+         realloc_calls = 0;
+      } else {
+         CHECK(!realloc_calls, "rewound stream should reuse all storage");
+      }
+   }
+
+   /* Fill the available capacity with committed words to force growth on
+    * the next frame's first instruction. */
+   uint64_t *words = buf.words;
+   unsigned capacity = buf.capacity;
+   for (unsigned i = buf.count; i < capacity; i++)
+      words[i] = i;
+   buf.count = capacity;
+   F.ar = saved;
+   hw_job_begin(&F);
+   fail_realloc = true;
+   rc = mali_frame_append(&hw, &f, &buf);
+   fail_realloc = false;
+   CHECK(rc == MALI_FRAME_APPEND_HOST_OOM && buf.words == words && buf.count == capacity &&
+         buf.capacity == capacity && realloc_calls == 1, "failed realloc must preserve buffer and stop emission");
+
+   uint64_t *standalone = NULL;
+   unsigned standalone_count = 0;
+   F.ar = saved;
+   hw_job_begin(&F);
+   fail_realloc = true;
+   rc = mali_frame_build(&hw, &f, &standalone, &standalone_count);
+   fail_realloc = false;
+   CHECK(rc == -ENOMEM && !standalone && !standalone_count, "standalone host allocation failure must return -ENOMEM");
+   free(standalone);
+
+   /* Invalid CPU indices fail after the frame head has emitted and grown
+    * the buffer. The prefix must survive even if realloc moved it. */
+   struct mali_frame invalid = f;
+   struct mali_rec bad_draw = f.draws[0];
+   struct mali_bpipe bad_pipe = *bad_draw.pipe;
+   bad_pipe.gfx.poly_mode = 1;
+   bad_draw.pipe = &bad_pipe;
+   bad_draw.indexed = true;
+   bad_draw.index_size = 4;
+   bad_draw.index_va = 4096;
+   invalid.draws = &bad_draw;
+   F.ar = saved;
+   hw_job_begin(&F);
+   rc = mali_frame_append(&hw, &invalid, &buf);
+   CHECK(rc == -EINVAL && buf.count == capacity && buf.capacity > capacity,
+         "late build failure must retain grown allocation without committing words rc=%d", rc);
+   unsigned offset = 0;
+   for (unsigned i = 0; i < frames; i++) {
+      CHECK(!memcmp(buf.words + offset, ref[i], count[i] * sizeof *buf.words), "failed append corrupted frame %u", i);
+      offset += count[i];
+   }
+   for (unsigned i = offset; i < capacity; i++)
+      CHECK(buf.words[i] == i, "failed append corrupted prefix word %u", i);
+
+   struct mali_cs_buffer oversized = buf;
+   unsigned limit = UINT_MAX / sizeof *buf.words;
+   oversized.count = oversized.capacity = limit;
+   F.ar = saved;
+   hw_job_begin(&F);
+   realloc_calls = 0;
+   CHECK(mali_frame_append(&hw, &f, &oversized) == -EOVERFLOW &&
+         oversized.words == buf.words && oversized.count == limit &&
+         oversized.capacity == limit && !realloc_calls, "overflow must preserve buffer without allocating");
+
+   struct mali_frame batch[] = {f, invalid};
+   struct mali_cmd_buffer cmd = {.frames = batch, .nframes = 2};
+   F.ar = saved;
+   unsigned submitted = F.nsubmit;
+   VkResult result = mali_cmd_submit(&cmd.vk);
+   CHECK(result == VK_ERROR_FEATURE_NOT_PRESENT && F.nsubmit == submitted,
+         "failed frame must discard pending batch, result=%d", result);
+
+   struct mali_frame growth_batch[frames];
+   for (unsigned i = 0; i < frames; i++)
+      growth_batch[i] = f;
+   cmd.frames = growth_batch;
+   cmd.nframes = frames;
+   F.ar = saved;
+   populated_realloc_failures = 0;
+   fail_populated_realloc = true;
+   result = mali_cmd_submit(&cmd.vk);
+   fail_populated_realloc = false;
+   CHECK(populated_realloc_failures == 1 && result == VK_ERROR_OUT_OF_HOST_MEMORY &&
+         F.nsubmit == submitted, "populated CS growth failure must report host OOM without submission, result=%d", result);
+
+   F.ar = saved;
+   F.ar.bo.size = 0;
+   result = mali_cmd_submit(&cmd.vk);
+   CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY && F.nsubmit == submitted,
+         "descriptor arena failure must report device OOM without submission, result=%d", result);
+   F.ar = saved;
+   test_submit_drain(&f, &invalid);
+out:
+   count_realloc = false;
+   F.ar = saved;
+   free(buf.words);
+   for (unsigned i = 0; i < frames; i++)
+      free(ref[i]);
+   mali_frame_finish(&f);
 }
 
 static void
@@ -2116,6 +2460,7 @@ int main(int argc, char **argv)
       printf("{\"test\":\"t_cmd%d\",\"m13\":true,\"pass\":%s}\n", ARCH, g_fail ? "false" : "true");
    }
    if (extra) {
+      test_bind_snapshots(pool, vbh);
       /* M15: vkCmdFillBuffer / vkCmdUpdateBuffer write their destination on the GPU, so the submission must mark
        * the BO written: the device->CPU fence wait CSYNCs only marked BOs and the app maps stale bytes otherwise. */
       {
@@ -2356,8 +2701,10 @@ int main(int argc, char **argv)
       mali_meta_set_dev(NULL);
       printf("{\"test\":\"t_cmd%d\",\"loadstore\":true,\"pass\":%s}\n", ARCH, g_fail ? "false" : "true");
    }
-   if (extra)
+   if (extra) {
       test_null_index_poly();
+      test_frame_append();
+   }
    DestroyCommandPool(dev, pool, NULL);
    kb_queue_destroy(&F.q);
    return g_fail ? 1 : 0;

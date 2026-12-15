@@ -21,7 +21,7 @@ mali_CmdBindVertexBuffers3KHR(VkCommandBuffer h, uint32_t first, uint32_t n, con
       uint32_t nsz = nva ? (uint32_t)(sz > 0xffffffffu ? 0xffffffffu : sz) : 0;
       if (cmd->vb_va[b] != nva || cmd->vb_size[b] != nsz || cmd->vb_stride[b] != nst) {
          cmd->vb_va[b] = nva; cmd->vb_size[b] = nsz; cmd->vb_stride[b] = nst;
-         cmd->dirty |= MALI_D_BIND;   /* the stride is part of the BIND block (shared driver set) */
+         cmd->dirty |= MALI_D_VB;   /* stride is part of the vertex snapshot */
       }
    }
 }

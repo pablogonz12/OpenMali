@@ -11,13 +11,31 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "kbase.h"
+
+/* Keep the small per-draw packers visible to non-LTO callers. draw.c
+ * also emits the same bodies as external symbols for existing clients. */
+#ifdef KB_DRAW_DEFINE_PACKERS
+#define KB_DRAW_PACK
+#else
+#define KB_DRAW_PACK static inline
+#endif
 
 /* Bump allocator over one BO (descriptors, vertex data, FAU arrays). */
 struct kb_arena { struct kb_bo bo; size_t off; size_t start; int rolling, lapped; };
 void *kb_arena_alloc(struct kb_arena *a, size_t size, size_t align, uint64_t *gpu_va);   /* NULL when full; memory is zeroed */
-void *kb_arena_alloc_nz(struct kb_arena *a, size_t size, size_t align, uint64_t *gpu_va);   /* same, memory NOT cleared (caller writes what the GPU reads) */
+/* Non-clearing bump for the submit path. Caller fills every descriptor the GPU reads. */
+KB_DRAW_PACK void *kb_arena_alloc_nz(struct kb_arena *a, size_t size, size_t align, uint64_t *gpu_va)
+{
+	size_t o = (a->off + align - 1) & ~(align - 1);
+	if (a->rolling && !a->lapped && o + size > a->bo.size) { o = 0; a->lapped = 1; }   /* wrap onto the oldest job's memory */
+	if (a->rolling && a->lapped ? o + size > a->start : o + size > a->bo.size) return NULL;
+	a->off = o + size;
+	if (gpu_va) *gpu_va = a->bo.gpu_va + o;
+	return (char *)a->bo.cpu + o;
+}
 /* Start the descriptors of a new job WITHOUT rewinding: the arena keeps advancing and wraps to offset 0 only when the BO end is
  * reached, so a job's descriptors land on the least recently used VAs instead of the previous job's (whose GPU-written copy may
  * still sit in the GPU L2 cache). A job never overwrites its own allocations (kb_arena_alloc returns NULL instead). Contract: when
@@ -57,14 +75,6 @@ void kb_draw_spd(uint32_t *d, unsigned stage, uint64_t binary_va, unsigned work_
 void kb_draw_spd_vs_varying(uint32_t *d, uint64_t binary_va, unsigned work_regs, uint64_t preload);
 /* Local Storage (32 B, 64-aligned) with no TLS and no workgroup memory: what panvk points IDVS TSD_0 (r24) at. */
 void kb_draw_local_storage_none(uint32_t *d);
-/* Keep the small per-draw packers visible to non-LTO callers. draw.c
- * also emits the same bodies as external symbols for existing clients. */
-#ifdef KB_DRAW_DEFINE_PACKERS
-#define KB_DRAW_PACK
-#else
-#define KB_DRAW_PACK static inline
-#endif
-
 /* Attribute (32 B), 1D per-vertex attribute reading from vertex-buffer descriptor `buffer_index` of resource table `table`. */
 KB_DRAW_PACK void kb_draw_attr_1d(uint32_t *d, uint32_t pixfmt, unsigned table, unsigned buffer_index, uint32_t offset, uint32_t stride)
 {
@@ -123,8 +133,17 @@ void kb_draw_zsd_depth(uint32_t *d, enum kb_func func, int write);
 /* FAU (push-uniform) table helpers. A FAU table is an array of 32-bit words; hardware reads it as 64-bit entries (kb_draw_fau_ptr).
  * Layout is whatever the shader was compiled with (compiler-spike SPIKE_FAU_RESERVED / SPIKE_PUSH_BASE): words below `reserved`
  * are driver-owned (viewport sysvals, push constants), words from `reserved` up are the compiler's promoted immediates. */
-void kb_draw_fau_imm(uint32_t *fau, const uint32_t (*imm)[2], unsigned nimm);            /* copy {word, value} pairs */
-void kb_draw_fau_viewport(uint32_t *fau, float w, float h, float zscale, float zoffset);  /* words 0..5: scale xyz, offset xyz; x,y: w/2,h/2 */
+/* Copy {word, value} pairs. Empty tables need no call in the draw loop. */
+KB_DRAW_PACK void kb_draw_fau_imm(uint32_t *fau, const uint32_t (*imm)[2], unsigned nimm)
+{
+	for (unsigned i = 0; i < nimm; i++) fau[imm[i][0]] = imm[i][1];
+}
+/* Words 0..5: scale xyz, offset xyz. */
+KB_DRAW_PACK void kb_draw_fau_viewport(uint32_t *fau, float w, float h, float zs, float zo)
+{
+	const float v[6] = { w * 0.5f, h * 0.5f, zs, w * 0.5f, h * 0.5f, zo };
+	memcpy(fau, v, sizeof v);
+}
 void kb_draw_fau_push(uint32_t *fau, unsigned byte_off, const float *v, unsigned n);      /* n floats at FAU byte offset byte_off (multiple of 4) */
 
 struct kb_dcd_opts { unsigned pixel_kill, zs_update; int allow_fpk, allow_fpk_killed, front_ccw; };   /* kill/update: 0 force early, 2 weak early, 3 force late */

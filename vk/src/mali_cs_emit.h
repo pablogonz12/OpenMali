@@ -145,11 +145,13 @@ int mali_blend_equation(const struct mali_fixed *f, uint32_t *eq, unsigned *cons
 #define MALI_D_PIPE   0x01u   /* bound pipeline / shaders (gfx state) */
 #define MALI_D_FX     0x02u   /* dynamic state other than viewport / scissor (fixed-function block, depth-stencil, blend) */
 #define MALI_D_VP     0x04u   /* viewport (feeds the FAUs) */
-#define MALI_D_BIND   0x08u   /* vertex buffers, descriptor sets, their count, the dynamic-descriptor count */
+#define MALI_D_VB     0x08u   /* vertex buffer addresses, sizes and dynamic strides */
+#define MALI_D_SETS   0x80u   /* descriptor set addresses, sizes and set/dynamic counts */
+#define MALI_D_BIND   (MALI_D_VB | MALI_D_SETS)   /* either change invalidates static descriptor reuse */
 #define MALI_D_DYNBUF 0x10u   /* dynamic buffer descriptor values (dynamic offsets) */
 #define MALI_D_PUSH   0x20u   /* push constants */
 #define MALI_D_SC     0x40u   /* scissor (a per-draw register: only the pipe block is renewed, the descriptor tables are unaffected) */
-#define MALI_D_ALL    0x7fu
+#define MALI_D_ALL    0xffu
 
 struct mali_draw {
    uint32_t dirty;                        /* MALI_D_* since the previous draw */
@@ -188,22 +190,23 @@ struct mali_draw {
 /* What a draw records (struct mali_rec): a small header plus pointers to immutable state blocks in the frame pool. A block is renewed only when
  * its dirty bits are set, otherwise the pointer is the previous draw's. mali_draw_expand rebuilds the full struct mali_draw at submit. */
 struct mali_bpipe { struct mali_fixed fx; struct mali_gfx_state gfx; float vp[6]; int32_t sc[4]; };           /* PIPE|FX|VP|SC */
-struct mali_bbind { uint64_t vb_va[MALI_MAX_VB]; uint32_t vb_size[MALI_MAX_VB]; uint32_t vb_stride[MALI_MAX_VB]; unsigned nsets; uint64_t set_va[MALI_CMD_SETS];
-                    uint32_t set_bytes[MALI_CMD_SETS]; unsigned ndyn; };                                         /* BIND */
+struct mali_bvb { uint64_t vb_va[MALI_MAX_VB]; uint32_t vb_size[MALI_MAX_VB]; uint32_t vb_stride[MALI_MAX_VB]; };
+struct mali_bsets { uint64_t set_va[MALI_CMD_SETS]; uint32_t set_bytes[MALI_CMD_SETS]; unsigned nsets, ndyn; };
 #define MALI_SHORT_PUSH 32
 struct mali_bpush_short { uint8_t push[2][MALI_SHORT_PUSH]; };
 struct mali_bpush { uint8_t push[2][MALI_PUSH_MAX]; };                                                           /* PUSH */
-struct mali_bdyn { uint32_t n; uint32_t d[][8]; };                                                               /* BIND|DYNBUF: n entries */
+struct mali_bdyn { uint32_t n; uint32_t d[][8]; };                                                               /* DYNBUF: n entries, NULL for zero */
 
 struct mali_rec {
-   uint32_t dirty;
    const struct mali_bpipe *pipe;
-   const struct mali_bbind *bind;
+   const struct mali_bvb *vb;
+   const struct mali_bsets *sets;
    union {
       const struct mali_bpush *push;
       const struct mali_bpush_short *prefix;
    };
    const struct mali_bdyn *dyn;
+   uint32_t dirty;   /* pack with the flags to keep the 64-bit record size unchanged */
    bool short_push;
    bool indexed;
    bool index_null;
@@ -321,8 +324,25 @@ void *mali_frame_blk(struct mali_frame *f, size_t n);                       /* z
 void mali_draw_expand(struct mali_draw *x, const struct mali_rec *r);
 void mali_frame_finish(struct mali_frame *f);                               /* frees the draw list */
 
+/* Zero-initialize before first use. Set count to zero to reuse the allocation
+ * and free(words) when finished. On error the existing words and count are
+ * preserved, but words and capacity may change. Descriptor arena allocations
+ * and backend side effects follow the same rules as mali_frame_build. */
+struct mali_cs_buffer {
+   uint64_t *words;
+   unsigned count, capacity;
+};
+
+/* Internal result outside the negative errno range. */
+enum { MALI_FRAME_APPEND_HOST_OOM = -4096 };
+/* Host command-stream allocation returns MALI_FRAME_APPEND_HOST_OOM.
+ * Descriptor arena exhaustion returns -ENOMEM and stream size overflow
+ * returns -EOVERFLOW. Other errors match mali_frame_build. */
+int mali_frame_append(const struct mali_hw *hw, const struct mali_frame *f, struct mali_cs_buffer *buf);
+
 /* Allocates + fills the descriptors via hw->alloc and returns the CS in a malloc'd array (caller frees). 0 or -errno:
- * -ENOMEM (arena full), -ENOTSUP (indexed draw, unsupported format), -EINVAL (no colour attachment, bad shader). */
+ * -ENOMEM (arena full or host allocation failed), -ENOTSUP (indexed draw, unsupported format),
+ * -EINVAL (no colour attachment, bad shader). */
 int mali_frame_build(const struct mali_hw *hw, const struct mali_frame *f, uint64_t **cs, unsigned *ninstr);
 /* job_begin + build + write barrier + hw->submit. */
 int mali_frame_submit(const struct mali_hw *hw, const struct mali_frame *f);

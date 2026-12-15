@@ -9,16 +9,6 @@
 
 int kb_v10;   /* 1 when the GPU is arch 10 (set by the driver): SET_SB_ENTRY scoreboard select, ZSD bit 21 clear. See kbase_cs.h */
 
-void *kb_arena_alloc_nz(struct kb_arena *a, size_t size, size_t align, uint64_t *gpu_va)
-{
-	size_t o = (a->off + align - 1) & ~(align - 1);
-	if (a->rolling && !a->lapped && o + size > a->bo.size) { o = 0; a->lapped = 1; }   /* wrap onto the oldest job's memory */
-	if (a->rolling && a->lapped ? o + size > a->start : o + size > a->bo.size) return NULL;
-	a->off = o + size;
-	if (gpu_va) *gpu_va = a->bo.gpu_va + o;
-	return (char *)a->bo.cpu + o;
-}
-
 void *kb_arena_alloc(struct kb_arena *a, size_t size, size_t align, uint64_t *gpu_va)
 {
 	void *p = kb_arena_alloc_nz(a, size, align, gpu_va);
@@ -176,15 +166,6 @@ void kb_draw_zsd_depth(uint32_t *d, enum kb_func func, int write)
 	if (write) d[4] |= 1u << 27;                             /* Depth write enable (4:27) */
 }
 
-void kb_draw_fau_imm(uint32_t *fau, const uint32_t (*imm)[2], unsigned nimm)
-{
-	for (unsigned i = 0; i < nimm; i++) fau[imm[i][0]] = imm[i][1];
-}
-void kb_draw_fau_viewport(uint32_t *fau, float w, float h, float zs, float zo)
-{
-	const float v[6] = { w * 0.5f, h * 0.5f, zs, w * 0.5f, h * 0.5f, zo };
-	memcpy(fau, v, sizeof v);
-}
 void kb_draw_fau_push(uint32_t *fau, unsigned byte_off, const float *v, unsigned n)
 {
 	memcpy(fau + byte_off / 4, v, n * 4);

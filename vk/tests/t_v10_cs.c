@@ -34,6 +34,38 @@ static void test_draw_packers(void)
 	CHECK(kb_draw_fau_ptr(0x2000, 7) == 0x0400000000002000ull, "odd FAU length");
 }
 
+static void test_arena_bumps(void)
+{
+	unsigned char bytes[256];
+	memset(bytes, 0xab, sizeof bytes);
+	struct kb_arena a = {.bo = {.gpu_va = 0x200000000ull, .cpu = bytes, .size = sizeof bytes}, .off = 65};
+	kb_arena_begin(&a);
+	uint64_t va = 0;
+	CHECK(a.start == 128 && kb_arena_alloc_nz(&a, 80, 64, &va) == bytes + 128 && va == 0x200000080ull,
+	      "arena first bump");
+	CHECK(kb_arena_alloc_nz(&a, 64, 64, &va) == bytes && a.lapped && a.off == 64 && va == 0x200000000ull,
+	      "arena wrap and address");
+	CHECK(kb_arena_alloc_nz(&a, 64, 64, NULL) == bytes + 64 && a.off == a.start, "arena exact fill");
+	CHECK(!kb_arena_alloc_nz(&a, 1, 1, &va) && a.off == 128 && va == 0x200000000ull, "arena overlap rejected");
+	for (unsigned i = 0; i < sizeof bytes; i++)
+		CHECK(bytes[i] == 0xab, "non-clearing arena modified byte %u", i);
+}
+
+static void test_fau_packers(void)
+{
+	uint32_t fau[10];
+	const uint32_t imm[][2] = {{8, 0x12345678}, {6, 0xabcdef01}, {8, 0xfedcba98}};
+	const uint32_t expected[] = {
+		0x44000000, 0xc3000000, 0x3f800000, 0x44000000, 0xc3000000, 0x80000000,
+		0xabcdef01, 0xaaaaaaaa, 0xfedcba98, 0xaaaaaaaa,
+	};
+	memset(fau, 0xaa, sizeof fau);
+	kb_draw_fau_imm(fau, NULL, 0);
+	kb_draw_fau_imm(fau, imm, 3);
+	kb_draw_fau_viewport(fau, 1024.0f, -256.0f, 1.0f, -0.0f);
+	CHECK(!memcmp(fau, expected, sizeof fau), "FAU viewport, sparse immediates, overwrite order and guards");
+}
+
 /* Golden control words independent of both versions of the packers. */
 static void test_draw_controls(void)
 {
@@ -56,6 +88,8 @@ int main(void)
 {
 	test_draw_packers();
 	test_draw_controls();
+	test_fau_packers();
+	test_arena_bumps();
 	uint32_t z[KB_ZSD_SIZE / 4];
 	uint64_t gate = kb_cs_sync_wait64(68, 70, KB_CS_COND_GREATER);
 	CHECK(gate == 0x3500444610000000ull, "SYNC_WAIT64 gate encoding: %llx", (unsigned long long)gate);

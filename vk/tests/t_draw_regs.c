@@ -33,7 +33,7 @@ static void batch(struct cs *c, const struct mali_env *env, enum workload mode)
    struct ddesc o = {.spd_p = 0x200000, .spd_v = 0x200040, .spd_f = 0x200080,
                      .vst = 0x300000, .fst = 0x300000, .bl = 0x400000, .zsd = 0x400040};
    memset(c->sv, 0, sizeof c->sv);
-   c->n = 0;
+   c->buf.count = 0;
    for (unsigned i = 0; i < DRAWS; i++) {
       o.static_same = i && mode != REBIND;
       o.dyn_same = i && mode == SCISSOR;
@@ -57,7 +57,7 @@ static void batch(struct cs *c, const struct mali_env *env, enum workload mode)
       /* Offsets alone reuse every register except SRT pointers after draw 0. */
       emit_draw_regs(c, env, &f, &d, &o, 0x500000, 0x500100, i && mode == OFFSETS);
    }
-   if (c->err || c->n < DRAWS)
+   if (c->err || c->buf.count < DRAWS)
       abort();
 }
 
@@ -74,11 +74,11 @@ int main(void)
          for (int i = 0; i < BATCHES; i++)
             batch(&c, &env, mode);
          uint64_t dt = stamp() - t;
-         if (fwrite(c.v, sizeof *c.v, c.n, stdout) != c.n)
+         if (fwrite(c.buf.words, sizeof *c.buf.words, c.buf.count, stdout) != c.buf.count)
             abort();
-         fprintf(stderr, "v%d/%s %u %.3f\n", arch, names[mode], c.n, (double)dt / (DRAWS * BATCHES));
+         fprintf(stderr, "v%d/%s %u %.3f\n", arch, names[mode], c.buf.count, (double)dt / (DRAWS * BATCHES));
       }
    }
-   free(c.v);
+   free(c.buf.words);
    return fflush(stdout) != 0;
 }

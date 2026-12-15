@@ -198,6 +198,8 @@ extern const struct vk_command_buffer_ops mali_cmd_ops;
 /* Builds + submits every recorded frame of the given command buffers, in order. VkResult (device lost on a build/submit failure).
  * To be called from mali_queue_submit (M4 currently sends an empty CS, wiring item). */
 VkResult mali_cmd_submit(struct vk_command_buffer *cmd);
+/* On success the caller frees the new draw array. All state blocks remain borrowed. */
+int mali_cmd_expand_indirect(struct mali_frame *f);
 
 /* Hooks with the vk_device_shader_ops signatures (M6 wiring). */
 void mali_cmd_bind_shaders(struct vk_command_buffer *cmd, uint32_t stage_count, const mesa_shader_stage *stages,

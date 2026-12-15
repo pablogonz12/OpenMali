@@ -276,17 +276,27 @@ jobs:
           timeout -k 5 120 python3 -I vk/tests/bench_draw_regs.py \
             --benchmark-against 8dc0db1fc5bec7bfcfd8dc7955193f9d89904176 | tee "$ARM_EVIDENCE/draw-regs-arm.log"
 
+          timeout -k 5 120 python3 -I vk/tests/bench_draw_regs.py --descriptors \
+            --benchmark-against a63ec60d4727927969edbe835f4dc2047dfa28a4 | tee "$ARM_EVIDENCE/draw-descs-arm.log"
+          timeout -k 5 120 python3 -I vk/tests/check_submit_wait_profile.py vk/out/arm64-ci \
+            2>&1 | tee "$ARM_EVIDENCE/queue-profile-arm.log"
+          for gpu in v10 v11 v13; do
+            MALI_BACKEND=fake MALI_FAKE_GPU=$gpu MALI_DIRTY_CHECK=1 MALI_DXVK_DRAWS=300 MALI_DXVK_REPS=4 \
+              timeout -k 5 120 vk/out/arm64-ci/t_vk_draw --direct vk/out/arm64-ci/libvulkan_mali.so \
+              --spv-dir vk/shader --only dxvk_frame 2>&1 | tee "$ARM_EVIDENCE/dirty-$gpu.log"
+          done
+
       - name: 'Batch validation only: compare complete ARM64 drivers on the v13 fake backend'
         run: |
           set -euo pipefail
-          previous=50dda1c0b8fdd3f5b56835e54567dc154823aef9
+          previous=8b5ccf3197db24c7c009aa3f88a56b1862843a4b
           git merge-base --is-ancestor "$previous" HEAD
-          git diff "$previous" HEAD -- vk/tests/t_vk_draw.c > "$ARM_EVIDENCE/frame-client.diff"
+          git diff --exit-code "$previous" HEAD -- vk/tests/t_vk_draw.c
           git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
-          git worktree add --detach "$RUNNER_TEMP/no-prefix" HEAD
-          git -C "$RUNNER_TEMP/no-prefix" apply -R vk/patches/short-push.patch
-          git -C "$RUNNER_TEMP/no-prefix" diff --stat > "$ARM_EVIDENCE/reverted-push.txt"
-          for variant in previous no-prefix; do
+          git worktree add --detach "$RUNNER_TEMP/no-split" HEAD
+          git -C "$RUNNER_TEMP/no-split" apply -R vk/patches/split-bind.patch
+          git -C "$RUNNER_TEMP/no-split" diff --stat > "$ARM_EVIDENCE/reverted-bind.txt"
+          for variant in previous no-split; do
             tree="$RUNNER_TEMP/$variant"
             mkdir -p "$tree/third_party"
             ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
@@ -296,7 +306,7 @@ jobs:
           done
           timeout -k 5 120 python3 -I vk/tests/bench_batch_frame.py \
             "$RUNNER_TEMP/previous/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/no-prefix/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/no-split/vk/out/arm64-ci/libvulkan_mali.so" \
             vk/out/arm64-ci/libvulkan_mali.so | tee "$ARM_EVIDENCE/dxvk-frame-arm.log"
 
       - name: Collect binary and build evidence

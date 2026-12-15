@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 client = Path("vk/out/arm64-ci/t_vk_draw")
-drivers = dict(zip(("previous", "without_short_push", "candidate"), map(Path, sys.argv[1:]), strict=True))
+drivers = dict(zip(("previous", "without_binding_split", "candidate"), map(Path, sys.argv[1:]), strict=True))
 cpu = min(os.sched_getaffinity(0))
 os.sched_setaffinity(0, {cpu})
 env = {k: v for k, v in os.environ.items() if not k.startswith("MALI_")}
@@ -19,7 +19,7 @@ env.update(MALI_BACKEND="fake", MALI_FAKE_GPU="v13", MALI_DXVK_NO_STATS="1")
 digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 print(json.dumps({"client": digest(client), "drivers": {k: digest(v) for k, v in drivers.items()},
                   "cpu": cpu, "env": {k: v for k, v in env.items() if k.startswith("MALI_")}}), flush=True)
-for draws, frames in [(3000, 100), (300, 500)]:
+for draws, frames in [(3000, 100), (300, 500), (30, 1000)]:
     env.update(MALI_DXVK_DRAWS=str(draws), MALI_DXVK_REPS=str(frames))
     samples = {key: [] for key in drivers}
     # Each build appears in every position equally often. Each fresh client
@@ -47,7 +47,7 @@ for draws, frames in [(3000, 100), (300, 500)]:
         values = {k: [r[field] for r in v] for k, v in samples.items()}
         if not all(math.isfinite(x) and x > 0 for vals in values.values() for x in vals):
             raise SystemExit("invalid timing")
-        for key in ("previous", "without_short_push"):
+        for key in ("previous", "without_binding_split"):
             ratios = [a / b for a, b in zip(values["candidate"], values[key])]
             print(json.dumps(dict(draws=draws, metric=field, reference=key, before=med(values[key]),
                                   after=med(values["candidate"]), wins=sum(x < 1 for x in ratios),

@@ -67,7 +67,7 @@ for f in ctx bo queue sync wait_worker heap fb draw draw_v13 backend_fake; do OB
 for a in 10 11 13; do
    if [ -x "$OUT/t_cmd$a" ] && [ -z "$(find "$OUT" -maxdepth 1 -name '*.o' -newer "$OUT/t_cmd$a" -print -quit)" ]; then continue; fi
    # shellcheck disable=SC2086
-   $CXX -o "$OUT/t_cmd$a" "$OUT/t_cmd$a.o" "$OUT/mali_entrypoints.o" $OBJS -Wl,--start-group -Wl,--whole-archive $WHOLE \
+   $CXX -o "$OUT/t_cmd$a" "$OUT/t_cmd$a.o" "$OUT/mali_entrypoints.o" $OBJS -Wl,--wrap=realloc -Wl,--start-group -Wl,--whole-archive $WHOLE \
       -Wl,--no-whole-archive $LIBS -Wl,--end-group $LDSYS -lm &
 done
 wait

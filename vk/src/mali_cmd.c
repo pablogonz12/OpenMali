@@ -366,18 +366,19 @@ mali_CmdBindDescriptorSets(VkCommandBuffer h, VkPipelineBindPoint bp, VkPipeline
             }
             if (start + k + 1 > cmd->ndyn) {
                cmd->ndyn = start + k + 1;
-               cmd->dirty |= MALI_D_BIND;
+               /* A newly exposed slot needs a snapshot even if its bits were already present. */
+               cmd->dirty |= MALI_D_SETS | MALI_D_DYNBUF;
             }
          }
       }
       if (cmd->set_va[s] != ds->va || cmd->set_bytes[s] != ds->bytes) {
          cmd->set_va[s] = ds->va;
          cmd->set_bytes[s] = ds->bytes;
-         cmd->dirty |= MALI_D_BIND;
+         cmd->dirty |= MALI_D_SETS;
       }
       if (s + 1 > cmd->nsets) {
          cmd->nsets = s + 1;
-         cmd->dirty |= MALI_D_BIND;
+         cmd->dirty |= MALI_D_SETS;
       }
    }
 }
@@ -398,7 +399,7 @@ mali_CmdBindVertexBuffers(VkCommandBuffer h, uint32_t first, uint32_t n, const V
       if (cmd->vb_va[b] != nva || cmd->vb_size[b] != nsz) {
          cmd->vb_va[b] = nva;
          cmd->vb_size[b] = nsz;   /* the dynamic stride (BindVertexBuffers2) is kept: a plain bind does not set it */
-         cmd->dirty |= MALI_D_BIND;
+         cmd->dirty |= MALI_D_VB;
       }
    }
 }
@@ -519,7 +520,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       m |= MALI_D_PUSH;
    *d = (struct mali_rec){
       .dirty = m,
-      .pipe = pv ? pv->pipe : NULL, .bind = pv ? pv->bind : NULL, .dyn = pv ? pv->dyn : NULL,
+      .pipe = pv ? pv->pipe : NULL, .vb = pv ? pv->vb : NULL, .sets = pv ? pv->sets : NULL, .dyn = pv ? pv->dyn : NULL,
       .occ_va = cmd->occ_va, .occ_mode = cmd->occ_mode,
       .count = count, .instance_count = inst, .first_vertex = first, .first_instance = first_inst,
    };
@@ -530,7 +531,11 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       else
          d->push = pv->push;
    }
-   if (m & (MALI_D_BIND | MALI_D_DYNBUF)) {
+   /* Inherit all three pointers, including for draws that might later receive
+    * dirty bits from an indirect draw that expanded to zero draws. */
+   if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
+      d->dyn = NULL;
+   if ((m & MALI_D_DYNBUF) && cmd->ndyn) {
       struct mali_bdyn *bd = mali_frame_blk(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
       if (!bd)
          return false;
@@ -538,18 +543,24 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       memcpy(bd->d, cmd->dyn_desc, cmd->ndyn * sizeof bd->d[0]);
       d->dyn = bd;
    }
-   if (m & MALI_D_BIND) {
-      struct mali_bbind *bb = mali_frame_blk(fr, sizeof *bb);
+   if (m & MALI_D_VB) {
+      struct mali_bvb *bb = mali_frame_blk(fr, sizeof *bb);
       if (!bb)
          return false;
       memcpy(bb->vb_va, cmd->vb_va, sizeof bb->vb_va);
       memcpy(bb->vb_size, cmd->vb_size, sizeof bb->vb_size);
       memcpy(bb->vb_stride, cmd->vb_stride, sizeof bb->vb_stride);
+      d->vb = bb;
+   }
+   if (m & MALI_D_SETS) {
+      struct mali_bsets *bb = mali_frame_blk(fr, sizeof *bb);
+      if (!bb)
+         return false;
       bb->nsets = cmd->nsets;
       memcpy(bb->set_va, cmd->set_va, sizeof bb->set_va);
       memcpy(bb->set_bytes, cmd->set_bytes, sizeof bb->set_bytes);
       bb->ndyn = cmd->ndyn;
-      d->bind = bb;
+      d->sets = bb;
    }
    /* VK_EXT_transform_feedback: the pipeline reserves 32 B after the app's push constants for the four XFB buffer
     * addresses; they change per draw (the buffers can be rebound between draws), so patch them into this draw's
@@ -946,8 +957,8 @@ mali_CmdDrawIndexedIndirectCount(VkCommandBuffer h, VkBuffer b, VkDeviceSize off
 }
 
 /* Replace the indirect draws of `f` by the plain draws their commands describe. Returns 0, or -ENOMEM. The result owns f->draws. */
-static int
-expand_indirect(struct mali_frame *f)
+int
+mali_cmd_expand_indirect(struct mali_frame *f)
 {
    struct mali_frame o = *f;
    o.draws = NULL;
@@ -965,6 +976,9 @@ expand_indirect(struct mali_frame *f)
          uint32_t n = d->ind_n;
          if (d->ind_count && *d->ind_count < n)
             n = *d->ind_count;
+         /* A zero count skips the loop, including its per-command carry. */
+         if (!n)
+            carry |= d->dirty;
          for (uint32_t k = 0; k < n && !rc; k++) {
             struct mali_rec e = *d;
             if (k)
@@ -1939,8 +1953,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(vk);
    if (!g_hw_set)
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   uint64_t *all = NULL;
-   unsigned nall = 0, capall = 0, counted = 0;
+   struct mali_cs_buffer all = {0};
+   unsigned counted = 0;
    VkResult res = VK_SUCCESS;
    if (g_hw.job_begin)
       g_hw.job_begin(g_hw.user);   /* once per command buffer: all its frames form one submission */
@@ -1975,14 +1989,14 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          /* CPU-read indirect args and polygon-mode index contents: every earlier frame (also those of this command buffer) must have retired.
           * A GPU-read indirect draw is NOT in this set: the command stream loads it after the producing job, so a drain here would serialize
           * exactly the GPU-driven case this exists for. */
-         if (nall) {
+         if (all.count) {
             kb_wmb();
-            if (g_hw.submit_multi(g_hw.user, all, nall, counted)) {
+            if (g_hw.submit_multi(g_hw.user, all.words, all.count, counted)) {
                if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: indirect drain submit_multi failed\n");
                res = VK_ERROR_DEVICE_LOST;
                break;
             }
-            nall = counted = 0;
+            all.count = counted = 0;
          }
          g_hw.drain(g_hw.user);
          if (getenv("MALI_PIPE_DBG"))
@@ -1996,15 +2010,14 @@ mali_cmd_submit(struct vk_command_buffer *vk)
       }
       PROF_END(prepare, pt);
       pt = PROF_START();
-      if (ind && expand_indirect(&fr)) {
+      if (ind && mali_cmd_expand_indirect(&fr)) {
          res = VK_ERROR_OUT_OF_HOST_MEMORY;
          break;
       }
       PROF_END(indirect, pt);
-      uint64_t *cs = NULL;
-      unsigned n = 0;
+      unsigned previous_count = all.count;
       pt = PROF_START();
-      int rc = mali_frame_build(&g_hw, &fr, &cs, &n);
+      int rc = mali_frame_append(&g_hw, &fr, &all);
       if (fr.nops) { PROF_END(ops, pt); }
       else if (fr.compute) { PROF_END(compute, pt); }
       else { PROF_END(graphics, pt); }
@@ -2017,6 +2030,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
                     i, cmd->nframes, rc, cmd->frames[i].ndraws, cmd->frames[i].nops);
          if (rc == -ENOMEM)
             res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         else if (rc == MALI_FRAME_APPEND_HOST_OOM || rc == -EOVERFLOW)
+            res = VK_ERROR_OUT_OF_HOST_MEMORY;
          else if (rc == -ENOTSUP || rc == -EINVAL)
             res = VK_ERROR_FEATURE_NOT_PRESENT;
          else {
@@ -2025,12 +2040,8 @@ mali_cmd_submit(struct vk_command_buffer *vk)
          }
          break;
       }
-      if (!n) {
-         /* MALI_SOFT=1: the frame was rendered on the CPU inside mali_frame_build and produced no words. Appending
-          * nothing to nothing would memcpy() to a NULL destination; there is nothing for submit_multi() to do. */
-         free(cs);
-         continue;
-      }
+      if (all.count == previous_count)
+         continue;   /* software rasterization emits no GPU work */
       /* One RUN_FRAGMENT is emitted for each successful graphics frame.
        * These dimensions are the raw fragment bbox in emit_fragment, not the
        * tile-aligned FBD bounds. Compute meta jobs are deliberately excluded. */
@@ -2061,21 +2072,13 @@ mali_cmd_submit(struct vk_command_buffer *vk)
             p->pixel_fb_w = fr.width; p->pixel_fb_h = fr.height;
          }
       }
-      if (nall + n > capall) {
-         capall = (nall + n) * 2;
-         all = realloc(all, capall * sizeof *all);
-         if (!all) { free(cs); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-      }
-      memcpy(all + nall, cs, n * sizeof *all);
-      nall += n;
       counted++;
-      free(cs);
       PROF_END(concat, pt);
    }
    pt = PROF_START();
-   if (res == VK_SUCCESS && nall) {
+   if (res == VK_SUCCESS && all.count) {
       kb_wmb();
-      int rc = g_hw.submit_multi(g_hw.user, all, nall, counted);
+      int rc = g_hw.submit_multi(g_hw.user, all.words, all.count, counted);
       if (rc) {
          if (getenv("MALI_PIPE_DBG")) fprintf(stderr, "mali_vk: final submit_multi failed: %d\n", rc);
          res = VK_ERROR_DEVICE_LOST;
@@ -2083,7 +2086,7 @@ mali_cmd_submit(struct vk_command_buffer *vk)
    } else if (res != VK_SUCCESS && counted) {
       /* frames of this command buffer were built (arena consumed) but never submitted: nothing to retire */
    }
-   free(all);
+   free(all.words);
    PROF_END(submit, pt);
    return res;
 }
