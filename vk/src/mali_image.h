@@ -138,6 +138,7 @@ struct mali_image_view {
    struct mali_hw_desc tex, storage;
    /* YCbCr (NV12) view: tex is the luma plane (R8), tex_c the chroma plane (R8G8), each with its own payload (payload_c). */
    bool ycbcr;
+   bool raw_bc;   /* sample the original blocks instead of the decoded plane */
    struct mali_hw_desc tex_c;
    void *payload_c;
    uint64_t payload_c_va;
