@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Builds and runs t_compile against the Mesa build tree (x86-64, offline). Usage: build-t_compile.sh [-v]
+# Builds and runs t_compile against a native Mesa build tree (offline). Usage: build-t_compile.sh [-v]
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); V=$D/vk
 B=${MESA_BUILD:-$D/third_party/build-vk}; OUT=$V/out/native; mkdir -p "$OUT"
@@ -9,9 +9,15 @@ cd "$B"
 # Flags: the compile/link lines of a panfrost compiler consumer in the Mesa tree (same trick as compiler-spike/build.sh).
 CMDS=$(ninja -t commands src/panfrost/vulkan/libvulkan_panfrost.so)
 CC=$(grep -m1 -- 'panvk_instance\.c$' <<<"$CMDS" | sed -E 's# -MD -MQ [^ ]+ -MF [^ ]+##; s# -o [^ ]+ -c [^ ]+$##; s# -I[^ ]*src/panfrost/vulkan[^ ]*##g')
+# Mesa creates these cache-maintenance archives only on x86. Its native ARM
+# libraries do not need them; all remaining libraries are checked below.
+CPU_CACHE_LIBS=
+for f in src/util/libmesa_util_clflush.a src/util/libmesa_util_clflushopt.a; do
+  if [ -f "$f" ]; then CPU_CACHE_LIBS="$CPU_CACHE_LIBS $f"; fi
+done
 LIBS="src/panfrost/compiler/libpanfrost_compiler.a src/panfrost/compiler/midgard/libpanfrost_midgard.a
  src/panfrost/compiler/midgard/libpanfrost_midgard_disasm.a src/compiler/nir/libnir.a src/compiler/libcompiler.a
- src/util/libmesa_util.a src/util/libmesa_util_clflush.a src/util/libmesa_util_clflushopt.a src/util/libmesa_util_simd.a
+ src/util/libmesa_util.a $CPU_CACHE_LIBS src/util/libmesa_util_simd.a
  src/util/blake3/libblake3.a src/c11/impl/libmesa_util_c11.a src/panfrost/compiler/bifrost/libpanfrost_bifrost.a
  src/panfrost/compiler/bifrost/libpanfrost_bifrost_disasm.a src/panfrost/compiler/bifrost/valhall/libpanfrost_valhall_disasm.a
  src/panfrost/model/libpanfrost_model_lib.a src/compiler/spirv/libvtn.a src/panfrost/lib/libpanfrost_lib.a

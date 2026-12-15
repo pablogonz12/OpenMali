@@ -195,6 +195,152 @@ alloc_n(VkDescriptorPool pool, uint32_t n, struct mali_dsl *l, VkDescriptorSet *
    return mali_allocate_descriptor_sets(&g_dev, &ai, out);
 }
 
+/* Use ordinary slot and dynamic arrays with guard elements. A mixed set
+ * may have outstanding storage marks unrelated to the descriptor copied. */
+static void
+test_copy_dependencies(void)
+{
+   static const uint32_t types[] = {
+      MALI_DT_SAMPLER, MALI_DT_COMBINED_IMAGE_SAMPLER, MALI_DT_SAMPLED_IMAGE, MALI_DT_INPUT_ATTACHMENT,
+      MALI_DT_UNIFORM_TEXEL_BUFFER, MALI_DT_UNIFORM_BUFFER, MALI_DT_UNIFORM_BUFFER_DYNAMIC,
+      MALI_DT_STORAGE_IMAGE, MALI_DT_STORAGE_TEXEL_BUFFER, MALI_DT_STORAGE_BUFFER, MALI_DT_STORAGE_BUFFER_DYNAMIC,
+   };
+   for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+      const uint32_t type = types[i], stride = mali_desc_stride(type);
+      const bool storage = type == MALI_DT_STORAGE_IMAGE || type == MALI_DT_STORAGE_TEXEL_BUFFER ||
+                           type == MALI_DT_STORAGE_BUFFER || type == MALI_DT_STORAGE_BUFFER_DYNAMIC;
+      struct mali_lbinding b = { .type = type, .count = 6, .stride = stride, .imm_off = MALI_NO_IMM_SAMPLER };
+      struct mali_dsl layout = { .nbindings = 1, .b = &b };
+      struct mali_hw_desc in[12], out[12], expected[12];
+      struct mali_dyn_buf din[6], dout[6], dexpected[6];
+      for (unsigned k = 0; k < 12; k++) memset(&in[k], k + 1, sizeof(in[k]));
+      for (unsigned k = 0; k < 6; k++) din[k] = (struct mali_dyn_buf){ 0x1000 + k * 256, 96 + k };
+      memset(out, 0x55, sizeof(out));
+      memset(dout, 0x66, sizeof(dout));
+      memcpy(expected, out, sizeof(out));
+      memcpy(dexpected, dout, sizeof(dout));
+      for (unsigned k = 0; k < 3; k++) {
+         if (stride)
+            memcpy(&expected[(k + 2) * stride], &in[(k + 1) * stride], stride * sizeof(*in));
+         else
+            dexpected[k + 2] = din[k + 1];
+      }
+      struct mali_dset src = { .layout = &layout, .cpu = (uint8_t *)in, .dyn = din };
+      struct mali_dset dst = { .layout = &layout, .cpu = (uint8_t *)out, .dyn = dout };
+      struct mali_memory *a = (struct mali_memory *)(void *)&src, *bmem = (struct mali_memory *)(void *)&dst;
+      mali_dset_mark_write(&src, a);
+      mali_dset_mark_write(&dst, bmem);
+      VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcArrayElement = 1,
+                                   .dstArrayElement = 2, .descriptorCount = 3 };
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(!memcmp(out, expected, sizeof(out)) && !memcmp(dout, dexpected, sizeof(dout)), "array copy type %u", type);
+      CHECK(!dst.wrote_full && dst.nwrote == (storage ? 2u : 1u) && dst.wrote[0] == bmem &&
+            (!storage || dst.wrote[1] == a), "copy type %u write dependencies", type);
+      src.wrote_full = true;
+      copy.descriptorCount = 1;
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(dst.wrote_full == storage, "copy type %u full-sweep propagation", type);
+      dst.wrote_full = true;
+      src.wrote_full = false;
+      mali_dset_copy(&dst, &copy, &src);
+      CHECK(dst.wrote_full, "copy type %u preserves pending full sweep", type);
+   }
+
+   /* A copy can cross different binding boundaries at each end. Leave
+    * guard slots between bindings so a blind three-slot copy is visible. */
+   const struct mali_lbinding img = { .type = MALI_DT_SAMPLED_IMAGE, .stride = 1, .imm_off = MALI_NO_IMM_SAMPLER };
+   struct mali_lbinding sb[3] = { img, {0}, img }, db[3] = { img, {0}, img };
+   sb[0].count = db[2].count = 1;
+   sb[2].count = db[0].count = 2;
+   sb[0].slot = 2; sb[2].slot = 4;
+   db[0].slot = 1; db[2].slot = 5;
+   struct mali_dsl sl = { .nbindings = 3, .b = sb }, dl = { .nbindings = 3, .b = db };
+   struct mali_hw_desc in[7], out[7] = {0}, expected[7] = {0};
+   for (unsigned i = 0; i < 7; i++) memset(&in[i], i + 1, sizeof(in[i]));
+   expected[1] = in[2];
+   expected[2] = in[4];
+   expected[5] = in[5];
+   struct mali_dset src = { .layout = &sl, .cpu = (uint8_t *)in, .wrote_full = true };
+   struct mali_dset dst = { .layout = &dl, .cpu = (uint8_t *)out };
+   VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .descriptorCount = 3 };
+   mali_dset_copy(&dst, &copy, &src);
+   CHECK(!memcmp(out, expected, sizeof(out)) && !dst.wrote_full, "asymmetric rollover keeps guards and dependencies");
+}
+
+static void
+test_copy_runs(void)
+{
+   static const uint32_t types[] = {
+      MALI_DT_SAMPLER, MALI_DT_COMBINED_IMAGE_SAMPLER, MALI_DT_SAMPLED_IMAGE, MALI_DT_INPUT_ATTACHMENT,
+      MALI_DT_UNIFORM_TEXEL_BUFFER, MALI_DT_UNIFORM_BUFFER, MALI_DT_UNIFORM_BUFFER_DYNAMIC,
+      MALI_DT_STORAGE_IMAGE, MALI_DT_STORAGE_TEXEL_BUFFER, MALI_DT_STORAGE_BUFFER, MALI_DT_STORAGE_BUFFER_DYNAMIC,
+   };
+   static const uint32_t scount[] = {11, 7, 17, 15}, dcount[] = {4, 13, 5, 28};
+   static const uint32_t sbind[] = {0, 2, 5, 7}, dbind[] = {0, 3, 4, 8};
+   static const uint32_t counts[] = {1, 2, 7, 15, 32, 47};
+   /* Flat ordinal maps form an independent oracle. The production walk
+    * follows binding counts; these maps directly name every expected slot. */
+   uint32_t smap[50], dmap[50];
+   for (unsigned k = 0, si = 0, di = 0; k < 4; k++) {
+      for (unsigned j = 0; j < scount[k]; j++, si++) smap[si] = si + 2 * k + 1;
+      for (unsigned j = 0; j < dcount[k]; j++, di++) dmap[di] = di + 2 * k + 1;
+   }
+   for (unsigned t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+      const uint32_t type = types[t], stride = mali_desc_stride(type);
+      const bool storage = type == MALI_DT_STORAGE_IMAGE || type == MALI_DT_STORAGE_TEXEL_BUFFER ||
+                           type == MALI_DT_STORAGE_BUFFER || type == MALI_DT_STORAGE_BUFFER_DYNAMIC;
+      struct mali_lbinding sb[9] = {0}, db[9] = {0};
+      for (unsigned k = 0; k < 9; k++) sb[k].type = db[k].type = MALI_DT_NONE;
+      for (unsigned k = 0, si = 0, di = 0; k < 4; k++) {
+         sb[sbind[k]] = (struct mali_lbinding){ .type = type, .count = scount[k], .slot = smap[si] * stride,
+            .stride = stride, .dyn_idx = smap[si], .imm_off = MALI_NO_IMM_SAMPLER };
+         db[dbind[k]] = (struct mali_lbinding){ .type = type, .count = dcount[k], .slot = dmap[di] * stride,
+            .stride = stride, .dyn_idx = dmap[di], .imm_off = MALI_NO_IMM_SAMPLER };
+         si += scount[k]; di += dcount[k];
+      }
+      struct mali_dsl sl = { .nbindings = 9, .b = sb }, dl = { .nbindings = 9, .b = db };
+      struct mali_hw_desc in[128], before[128], out[128], expected[128];
+      struct mali_dyn_buf din[64], dbefore[64], dout[64], dexpected[64];
+      for (unsigned k = 0; k < 128; k++) memset(&in[k], k + 1, sizeof(in[k]));
+      for (unsigned k = 0; k < 64; k++) din[k] = (struct mali_dyn_buf){0x1000 + k * 256, 96 + k};
+      memcpy(before, in, sizeof(in));
+      memcpy(dbefore, din, sizeof(din));
+      for (unsigned c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
+         memset(out, 0x55, sizeof(out)); memset(dout, 0x66, sizeof(dout));
+         memcpy(expected, out, sizeof(out)); memcpy(dexpected, dout, sizeof(dout));
+         for (unsigned j = 0; j < counts[c]; j++) {
+            for (unsigned p = 0; p < stride; p++) expected[dmap[3 + j] * stride + p] = in[smap[2 + j] * stride + p];
+            if (!stride) dexpected[dmap[3 + j]] = din[smap[2 + j]];
+         }
+         struct mali_dset src = { .layout = &sl, .cpu = (uint8_t *)in, .dyn = din, .wrote_full = true };
+         struct mali_dset dst = { .layout = &dl, .cpu = (uint8_t *)out, .dyn = dout };
+         struct mali_memory *a = (struct mali_memory *)(void *)&src, *b = (struct mali_memory *)(void *)&dst;
+         mali_dset_mark_write(&src, a); mali_dset_mark_write(&dst, b);
+         VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcArrayElement = 2,
+            .dstArrayElement = 3, .descriptorCount = counts[c] };
+         mali_dset_copy(&dst, &copy, &src);
+         CHECK(!memcmp(out, expected, sizeof(out)) && !memcmp(dout, dexpected, sizeof(dout)),
+               "sparse copy type %u count %u: values and guards", type, counts[c]);
+         CHECK(!memcmp(in, before, sizeof(in)) && !memcmp(din, dbefore, sizeof(din)),
+               "sparse copy type %u count %u: source unchanged", type, counts[c]);
+         CHECK(dst.wrote_full == storage && dst.nwrote == (storage ? 2u : 1u) && dst.wrote[0] == b &&
+               (!storage || dst.wrote[1] == a), "sparse copy type %u count %u: dependencies", type, counts[c]);
+      }
+      /* Copy disjoint descriptor ranges inside one set, with different
+       * source and destination rollover points. Guards remain unchanged. */
+      memcpy(expected, in, sizeof(in)); memcpy(dexpected, din, sizeof(din));
+      for (unsigned j = 0; j < 20; j++) {
+         for (unsigned p = 0; p < stride; p++) expected[smap[30 + j] * stride + p] = in[smap[j] * stride + p];
+         if (!stride) dexpected[smap[30 + j]] = din[smap[j]];
+      }
+      struct mali_dset set = { .layout = &sl, .cpu = (uint8_t *)in, .dyn = din };
+      VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .dstBinding = 5,
+         .dstArrayElement = 12, .descriptorCount = 20 };
+      mali_dset_copy(&set, &copy, &set);
+      CHECK(!memcmp(in, expected, sizeof(in)) && !memcmp(din, dexpected, sizeof(din)), "same-set sparse copy type %u", type);
+   }
+}
+
 static void
 test_pool_limits(unsigned arch)
 {
@@ -443,7 +589,10 @@ test_inline_template_imm(unsigned arch)
    /* inline copy: byte offsets and counts */
    VkCopyDescriptorSet cp = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = hs[0], .srcBinding = 0, .srcArrayElement = 8, .dstSet = hs[1], .dstBinding = 0,
                               .dstArrayElement = 4, .descriptorCount = 12 };
+   s->wrote_full = true;   /* simulate unrelated storage writes in the source */
    mali_update_descriptor_sets(&g_dev, 0, NULL, 1, &cp);
+   CHECK(!t->wrote_full, "inline copy keeps unrelated write overflow local to the source");
+   s->wrote_full = false;
    CHECK(!memcmp(t->cpu + 32 + 4, data + 8, 12) && t->cpu[32 + 3] == 0 && t->cpu[32 + 16] == 0, "inline copy by bytes");
    cp.descriptorCount = 40;   /* 40 bytes at src offset 8 overruns the block: ignored */
    memset(t->cpu + 32, 0, 40);
@@ -668,6 +817,8 @@ main(int argc, char **argv)
       test_inline_template_imm(a);
    }
    test_sampler_words();
+   test_copy_dependencies();
+   test_copy_runs();
    test_compile(11);
    test_compile(13);
    clock_gettime(CLOCK_MONOTONIC, &b);

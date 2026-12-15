@@ -172,6 +172,68 @@ struct opts_key {   /* everything besides the SPIR-V that changes the output */
    char mesa[24];
 };
 
+static int
+compare_spec_id(const void *a, const void *b)
+{
+   const struct mali_spec_entry *x = a, *y = b;
+   return (x->id > y->id) - (x->id < y->id);
+}
+
+/* A specialization map identifies values by constantID (unique per Vulkan).
+ * The caller may repack pData or enumerate entries in a different order.
+ * Sort scratch only, keeping the input to spirv_to_nir untouched. Small and
+ * already ordered maps need no allocation. If large-map scratch allocation
+ * fails, hashing every entry in caller order remains correct but may miss. */
+static void
+hash_specialization(blake3_hasher *h, const struct mali_compile_opts *o)
+{
+   /* Keep non-specialized keys intact. This prefix cannot be SPIR-V (first
+    * word is not the magic) or an old {id, offset, size} entry (size zero). */
+   const uint32_t prefix[] = { 0, o->nspec, 0 };
+   blake3_hasher_update(h, prefix, sizeof prefix);
+
+   uint8_t order[32];
+   const bool small = o->nspec <= sizeof order;
+   const struct mali_spec_entry *entries = o->spec;
+   struct mali_spec_entry *sorted = NULL;
+   if (small) {
+      for (unsigned i = 0; i < o->nspec; i++) {
+         unsigned j = i;
+         while (j && o->spec[order[j - 1]].id > o->spec[i].id) {
+            order[j] = order[j - 1];
+            j--;
+         }
+         order[j] = (uint8_t)i;
+      }
+   } else {
+      bool ordered = true;
+      for (unsigned i = 1; i < o->nspec; i++) {
+         if (entries[i - 1].id > entries[i].id) {
+            ordered = false;
+            break;
+         }
+      }
+      if (!ordered) {
+         const size_t count = o->nspec;
+         if (count <= SIZE_MAX / sizeof *sorted)
+            sorted = malloc(count * sizeof *sorted);
+         if (sorted) {
+            memcpy(sorted, entries, count * sizeof *sorted);
+            qsort(sorted, count, sizeof *sorted, compare_spec_id);
+            entries = sorted;
+         }
+      }
+   }
+   for (unsigned i = 0; i < o->nspec; i++) {
+      const struct mali_spec_entry *e = &entries[small ? order[i] : i];
+      const uint32_t key[] = { e->id, e->size };
+      blake3_hasher_update(h, key, sizeof key);
+      blake3_hasher_update(h, (const uint8_t *)o->spec_data + e->offset, e->size);
+   }
+   if (sorted)
+      free(sorted);
+}
+
 static void
 mkey(const struct mali_compile_opts *o, unsigned fau_reserved, unsigned push_base, char hex[65])
 {
@@ -229,15 +291,18 @@ mkey(const struct mali_compile_opts *o, unsigned fau_reserved, unsigned push_bas
    }
    const char *e = o->entry ? o->entry : "main";
    blake3_hasher_update(&h, e, strlen(e) + 1);
-   for (unsigned i = 0; i < o->nspec; i++) {   /* specialization constants change the shader */
-      blake3_hasher_update(&h, &o->spec[i], sizeof o->spec[i]);
-      blake3_hasher_update(&h, (const uint8_t *)o->spec_data + o->spec[i].offset, o->spec[i].size);
-   }
+   if (o->nspec)
+      hash_specialization(&h, o);
    blake3_hasher_update(&h, o->spirv, o->spirv_words * 4);
    uint8_t d[32];
    blake3_hasher_finalize(&h, d, 32);
-   for (int i = 0; i < 32; i++)
-      sprintf(hex + 2 * i, "%02x", d[i]);
+   /* Keep the same lowercase path encoding without 32 formatter calls. */
+   static const char digits[] = "0123456789abcdef";
+   for (unsigned i = 0; i < sizeof d; i++) {
+      hex[2 * i] = digits[d[i] >> 4];
+      hex[2 * i + 1] = digits[d[i] & 15];
+   }
+   hex[2 * sizeof d] = 0;
 }
 
 static int

@@ -139,6 +139,12 @@ eval "$CC -I$GEN -I$V/src -I$KB/include -Wno-unused-parameter -Wno-unused-functi
 $CXX -o "$OUT/t_resources" $OBJ/t_resources.o $OBJS \
    -Wl,--wrap=memset -Wl,--whole-archive -Wl,--start-group $WHOLE -Wl,--no-whole-archive $LIBS $LDSYS ${MALI_EXTRA_LD:-} -Wl,--end-group
 
+# Observe production compressed upload plans, retaining real shader materialization.
+eval "$CC -I$GEN -I$V/src -I$KB/include -Wno-unused-parameter -o $OBJ/t_native_upload.o -c $V/tests/t_native_upload.c"
+# shellcheck disable=SC2086
+$CXX -o "$OUT/t_native_upload" $OBJ/t_native_upload.o $OBJS \
+   -Wl,--wrap=mali_meta_materialize -Wl,--whole-archive -Wl,--start-group $WHOLE -Wl,--no-whole-archive $LIBS $LDSYS ${MALI_EXTRA_LD:-} -Wl,--end-group
+
 # 4c. shaderdb: offline compile statistics over a SPIR-V corpus (tools/shaderdb/run.sh).
 eval "$CC -I$GEN -I$V/src -I$KB/include -Wno-unused-parameter -o $OBJ/shaderdb.o -c $D/tools/shaderdb/shaderdb.c"
 # shellcheck disable=SC2086

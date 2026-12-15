@@ -226,8 +226,23 @@ done
 
 # M5/M7: buffers, images, views, samplers, memory binding, descriptor sets, updates, templates (white-box, static link).
 for g in v11 v13; do run "resources $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_resources"; done
+# Compressed upload objects, exact CPU copy replay and fallback decode-job counts.
+# No GPU execution: sampled pixels and decode output still need device validation.
+for g in v10 v11 v13; do run "native compressed uploads $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_native_upload"; done
+# Temporary combined validation: the staged pipeline adapter is applied here.
+for g in v10 v11 v13; do
+   run "pipeline full specialization $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g MALI_SHADER_CACHE= \
+      "$OUT/t_vk_feat" --direct "$OUT/libvulkan_mali.so" --spv-dir "$V/shader" --only spec_many
+done
 run "resources CRC v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=1 MALI_PROF=1 "$OUT/t_resources"
 run "resources CRC write mode disabled v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=write "$OUT/t_resources"
+# Count actual descriptor-copy runs as well as checking their bytes. This
+# focused host check supplements the complete Mesa-linked t_desc client.
+if [ "$SAN" = 1 ]; then
+   run "descriptor copy runs" 0 -u LD_PRELOAD python3 "$V/tests/test_descriptor_copy.py" --sanitize
+else
+   run "descriptor copy runs" 0 python3 "$V/tests/test_descriptor_copy.py"
+fi
 
 # Small narrow-texel texture matrix (Chromium path masks). The fake backend executes no shader: this proves only that every
 # variant is accepted, recorded and submitted; pixels need a phone (smoke --guest-bin). Copy-plan arithmetic is checked by t_meta.
@@ -434,7 +449,7 @@ rm -f "$GDIR/geom.jsonl"
 if [ "$SAN" = 1 ] || [ "$TSAN" = 1 ]; then
    echo "skip  build-t_*.sh tests (not sanitized)"
 else
-   for t in afbc arena bbox bc cmd compile desc earlyzs hmask image memsync meta preload_mode qpool query query_wait sample_mask txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
+   for t in afbc arena bbox bc cmd compile desc earlyzs hmask image memsync meta pipeline_spec preload_mode qpool query query_wait sample_mask txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
    for t in bc bo_registration bo_registry bopool cmd compile desc image memsync meta qpool query txf txf_cc; do run "t_$t" 0 "$V/tests/build-t_$t.sh"; done
    run "t_import_race (TSan)" 0 "$V/tests/build-t_import_race.sh"
    # Unity 2023.2 capability probe: every format it hands to vkCreateImage, and the swapchain contract (surface rows only when the tree

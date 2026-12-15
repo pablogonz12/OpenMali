@@ -398,9 +398,15 @@ image_layout(unsigned arch, const VkImageCreateInfo *ci, struct mali_image_layou
    struct mali_image_desc d;
    desc_from_ci(ci, &d);
    *is_bc = mali_bc_is_bc(ci->format);
-   /* ETC2 / EAC: the native layout stays (hardware samples it); a decoded shadow is appended after it as the blit source. Linear 2D / 3D only,
-    * anything else keeps the plain layout (no shadow, blits from it are refused as before). */
-   const bool etc2 = !*is_bc && mali_bc_is_etc2(ci->format) && !d.tiled && ci->samples == 1 &&
+   /* ETC2/EAC views sample the native plane. Restrict shadow elision to
+    * ordinary optimal textures that cannot be a blit source. Retain the
+    * existing layout for extension chains, flagged images and other uses.
+    * BC1..7 still require a decoded plane for sampling. */
+   const bool sample_upload_only =
+      ci->tiling == VK_IMAGE_TILING_OPTIMAL && !ci->flags && !ci->pNext &&
+      ci->usage == (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+   const bool etc2 = !*is_bc && mali_bc_is_etc2(ci->format) && !sample_upload_only &&
+                     !d.tiled && ci->samples == 1 &&
                      mali_bc_layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, bc) == 0;
    if (*is_bc) {
       d.tiled = false;

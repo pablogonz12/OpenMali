@@ -1,0 +1,79 @@
+{"record":"environment","date":"2026-12-15","cpu":"AMD EPYC 7763 64-Core Processor","vulkan_headers":"v1.4.363","scope":"hot-cache CPU helper, Mesa object-header stand-ins, no device or frame timing"}
+{"record":"baseline_regression","slot_memcpy_calls":1116,"slot_bytes":39680,"dynamic_memcpy_calls":0,"dynamic_bulk_bytes":0,"dynamic_scalar_elements":248}
+{"record":"baseline_regression","pass":false,"source_ref":"dd4e9c5fd6a2bd396e2ab080123fc3ff45944961","sha256":{"mali_descriptor.c":"922ee885c1a3b045b9af69d4c771a9ac00dbd5043f7902d97f51c17e3898a574","copy_path":"24c766f03af0a08088c47245b5ba10a5e1ed922bd19a1d7cac8394b0c16a100a","descriptor_fields":"c4d7eedaa2aafd0249d9e77a8c627fcfef8a3db048e3838603c65299c3321072","test_bodies":"b66cf3a1c6a6bb7b74fc1d4c219becd33845cfa76b5c04911346ca2d5e1d779d","binary":"e34cf6d189b5df6d0afe7a634b7f65bda9a2adbf2f2c5eab6931cae5fd4a5aca"}}
+{"record":"candidate_sanitized","slot_memcpy_calls":234,"slot_bytes":39680,"dynamic_memcpy_calls":36,"dynamic_bulk_bytes":3712,"dynamic_scalar_elements":16}
+{"record":"candidate_sanitized","pass":true,"source_ref":"working-tree","sha256":{"mali_descriptor.c":"4c403dc83194a286c086fb79ab161d28f0da16146758473ebff919c348c596af","copy_path":"41248e3cdbd906d795f0dc886f05369029fd9d11eefb5008029adb9d7abf78a6","descriptor_fields":"c4d7eedaa2aafd0249d9e77a8c627fcfef8a3db048e3838603c65299c3321072","test_bodies":"b66cf3a1c6a6bb7b74fc1d4c219becd33845cfa76b5c04911346ca2d5e1d779d","binary":"a8df81930368235a492ceaedcd99da33c4436308cbe911034c9bd987b473f789"}}
+{"record":"candidate_and_paired","slot_memcpy_calls":234,"slot_bytes":39680,"dynamic_memcpy_calls":36,"dynamic_bulk_bytes":3712,"dynamic_scalar_elements":16}
+{"record":"candidate_and_paired","pass":true,"source_ref":"working-tree","sha256":{"mali_descriptor.c":"4c403dc83194a286c086fb79ab161d28f0da16146758473ebff919c348c596af","copy_path":"41248e3cdbd906d795f0dc886f05369029fd9d11eefb5008029adb9d7abf78a6","descriptor_fields":"c4d7eedaa2aafd0249d9e77a8c627fcfef8a3db048e3838603c65299c3321072","test_bodies":"b66cf3a1c6a6bb7b74fc1d4c219becd33845cfa76b5c04911346ca2d5e1d779d","binary":"1a191fea5417bfed57a2b1990dc6e0b6e796e61a4d21e26825e30b876e0ee510"}}
+{"record":"candidate_and_paired","baseline_ref":"dd4e9c5fd6a2bd396e2ab080123fc3ff45944961","baseline_sha256":"922ee885c1a3b045b9af69d4c771a9ac00dbd5043f7902d97f51c17e3898a574","cpu_affinity":[0],"timing":"process CPU time, separate translation units, no copy instrumentation"}
+{"record":"candidate_and_paired","benchmark_sha256":"431a1466f96f0ded3b4e02f2565a331688b415425730818ab2927089767ee1ae","architecture":"x86_64","flags":["-std=gnu11","-O2","-Wall","-Wextra","-Werror"],"compiler":"cc (Debian 14.2.0-19) 14.2.0"}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":0,"iterations":500000,"baseline_ns":202.247,"candidate_ns":77.894,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":1,"iterations":500000,"baseline_ns":199.65,"candidate_ns":73.5,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":2,"iterations":500000,"baseline_ns":243.126,"candidate_ns":96.367,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":3,"iterations":500000,"baseline_ns":195.081,"candidate_ns":68.375,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":4,"iterations":500000,"baseline_ns":202.604,"candidate_ns":74.148,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":5,"iterations":500000,"baseline_ns":206.765,"candidate_ns":72.794,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled sparse 32","pair":6,"iterations":500000,"baseline_ns":195.878,"candidate_ns":72.775,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":0,"iterations":500000,"baseline_ns":201.49,"candidate_ns":85.526,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":1,"iterations":500000,"baseline_ns":211.083,"candidate_ns":82.431,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":2,"iterations":500000,"baseline_ns":200.398,"candidate_ns":84.688,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":3,"iterations":500000,"baseline_ns":191.488,"candidate_ns":81.538,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":4,"iterations":500000,"baseline_ns":198.551,"candidate_ns":85.293,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":5,"iterations":500000,"baseline_ns":195.222,"candidate_ns":79.043,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"combined sparse 32","pair":6,"iterations":500000,"baseline_ns":204.703,"candidate_ns":79.554,"checksum":6110642882047388352}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":0,"iterations":500000,"baseline_ns":131.953,"candidate_ns":56.479,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":1,"iterations":500000,"baseline_ns":131.151,"candidate_ns":55.051,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":2,"iterations":500000,"baseline_ns":129.183,"candidate_ns":57.183,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":3,"iterations":500000,"baseline_ns":129.426,"candidate_ns":56.893,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":4,"iterations":500000,"baseline_ns":132.083,"candidate_ns":57.144,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":5,"iterations":500000,"baseline_ns":134.48,"candidate_ns":59.302,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"dynamic sparse 32","pair":6,"iterations":500000,"baseline_ns":139.311,"candidate_ns":57.636,"checksum":4276676476215711326}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":0,"iterations":500000,"baseline_ns":202.791,"candidate_ns":87.125,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":1,"iterations":500000,"baseline_ns":198.61,"candidate_ns":131.451,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":2,"iterations":500000,"baseline_ns":197.927,"candidate_ns":75.403,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":3,"iterations":500000,"baseline_ns":196.74,"candidate_ns":76.758,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":4,"iterations":500000,"baseline_ns":202.448,"candidate_ns":75.75,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":5,"iterations":500000,"baseline_ns":197.278,"candidate_ns":78.026,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"storage sparse 32","pair":6,"iterations":500000,"baseline_ns":202.991,"candidate_ns":81.333,"checksum":17578943321927085808}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":0,"iterations":500000,"baseline_ns":13.575,"candidate_ns":14.095,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":1,"iterations":500000,"baseline_ns":13.104,"candidate_ns":14.274,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":2,"iterations":500000,"baseline_ns":13.09,"candidate_ns":21.665,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":3,"iterations":500000,"baseline_ns":14.133,"candidate_ns":37.866,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":4,"iterations":500000,"baseline_ns":13.483,"candidate_ns":13.677,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":5,"iterations":500000,"baseline_ns":13.343,"candidate_ns":14.151,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"sampled array 16","pair":6,"iterations":500000,"baseline_ns":13.234,"candidate_ns":13.355,"checksum":1126853429382138304}
+{"record":"candidate_and_paired","case":"combined array 16","pair":0,"iterations":500000,"baseline_ns":18.199,"candidate_ns":18.45,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"combined array 16","pair":1,"iterations":500000,"baseline_ns":17.994,"candidate_ns":18.634,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"combined array 16","pair":2,"iterations":500000,"baseline_ns":18.19,"candidate_ns":18.332,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"combined array 16","pair":3,"iterations":500000,"baseline_ns":18.773,"candidate_ns":18.894,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"combined array 16","pair":4,"iterations":500000,"baseline_ns":18.823,"candidate_ns":17.931,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"combined array 16","pair":5,"iterations":500000,"baseline_ns":17.848,"candidate_ns":17.979,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"combined array 16","pair":6,"iterations":500000,"baseline_ns":19.631,"candidate_ns":23.589,"checksum":12601267168951529088}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":0,"iterations":500000,"baseline_ns":9.245,"candidate_ns":9.716,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":1,"iterations":500000,"baseline_ns":9.186,"candidate_ns":9.4,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":2,"iterations":500000,"baseline_ns":8.911,"candidate_ns":9.322,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":3,"iterations":500000,"baseline_ns":9.203,"candidate_ns":9.67,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":4,"iterations":500000,"baseline_ns":9.425,"candidate_ns":9.304,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":5,"iterations":500000,"baseline_ns":9.377,"candidate_ns":9.011,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"dynamic array 16","pair":6,"iterations":500000,"baseline_ns":9.368,"candidate_ns":9.024,"checksum":5003730290978835880}
+{"record":"candidate_and_paired","case":"sampled single","pair":0,"iterations":500000,"baseline_ns":10.14,"candidate_ns":7.878,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"sampled single","pair":1,"iterations":500000,"baseline_ns":10.188,"candidate_ns":7.459,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"sampled single","pair":2,"iterations":500000,"baseline_ns":10.564,"candidate_ns":7.45,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"sampled single","pair":3,"iterations":500000,"baseline_ns":10.08,"candidate_ns":7.402,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"sampled single","pair":4,"iterations":500000,"baseline_ns":10.141,"candidate_ns":7.262,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"sampled single","pair":5,"iterations":500000,"baseline_ns":10.273,"candidate_ns":8.166,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"sampled single","pair":6,"iterations":500000,"baseline_ns":10.108,"candidate_ns":7.458,"checksum":10321055985669639712}
+{"record":"candidate_and_paired","case":"combined single","pair":0,"iterations":500000,"baseline_ns":10.419,"candidate_ns":7.573,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"combined single","pair":1,"iterations":500000,"baseline_ns":11.394,"candidate_ns":7.614,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"combined single","pair":2,"iterations":500000,"baseline_ns":10.211,"candidate_ns":8.3,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"combined single","pair":3,"iterations":500000,"baseline_ns":10.671,"candidate_ns":7.744,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"combined single","pair":4,"iterations":500000,"baseline_ns":10.665,"candidate_ns":9.698,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"combined single","pair":5,"iterations":500000,"baseline_ns":9.246,"candidate_ns":7.717,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"combined single","pair":6,"iterations":500000,"baseline_ns":9.733,"candidate_ns":7.515,"checksum":11122131101920367864}
+{"record":"candidate_and_paired","case":"dynamic single","pair":0,"iterations":500000,"baseline_ns":7.156,"candidate_ns":6.029,"checksum":4821854864154116483}
+{"record":"candidate_and_paired","case":"dynamic single","pair":1,"iterations":500000,"baseline_ns":7.603,"candidate_ns":6.241,"checksum":4821854864154116483}
+{"record":"candidate_and_paired","case":"dynamic single","pair":2,"iterations":500000,"baseline_ns":7.472,"candidate_ns":6.277,"checksum":4821854864154116483}
+{"record":"candidate_and_paired","case":"dynamic single","pair":3,"iterations":500000,"baseline_ns":7.316,"candidate_ns":6.602,"checksum":4821854864154116483}
+{"record":"candidate_and_paired","case":"dynamic single","pair":4,"iterations":500000,"baseline_ns":7.017,"candidate_ns":6.03,"checksum":4821854864154116483}
+{"record":"candidate_and_paired","case":"dynamic single","pair":5,"iterations":500000,"baseline_ns":7.151,"candidate_ns":6.763,"checksum":4821854864154116483}
+{"record":"candidate_and_paired","case":"dynamic single","pair":6,"iterations":500000,"baseline_ns":8.322,"candidate_ns":6.126,"checksum":4821854864154116483}

@@ -545,6 +545,50 @@ spec_compile(unsigned arch, const char *spv, enum mali_stage st, const struct ma
 }
 
 static void
+test_spec_many(unsigned arch, const char *dir)
+{
+   static const unsigned counts[] = {33, 96, 257};
+   for (unsigned ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+      const unsigned n = counts[ci];
+      struct mali_spec_entry entries[257], reversed[257];
+      uint32_t data[257];
+      struct { uint32_t padding, value; } packed[257];
+      for (unsigned i = 0; i < n; i++) {
+         /* Unused IDs are valid and still participate in the cache key. */
+         const uint32_t id = i == 0 ? 0 : i == 1 ? 3 : i == 2 ? 5 : UINT32_MAX - n + i;
+         entries[i] = (struct mali_spec_entry){id, i * sizeof *data, sizeof *data};
+         data[i] = i == 1 ? 2 : i == 2 ? 1 : i;
+      }
+      float r_value = 0.75f;
+      memcpy(&data[0], &r_value, sizeof r_value);
+      for (unsigned i = 0; i < n; i++) {
+         const unsigned from = n - i - 1;
+         packed[i].padding = 0xdecafbad;
+         packed[i].value = data[from];
+         reversed[i] = (struct mali_spec_entry){entries[from].id, i * sizeof *packed + sizeof(uint32_t), sizeof(uint32_t)};
+      }
+
+      struct mali_compiled cold = {0}, warm = {0}, changed = {0};
+      int r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, entries, n, data, dir, &cold);
+      CHECK(!r && !cold.cache_hit && imm_has(&cold, 0.75f), "v%u %u-entry specialization starts cold", arch, n);
+      if (!r) {
+         r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, reversed, n, packed, dir, &warm);
+         CHECK(!r && warm.cache_hit == (getenv("MALI_OPT_GCM") == NULL) &&
+               warm.bin_size == cold.bin_size && !memcmp(warm.bin, cold.bin, cold.bin_size),
+               "v%u %u-entry repacked specialization reuses the same shader", arch, n);
+         if (!r) mali_compiled_free(&warm);
+         r_value = 0.25f;
+         memcpy(&packed[n - 1].value, &r_value, sizeof r_value);
+         r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, reversed, n, packed, dir, &changed);
+         CHECK(!r && !changed.cache_hit && imm_has(&changed, 0.25f) && !imm_has(&changed, 0.75f),
+               "v%u specialization value at entry %u selects a new shader", arch, n - 1);
+         if (!r) mali_compiled_free(&changed);
+         mali_compiled_free(&cold);
+      }
+   }
+}
+
+static void
 test_spec(void)
 {
    printf("specialization constants\n");
@@ -576,11 +620,28 @@ test_spec(void)
              !spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, fe, 3, &fdata, dir, &x2) &&
              !spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, NULL, 0, NULL, dir, &x3)) {
             CHECK(imm_has(&x1, 0.25f) && imm_has(&x2, 0.75f) && imm_has(&x3, 0.25f), "v%u cache keeps default and overridden variants apart", arch);
+            /* Same IDs and bytes in a different order, with moved values and an ignored gap. */
+            struct { uint32_t blue, unused; float r; uint32_t mode; } repacked = {1, 0xdecafbad, 0.75f, 2};
+            const struct mali_spec_entry shuffled[] = {{5, 0, 4}, {0, 8, 4}, {3, 12, 4}};
+            struct mali_compiled same = {0}, changed = {0};
+            int r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, shuffled, 3, &repacked, dir, &same);
+            CHECK(!r && same.cache_hit == (getenv("MALI_OPT_GCM") == NULL) &&
+                  same.bin_size == fo.bin_size && !memcmp(same.bin, fo.bin, fo.bin_size),
+                  "v%u repacked specialization keeps the same shader and respects the GCM cache bypass", arch);
+            if (!r) mali_compiled_free(&same);
+            repacked.r = 0.25f;
+            r = spec_compile(arch, "spec.frag.spv", MALI_STAGE_FRAGMENT, shuffled, 3, &repacked, dir, &changed);
+            CHECK(!r && !changed.cache_hit && imm_has(&changed, 0.25f) && !imm_has(&changed, 0.75f),
+                  "v%u changed specialization value selects a new shader", arch);
+            if (!r) mali_compiled_free(&changed);
             mali_compiled_free(&x1); mali_compiled_free(&x2); mali_compiled_free(&x3);
          }
+         test_spec_many(arch, dir);
          char cmd[128];
          snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
          if (system(cmd)) {}
+      } else {
+         CHECK(0, "v%u specialization cache directory created", arch);
       }
       mali_compiled_free(&fd); mali_compiled_free(&fo); mali_compiled_free(&fp); mali_compiled_free(&cd); mali_compiled_free(&co);
    }
