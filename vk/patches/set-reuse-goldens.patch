@@ -1,5 +1,5 @@
 diff --git a/vk/tests/golden/vk_draw-v11.txt b/vk/tests/golden/vk_draw-v11.txt
-index fa86364..d87a5ca 100644
+index fa86364..68f02e0 100644
 --- a/vk/tests/golden/vk_draw-v11.txt
 +++ b/vk/tests/golden/vk_draw-v11.txt
 @@ -36065,7 +36065,7 @@ kick dev0 #203  (63 instructions)
@@ -106,7 +106,7 @@ index fa86364..d87a5ca 100644
 -   68 FLUSH_CACHE2   2400480000000011
 -   69 WAIT           0300000000010000
 -   72 SYNC_ADD64     3300444600000000 addr=BO2
-+    regs: r0=BO0+0xa02c0|0x4 r4=BO0+0xa02c0|0x4 r8=BO0+0xa0300^0xc00 r12=BO0+0xa0380^0x400 r16=BO0+0x9fea0 r18=BO0+0x9fea0|0x20 r20=BO0+0x9fee0 r24=BO0+0x9fe80 r33=6 r34=1 r36=7 r38=3001000 r39=70 r43=ff00ff r48=10 r50=BO0+0x9ff00|0x1 r52=BO0+0x9ff00|0x20 r54=BO944|0x10 r56=470308 r57=491000a r58=1ffff r64=HEAP3 r74=BO0+0x9fd00
++    regs: r0=BO0+0xa02c0|0x4 r4=BO0+0xa02c0|0x4 r8=BO0+0xa0300^0xc00 r12=BO0+0xa0380^0x400 r16=BO0+0x9fe80|0x20 r18=BO0+0x9fec0 r20=BO0+0x9fec0|0x20 r24=BO0+0x9fe80 r33=6 r34=1 r36=7 r38=3001000 r39=70 r43=ff00ff r48=10 r50=BO0+0x9ff00|0x1 r52=BO0+0x9ff00|0x20 r54=BO944|0x10 r56=470308 r57=491000a r58=1ffff r64=HEAP3 r74=BO0+0x9fd00
 +   58 WAIT           0300000000080000
 +   59 LOAD_MULTIPLE  140a4a00000f0028
 +   60 WAIT           0300000000010000
@@ -211,7 +211,7 @@ index fa86364..d87a5ca 100644
     54 LOAD_MULTIPLE  140a4a00000f0028
     55 WAIT           0300000000010000
 diff --git a/vk/tests/golden/vk_draw-v13.txt b/vk/tests/golden/vk_draw-v13.txt
-index 5a35817..8c29118 100644
+index 5a35817..f73f157 100644
 --- a/vk/tests/golden/vk_draw-v13.txt
 +++ b/vk/tests/golden/vk_draw-v13.txt
 @@ -36689,7 +36689,7 @@ kick dev0 #203  (67 instructions)
@@ -310,7 +310,7 @@ index 5a35817..8c29118 100644
 -    regs: r0=BO0+0xa0400|0x4 r2=BO0+0xa0400|0x4 r8=BO0+0xa0440^0xd00 r10=BO0+0xa04c0^0x800 r16=BO0+0xa0100 r18=BO0+0xa0100|0x20 r24=BO0+0x9fcc0 r26=BO0+0x9fcc0 r33=6 r34=1 r36=7 r43=ff00ff r47=3f800000 r48=BO944|0x10 r50=70 r51=10 r52=BO0+0xa0140|0x20 r54=BO0+0xa0140|0x1 r56=470308 r57=491000a r58=1ffff r59=3001000 r82=BO0+0x9fb40 r88=HEAP3
 -   66 WAIT           0300000000080000
 -   67 LOAD_MULTIPLE  140a5200000f0028
-+    regs: r0=BO0+0xa0100|0x4 r2=BO0+0xa0100|0x4 r8=BO0+0xa0140^0xd00 r10=BO0+0xa01c0^0x800 r16=BO0+0x9fce0 r18=BO0+0x9fce0|0x20 r24=BO0+0x9fcc0 r26=BO0+0x9fcc0 r33=6 r34=1 r36=7 r43=ff00ff r47=3f800000 r48=BO944|0x10 r50=70 r51=10 r52=BO0+0x9fd40|0x20 r54=BO0+0x9fd40|0x1 r56=470308 r57=491000a r58=1ffff r59=3001000 r82=BO0+0x9fb40 r88=HEAP3
++    regs: r0=BO0+0xa0100|0x4 r2=BO0+0xa0100|0x4 r8=BO0+0xa0140^0xd00 r10=BO0+0xa01c0^0x800 r16=BO0+0x9fcc0|0x20 r18=BO0+0x9fd00 r24=BO0+0x9fcc0 r26=BO0+0x9fcc0 r33=6 r34=1 r36=7 r43=ff00ff r47=3f800000 r48=BO944|0x10 r50=70 r51=10 r52=BO0+0x9fd40|0x20 r54=BO0+0x9fd40|0x1 r56=470308 r57=491000a r58=1ffff r59=3001000 r82=BO0+0x9fb40 r88=HEAP3
 +   62 WAIT           0300000000080000
 +   63 LOAD_MULTIPLE  140a5200000f0028
 +   64 WAIT           0300000000010000
