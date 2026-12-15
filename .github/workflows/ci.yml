@@ -261,10 +261,20 @@ jobs:
         run: timeout 60 vk/tests/build-t_fbd_genxml.sh
 
       - name: Apply the staged set-reuse reference changes for the validation batch
-        run: git apply --whitespace=error vk/patches/set-reuse-goldens.patch
+        run: |
+          git apply --whitespace=error vk/patches/set-reuse-goldens.patch
+          git apply --whitespace=error vk/patches/fau-verify.patch vk/patches/clear-verify.patch
 
       - name: vk/check.sh (builds the ICD, fake backend)
         run: timeout 600 vk/check.sh
+
+      - name: Test full clears and fragment constants
+        run: |
+          set -euo pipefail
+          KB_FAKE_ARCH=13 timeout 120 vk/out/native/tcmd/t_cmd13 --extra
+          timeout 120 cc -O2 -Wall -Werror -ffunction-sections -Wl,--gc-sections -Ithird_party/mesa/include -Ivk/src -Ilibkbase/include \
+            vk/tests/t_fragment_fau.c vk/src/mali_blend.c libkbase/src/draw.c libkbase/src/draw_v13.c -lm -pthread -o "$RUNNER_TEMP/test-fau"
+          MALI_DIRTY_CHECK=1 timeout 120 "$RUNNER_TEMP/test-fau"
 
       - name: Check draw list recycling
         run: bash vk/tests/test-draw-recycle.sh

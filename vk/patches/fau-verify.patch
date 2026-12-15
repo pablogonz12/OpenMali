@@ -1,0 +1,74 @@
+diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
+index 63e0648..8aade9b 100644
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -340,13 +340,18 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
+    const bool s2 = s1 && !(d->dirty & (MALI_D_SETS | MALI_D_DYNBUF));
+    o->static_same = s1;   /* emit_draw_regs skips the registers derived from the static state when the previous draw set them */
+    o->dyn_same = s2;
+-   const bool s3 = s1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !(d->dirty & (MALI_D_VP | MALI_D_PUSH));   /* FAUs reusable */
++   const bool s3 = s1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !(d->dirty & (MALI_D_VP | MALI_D_PUSH));   /* both FAUs reusable */
++   /* Vertex sysvals never enter the fragment FAU. Under s1 the fragment
++    * program, its immediates and all blend words are unchanged. A shader
++    * with no push loads also ignores a dirty graphics push block. */
++   const bool reuse_fs = s1 && (!(d->dirty & MALI_D_PUSH) || !fs->push_const_bytes);
+    if (check_dirty()) {   /* trap: whatever the mask lets us reuse must be byte-equal to what the compares would have reused */
+       const bool o1 = po && same_static(pd, d);
+       const bool o2 = o1 && same_resources(pd, d);
+       const bool o3 = o1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !memcmp(pd->vp, d->vp, sizeof d->vp) &&
+                       !memcmp(pd->push, d->push, sizeof d->push);
+-      if ((s1 && !o1) || (s2 && !o2) || (s3 && !o3)) {
++      const bool same_fs = o1 && (!fs->push_const_bytes || !memcmp(pd->push[1], d->push[1], sizeof d->push[1]));
++      if ((s1 && !o1) || (s2 && !o2) || (s3 && !o3) || (reuse_fs && !same_fs)) {
+          fprintf(stderr, "MALI_DIRTY_CHECK: mask 0x%x reuses what changed (s1 %d/%d s2 %d/%d s3 %d/%d)\n", d->dirty, s1, o1, s2, o2, s3, o3);
+          abort();
+       }
+@@ -399,19 +404,25 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
+          va_dyn = o->vst + res_alloc;
+       }
+    }
++   if (!s1 && (!spd_p || (!v13 && !spd_v) || !spd_f || !bl || !zsd))
++      return -ENOMEM;
++   vfau = ffau = NULL;
+    if (s3) {
+-      o->vfau = po->vfau; o->ffau = po->ffau;
+-      vfau = ffau = NULL;
+-      va_vfau = va_ffau = 0;
++      o->vfau_va = po->vfau_va;
++      o->vfau = po->vfau;
+    } else {
+       vfau = A(hw, FAU_BYTES(vs->fau_count), 64, &va_vfau);
+-      ffau = A(hw, FAU_BYTES(fs->fau_count), 64, &va_ffau);
+-   }
+-   if ((!s1 && (!spd_p || (!v13 && !spd_v) || !spd_f || !bl || !zsd)) || (!s3 && (!vfau || !ffau)))
+-      return -ENOMEM;
+-   o->vfau_va = s3 ? po->vfau_va : va_vfau;
+-   if (!s3) {
++      if (!vfau)
++         return -ENOMEM;
++      o->vfau_va = va_vfau;
+       o->vfau = kb_draw_fau_ptr(va_vfau, vs->fau_count);
++   }
++   if (reuse_fs) {
++      o->ffau = po->ffau;
++   } else {
++      ffau = A(hw, FAU_BYTES(fs->fau_count), 64, &va_ffau);
++      if (!ffau)
++         return -ENOMEM;
+       o->ffau = kb_draw_fau_ptr(va_ffau, fs->fau_count);
+    }
+    if (s2 && s3)
+@@ -556,8 +567,12 @@ fau:;
+       vfau[8] = d->draw_id;
+       vfau[9] = has_nonunit_divisor(g) && (d->ind_va || d->first_instance);
+    }
+-   kb_draw_fau_imm(ffau, (const uint32_t(*)[2])fs->imm, fs->nimm);
+    for (int st = 0; st < 2; st++) {
++      if (st) {
++         if (reuse_fs)
++            return 0;
++         kb_draw_fau_imm(ffau, (const uint32_t(*)[2])fs->imm, fs->nimm);
++      }
+       const struct mali_compiled *c = st ? fs : vs;
+       uint32_t *fau = st ? ffau : vfau;
+       size_t room = FAU_BYTES(c->fau_count);
