@@ -28,12 +28,22 @@ LIBS="src/panfrost/compiler/libpanfrost_compiler.a src/panfrost/compiler/midgard
 SYS="-lSPIRV-Tools-opt -lSPIRV-Tools -lz -lzstd -ldrm -lm -pthread"
 for f in $LIBS; do [ -f $f ] || { echo "missing $B/$f"; exit 1; }; done
 W="-Wno-unused-parameter -Wno-unused-function -I$V/src"
+compile_pids=()
 for f in mali_compile mali_descriptor mali_descriptor_lower mali_pipeline_layout mali_sampler; do
   eval "$CC $W -c $V/src/$f.c -o $OUT/$f.o" &
+  compile_pids+=("$!")
 done
 eval "$CC $W -c $V/tests/t_desc.c -o $OUT/t_desc.o" &
+compile_pids+=("$!")
 eval "$CC -w -I$D/libkbase/include -c $D/libkbase/src/draw.c -o $OUT/kb_draw.o" &
-wait
+compile_pids+=("$!")
+# A plain wait returns success even when a compiler failed. Do not link stale
+# objects left by an earlier unit test or a previous invocation of this helper.
+compile_failed=0
+for compile_pid in "${compile_pids[@]}"; do
+  wait "$compile_pid" || compile_failed=1
+done
+[ "$compile_failed" = 0 ] || exit 1
 # shellcheck disable=SC2086
 c++ -o "$OUT/t_desc" "$OUT/t_desc.o" "$OUT/mali_compile.o" "$OUT/mali_descriptor.o" "$OUT/mali_descriptor_lower.o" "$OUT/mali_pipeline_layout.o" "$OUT/mali_sampler.o" "$OUT/kb_draw.o" -Wl,--start-group $LIBS -Wl,--end-group $SYS
 cd "$D/.."
