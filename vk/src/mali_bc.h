@@ -108,6 +108,9 @@ void mali_bc_list_free(struct mali_bc_list *l);
  * array images: z is the layer and off.z = 0, ext.depth = 1. One job. 0, -EINVAL (bounds/alignment), -ENOMEM, -ERANGE. */
 int mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level, uint32_t layer0,
                         uint32_t nlayers, VkOffset3D off, VkExtent3D ext);
+/* Same region and validation as mali_bc_plan_decode, written to caller storage without a list allocation. */
+int mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+                            uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext);
 /* Whole image: every level, every layer (one job per level). */
 int mali_bc_plan_decode_all(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va);
 
