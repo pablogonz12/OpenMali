@@ -406,8 +406,9 @@ image_layout(unsigned arch, const VkImageCreateInfo *ci, struct mali_image_layou
       d.tiled = false;
       const VkImageFormatListCreateInfo *list = (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ?
          vk_find_struct_const(ci->pNext, IMAGE_FORMAT_LIST_CREATE_INFO) : NULL;
-      if (ci->samples != 1 || mali_bc_image_layout(ci, list, bc) != 0)
-         return -EINVAL;
+      if (ci->samples != 1) return -EINVAL;
+      int r = mali_bc_image_layout(ci, list, bc);
+      if (r) return r;
    }
    int r = mali_image_plain_layout(arch, ci, &d, mali_afbc_enabled() && !*is_bc && !etc2, lay);
    if (r || !(*is_bc || etc2))
@@ -515,13 +516,20 @@ mali_CreateImage(VkDevice _dev, const VkImageCreateInfo *ci, const VkAllocationC
    }
    struct mali_image *img = vk_image_create(&dev->vk, ci, alloc, sizeof *img);
    if (!img) return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   if (image_layout(dev_arch(dev), ci, &lay, &bc, &img->sh_lay, &is_bc) != 0) {
+   int r = image_layout(dev_arch(dev), ci, &lay, &bc, &img->sh_lay, &is_bc);
+   if (r) {
       vk_image_destroy(&dev->vk, alloc, &img->vk);
-      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      return vk_error(dev, r == -ERANGE ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
    if (has_explicit && adopt_explicit_pitch(&lay, explicit_pitch, is_bc) != 0) {
       vk_image_destroy(&dev->vk, alloc, &img->vk);
       return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+   }
+   /* maxResourceSize covers the final image, including row padding, retained
+    * blocks and all decoded planes, even when each plane fits individually. */
+   if (lay.size > MALI_MAX_RESOURCE_SIZE) {
+      vk_image_destroy(&dev->vk, alloc, &img->vk);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
    img->bc = is_bc;
    img->native_view = is_bc && mali_bc_is_etc2(ci->format);

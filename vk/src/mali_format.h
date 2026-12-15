@@ -20,6 +20,7 @@
 #define MALI_MAX_DIM_3D 2048u
 #define MALI_MAX_LAYERS 2048u
 #define MALI_MAX_MIPS   16u
+#define MALI_MAX_RESOURCE_SIZE (1ull << 31) /* VkImageFormatProperties::maxResourceSize */
 #define MALI_BUF_ALIGN  256u /* minUniform/Storage/TexelBufferOffsetAlignment */
 
 struct mali_fmt {

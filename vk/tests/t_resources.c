@@ -63,6 +63,58 @@ F(CreatePipelineLayout) F(DestroyPipelineLayout) F(DestroyDevice)
 F(CreateCommandPool) F(DestroyCommandPool) F(AllocateCommandBuffers) F(BeginCommandBuffer) F(EndCommandBuffer)
 F(CmdPipelineBarrier) F(CmdCopyBufferToImage2) F(CmdCopyImage2)
 
+/* Test creation without allocating or binding backing storage. The resource
+ * limit applies to the whole image, independently of maxMemoryAllocationSize. */
+static int
+test_image_size_limit(VkPhysicalDevice pd)
+{
+   PFN_vkGetPhysicalDeviceImageFormatProperties query =
+      (PFN_vkGetPhysicalDeviceImageFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceImageFormatProperties");
+   static const struct {
+      VkFormat format;
+      unsigned layers;
+      VkImageUsageFlags extra;
+      VkResult expected;
+      bool opposite_only;
+   } cases[] = {
+      /* Mutable BC6H has two 512 MiB shadows per layer. Transfer sources also keep 64 MiB of blocks. */
+      { VK_FORMAT_BC6H_UFLOAT_BLOCK, 2, 0, VK_SUCCESS },
+      { VK_FORMAT_BC6H_UFLOAT_BLOCK, 2, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_ERROR_OUT_OF_DEVICE_MEMORY },
+      { VK_FORMAT_BC6H_UFLOAT_BLOCK, 3, 0, VK_ERROR_OUT_OF_DEVICE_MEMORY },
+      { VK_FORMAT_BC6H_UFLOAT_BLOCK, 8, 0, VK_ERROR_OUT_OF_DEVICE_MEMORY }, /* one plane reaches 4 GiB */
+      { VK_FORMAT_BC6H_UFLOAT_BLOCK, 4, 0, VK_SUCCESS, true }, /* only one 512 MiB shadow per layer */
+      { VK_FORMAT_BC6H_UFLOAT_BLOCK, 5, 0, VK_ERROR_OUT_OF_DEVICE_MEMORY, true },
+      { VK_FORMAT_R8G8B8A8_UNORM, 8, 0, VK_SUCCESS },
+      { VK_FORMAT_R8G8B8A8_UNORM, 9, 0, VK_ERROR_OUT_OF_DEVICE_MEMORY },
+   };
+   for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+      const VkFormat sampled = VK_FORMAT_BC6H_SFLOAT_BLOCK;
+      VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                         .viewFormatCount = 1, .pViewFormats = &sampled};
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .pNext = cases[i].opposite_only ? &list : NULL,
+         .imageType = VK_IMAGE_TYPE_2D, .format = cases[i].format, .extent = {8192, 8192, 1},
+         .mipLevels = 1, .arrayLayers = cases[i].layers, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | cases[i].extra,
+      };
+      VkImageFormatProperties props;
+      CHECK(query && query(pd, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &props) == VK_SUCCESS &&
+            props.maxArrayLayers >= ci.arrayLayers && props.maxExtent.width >= ci.extent.width &&
+            props.maxExtent.height >= ci.extent.height && props.maxResourceSize == (1ull << 31), "size limit query %u", i);
+      VkImage image;
+      VkResult r = p_CreateImage(dev, &ci, NULL, &image);
+      if (r == VK_SUCCESS) {
+         VkMemoryRequirements req;
+         p_GetImageMemoryRequirements(dev, image, &req);
+         p_DestroyImage(dev, image, NULL);
+         CHECK(req.size == props.maxResourceSize, "size limit %u got %llu bytes", i, (unsigned long long)req.size);
+      }
+      CHECK(r == cases[i].expected, "size limit %u result %d expected %d", i, r, cases[i].expected);
+   }
+   return 0;
+}
+
 /* Inspect materialized frames and SSBO descriptors on the fake backend.
  * Mip 1 has 82x46 texels (21x12 BC1 blocks). The staged rows contain padding. */
 static int
@@ -116,7 +168,7 @@ test_bc_direct_upload(VkBuffer staging)
    p_CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, barrier);
    for (unsigned direct = 0; direct < 2; direct++) {
       VkBufferImageCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .bufferOffset = 256,
-         .bufferRowLength = 96, .bufferImageHeight = 52, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1 - direct, direct ? 1 : VK_REMAINING_ARRAY_LAYERS},
+         .bufferRowLength = 96, .bufferImageHeight = 52, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, direct ? 1 : VK_REMAINING_ARRAY_LAYERS},
          .imageExtent = {82, 46, 1}};
       VkCopyBufferToImageInfo2 copy = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2, .srcBuffer = staging,
          .dstImage = image[direct], .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &region};
@@ -128,9 +180,11 @@ test_bc_direct_upload(VkBuffer staging)
    barrier[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
    barrier[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
    p_CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, barrier);
-   const VkImageSubresourceLayers layer = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_REMAINING_ARRAY_LAYERS};
-   VkImageCopy2 region = {.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2, .srcSubresource = layer, .dstSubresource = layer,
-      .srcOffset = {4, 4, 0}, .dstOffset = {4, 4, 0}, .extent = {78, 42, 1}};
+   /* Distinct layer and XY origins expose an accidental source/destination swap. */
+   VkImageCopy2 region = {.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_REMAINING_ARRAY_LAYERS},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+      .srcOffset = {8, 4, 0}, .dstOffset = {4, 8, 0}, .extent = {72, 36, 1}};
    VkCopyImageInfo2 copy = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, .srcImage = image[0], .dstImage = image[1],
       .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       .regionCount = 1, .pRegions = &region};
@@ -159,12 +213,12 @@ test_bc_direct_upload(VkBuffer staging)
       const uint32_t *set = mali_device_pdev(md)->backend->va_cpu(md->kdev, d->set_va[0], 64);
       uint32_t push[12];
       memcpy(push, d->push, sizeof push);
-      uint64_t src = i ? obj[0]->va + c->array_stride + c->lv[1].off + 168 + 8 : mali_buffer_from_handle(staging)->vk.device_address + 256;
-      uint64_t dst = obj[1]->va + s->lv[1].off + (i ? s->array_stride + 4 * s->lv[1].row + 16 : 0);
+      uint64_t src = i ? obj[0]->va + c->array_stride + c->lv[1].off + 168 + 16 : mali_buffer_from_handle(staging)->vk.device_address + 256;
+      uint64_t dst = obj[1]->va + s->lv[1].off + (i ? 8 * s->lv[1].row + 16 : s->array_stride);
       CHECK(set && (((uint64_t)set[3] << 32 | set[2]) + push[0]) == src &&
             (((uint64_t)set[11] << 32 | set[10]) + push[3]) == dst && push[1] == (i ? 168u : 192u) &&
-            set[1] == push[0] + (i ? 1840u : 2280u) && set[9] == s->size &&
-            push[4] == s->lv[1].row && push[6] == 21 - i && push[7] == 12 - i && push[8] == 1, "BC direct bindings %u", i);
+            set[1] == push[0] + (i ? 1488u : 2280u) && set[9] == s->size &&
+            push[4] == s->lv[1].row && push[6] == 21 - 3 * i && push[7] == 12 - 3 * i && push[8] == 1, "BC direct bindings %u", i);
    }
    p_DestroyCommandPool(dev, pool, NULL);
    for (unsigned i = 0; i < 2; i++) {
@@ -276,26 +330,30 @@ test_bc_signed_views(unsigned arch, VkDescriptorSet set, VkSampler sampler)
    for (unsigned f = 0; f < sizeof cases / sizeof *cases; f++) {
       for (unsigned base = 0; base < 2; base++) {
          const VkFormat formats[] = {cases[f].pair[base], cases[f].pair[1 - base]};
-         /* No list, base only, and both formats explicitly listed. */
-         for (unsigned count = 0; count <= 2; count++) {
+         /* Unrestricted, base only, both, then only the opposite signedness. */
+         for (unsigned scenario = 0; scenario < 4; scenario++) {
+            const unsigned first = scenario == 3;
+            const unsigned count = first ? 1 : scenario;
             const unsigned planes = count == 1 ? 1 : 2;
             VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
-                                                .viewFormatCount = count, .pViewFormats = formats};
+                                                .viewFormatCount = count, .pViewFormats = formats + first};
             VkImageCreateInfo ci = {
                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = count ? &list : NULL,
                .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = formats[0],
                .extent = {20, 12, 1}, .mipLevels = 2, .arrayLayers = 2, .samples = VK_SAMPLE_COUNT_1_BIT,
                .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             };
+            if (first) ci.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             VkDeviceImageMemoryRequirements info = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &ci};
             VkMemoryRequirements2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
             p_GetDeviceImageMemoryRequirements(dev, &info, &pre);
             VkImage image;
             CHECK(p_CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS, "BC image %u list %u", ci.format, count);
             const struct mali_bc_layout *bc = &mali_image_from_handle(image)->bc_lay;
-            CHECK(bc->fmt && bc->fmt->vk == formats[0] &&
+            CHECK(bc->direct_upload && !bc->block_views && !bc->comp.size && !bc->shadow.base &&
+                  bc->fmt && bc->fmt->vk == formats[first] &&
                   (planes == 1 ? !bc->alternate : bc->alternate && bc->alternate->vk == formats[1]),
-                  "BC decoder pair %u list %u", ci.format, count);
+                  "BC decoder pair %u scenario %u", ci.format, scenario);
             VkMemoryRequirements req;
             p_GetImageMemoryRequirements(dev, image, &req);
             CHECK(req.memoryTypeBits && req.alignment && req.size == pre.memoryRequirements.size &&
@@ -312,7 +370,7 @@ test_bc_signed_views(unsigned arch, VkDescriptorSet set, VkSampler sampler)
             for (unsigned i = 0; i < planes; i++) {
                VkImageViewCreateInfo vi = {
                   .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
-                  .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = formats[i],
+                  .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = formats[first + i],
                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1, 1},
                };
                CHECK(p_CreateImageView(dev, &vi, NULL, &view[i]) == VK_SUCCESS, "BC view %u of %u", vi.format, ci.format);
@@ -327,14 +385,14 @@ test_bc_signed_views(unsigned arch, VkDescriptorSet set, VkSampler sampler)
                struct mali_hw_desc tex, plane;
                struct mali_fmt decoded;
                memcpy(&tex, mali_dset_from_handle(set)->cpu + 32, sizeof tex);
-               CHECK(mali_format_get(arch, cases[f].decoded[base ^ i], &decoded) && (tex.w[0] >> 10) == decoded.plane[0].hw,
-                     "BC pixel format %u of %u", formats[i], ci.format);
+               CHECK(mali_format_get(arch, cases[f].decoded[base ^ (first + i)], &decoded) && (tex.w[0] >> 10) == decoded.plane[0].hw,
+                     "BC pixel format %u of %u", formats[first + i], ci.format);
                CHECK(v->payload_entries == 1 && ((uint64_t)tex.w[5] << 32 | tex.w[4]) == v->payload_va, "BC payload");
                memcpy(&plane, v->payload, sizeof plane);
                const uint64_t va = mali_memory_from_handle(memory)->bo.gpu_va + req.alignment + bc->shadow.base +
                                    i * bc->shadow.size + bc->shadow.array_stride + bc->shadow.lv[1].off;
                CHECK(((uint64_t)plane.w[3] << 32 | plane.w[2]) == va && plane.w[4] == bc->shadow.lv[1].row,
-                     "BC plane %u of %u list %u", formats[i], ci.format, count);
+                     "BC plane %u of %u scenario %u", formats[first + i], ci.format, scenario);
                views++;
             }
             for (unsigned i = 0; i < planes; i++) p_DestroyImageView(dev, view[i], NULL);
@@ -514,6 +572,7 @@ run(void)
    LOAD(CreatePipelineLayout); LOAD(DestroyPipelineLayout); LOAD(DestroyDevice);
    struct mali_device *md = mali_device_from_handle(dev);
    const unsigned arch = mali_device_pdev(md)->gpu.arch_major;
+   if (test_image_size_limit(pd)) return 1;
 
    /* buffer */
    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096,

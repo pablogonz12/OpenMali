@@ -121,35 +121,40 @@ mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t level
    return layout_init(f, type, ext, levels, layers, false, false, o);
 }
 
+/* Only views can observe these uploads. In particular TRANSFER_SRC permits
+ * blits in the image format even if the view list excludes that format. */
 static bool
-raw_only(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list)
+sampled_upload(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list)
 {
-   /* TRANSFER_SRC permits blits in the image format, regardless of the allowed view formats. */
-   if (ci->usage != (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
-       !list || !list->viewFormatCount)
-      return false;
-   for (uint32_t i = 0; i < list->viewFormatCount; i++)
-      if (mali_bc_is_bc(list->pViewFormats[i]))
-         return false;
-   return true;
+   const VkImageCreateFlags allowed = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                                      VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                                      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+   return !(ci->flags & ~allowed) && ci->usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
+          ci->tiling == VK_IMAGE_TILING_OPTIMAL && ci->samples == VK_SAMPLE_COUNT_1_BIT && mali_bc_is_bc(ci->format) &&
+          (!ci->pNext || (list && ci->pNext == list && !list->pNext));
 }
 
 int
 mali_bc_image_layout(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list, struct mali_bc_layout *o)
 {
-   const bool blocks = (ci->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
+   bool blocks = (ci->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
    if (blocks && !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return -EINVAL;
+   const bool upload = sampled_upload(ci, list);
+   bool decoded = true;
+   /* A nonempty list is exhaustive (VkImageViewCreateInfo-pNext-01585).
+    * The block-compatible flag alone does not require retaining blocks. */
+   if (blocks && upload && list && list->viewFormatCount) {
+      blocks = decoded = false;
+      for (uint32_t i = 0; i < list->viewFormatCount; i++) {
+         if (mali_bc_is_bc(list->pViewFormats[i])) decoded = true;
+         else blocks = true;
+      }
+   }
    int r = layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, blocks,
-                       blocks && raw_only(ci, list), o);
+                       !decoded, o);
    if (r) return r;
 
-   /* Sampling only observes decoded texels. Keep the original blocks for
-    * transfers out, raw views, aliasing and unknown extension semantics. */
-   const VkImageCreateFlags allowed = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
-                                      VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-   if (!(ci->flags & ~allowed) && ci->usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
-       ci->tiling == VK_IMAGE_TILING_OPTIMAL && ci->samples == VK_SAMPLE_COUNT_1_BIT && mali_bc_is_bc(ci->format) &&
-       (!ci->pNext || (list && ci->pNext == list && !list->pNext))) {
+   if (upload && !blocks) {
       o->direct_upload = true;
       o->comp.size = 0;
       o->shadow.base = 0;
@@ -179,9 +184,18 @@ mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci
 
    /* A missing or empty view format list leaves the compatibility class unrestricted. */
    if (list && list->viewFormatCount) {
-      uint32_t i = 0;
-      while (i < list->viewFormatCount && list->pViewFormats[i] != other) i++;
-      if (i == list->viewFormatCount) return;
+      bool base = false, twin = false;
+      for (uint32_t i = 0; i < list->viewFormatCount; i++) {
+         base |= list->pViewFormats[i] == lay->fmt->vk;
+         twin |= list->pViewFormats[i] == other;
+      }
+      if (!twin) return;
+      /* Both signednesses have the same block size and decoded strides.
+       * Change the sole decoder, never the VkImage format used for copies. */
+      if (!base && sampled_upload(ci, list)) {
+         lay->fmt = mali_bc_format(other);
+         return;
+      }
    }
 
    /* Equal strides, separate 32-bit bindings. The allocation size is 64-bit. */

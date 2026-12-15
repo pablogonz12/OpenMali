@@ -13,7 +13,7 @@
  *   - Uncompressed block views read the original bytes with one texel per block. An explicit
  *     raw-only view list on a sampled upload without blits needs no decoded plane.
  *   - BC views sample the decoded shadow. Mutable UNORM/sRGB twins select the view's transfer function over the same raw bytes.
- *     BC4/5/6H signedness instead changes decoding, so a permitted alternate sampled view needs a second shadow.
+ *     BC4/5/6H signedness changes decoding. Keep a second shadow only when both interpretations can be read.
  * Plain C like mali_meta.h (only <vulkan/vulkan_core.h> for the enums). mali_bc_ref_run() is the host-pointer software reference of the shaders
  * with a pluggable block decoder (tests use Mesa's util_format_*). Shaders: shader/bc{1,4,6h,7}.comp -> mali_bc_spv.h (gen-bc-spv.sh). */
 #ifndef MALI_BC_H
@@ -80,7 +80,7 @@ struct mali_bc_surf {
    struct mali_bc_level lv[MALI_BC_MAX_MIPS];
 };
 struct mali_bc_layout {
-   const struct mali_bc_fmt *fmt;
+   const struct mali_bc_fmt *fmt; /* primary decoder, possibly the sole permitted signedness instead of the image format */
    VkImageType type;
    VkExtent3D ext;
    uint32_t levels, layers;
@@ -98,7 +98,7 @@ int mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t l
 
 /* Select aligned raw blocks and zero, one or two decoded planes for a BC image. */
 int mali_bc_image_layout(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list, struct mali_bc_layout *out);
-/* After layout_init, before reporting memory requirements or binding the image. */
+/* Select one or both signednesses after layout_init, before reporting memory requirements or binding the image. */
 void mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list);
 
 /* ---- decode planner ---- */

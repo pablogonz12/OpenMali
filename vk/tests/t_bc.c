@@ -411,10 +411,10 @@ static int gpu_run(struct gpu *g, const struct mali_bc_list *jl, uint8_t *mem, s
 
 /* Mip 1 is 14x11. Upload its bottom-right 3x2 blocks in layers or slices 1
  * and 2, using a staging offset past 4 KiB and padding between rows and slices. */
-static bool t_direct_upload(VkFormat format, bool volume, struct gpu *g)
+static bool t_direct_upload(VkFormat format, VkFormat sampled, bool volume, struct gpu *g)
 {
    const int before = g_fail;
-   const struct mali_bc_fmt *f = mali_bc_format(format);
+   const struct mali_bc_fmt *f = mali_bc_format(sampled);
    const unsigned bs = f->block_bytes, bpt = f->shadow_bpt;
    VkImageCreateInfo ci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = format, .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -423,12 +423,20 @@ static bool t_direct_upload(VkFormat format, bool volume, struct gpu *g)
       .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
    };
    struct mali_bc_layout l;
+   VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .viewFormatCount = 1, .pViewFormats = &sampled };
+   if (sampled != format) {
+      ci.pNext = &list;
+      ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      if (volume) ci.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   }
    ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-   CHECK(!mali_bc_image_layout(&ci, NULL, &l) && !l.direct_upload && l.comp.size && l.shadow.base >= l.comp.size,
+   CHECK(!mali_bc_image_layout(&ci, ci.pNext, &l) && !l.direct_upload && l.comp.size && l.shadow.base >= l.comp.size &&
+         l.fmt->vk == format && (sampled == format || l.alternate == f),
          "%s transfer source keeps compressed data", f->name);
    ci.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-   bool ok = !mali_bc_image_layout(&ci, NULL, &l) && l.direct_upload && !l.comp.size &&
-             !l.shadow.base && l.size && l.size == l.shadow.size;
+   bool ok = !mali_bc_image_layout(&ci, ci.pNext, &l) && l.direct_upload && !l.comp.size && !l.block_views &&
+             !l.shadow.base && l.size && l.size == l.shadow.size && l.fmt == f && !l.alternate;
    CHECK(ok, "%s direct layout (3D=%d)", f->name, volume);
    if (!ok) return false;
 
@@ -442,7 +450,7 @@ static bool t_direct_upload(VkFormat format, bool volume, struct gpu *g)
    uint8_t *mem = staging + prefix;
    struct mali_bc_source src = { .va = (uintptr_t)staging, .offset = 4112, .size = 4112 + 23 * bs,
                                  .row = 5 * bs, .slice = 15 * bs };
-   bcv_fill(format, 731, staging + src.offset, 23, bs, 0);
+   bcv_fill(sampled, 731, staging + src.offset, 23, bs, 0);
    const uint64_t hash = bcv_fnv(staging, prefix, BCV_FNV0);
    memset(mem, 0xaa, bytes);
    memcpy(expected, mem, bytes);
@@ -505,6 +513,25 @@ static void t_mutable_pair(VkFormat base, VkFormat twin, bool volume)
    struct mali_bc_layout *l = &im.lay;
    const char *name = l->fmt->name;
    const uint64_t single = l->size;
+   /* Raw blocks plus only the opposite decoded view. Retain the block copy,
+    * but decode just once. Blitting still needs the original signedness. */
+   const VkFormat mixed[] = {twin, l->fmt->block_bytes == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT};
+   VkImageFormatListCreateInfo raw = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                      .viewFormatCount = 2, .pViewFormats = mixed};
+   VkImageCreateInfo ri = ci;
+   ri.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   ri.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   ri.pNext = &raw;
+   struct mali_bc_layout rl;
+   struct mali_bc_job only;
+   CHECK(!mali_bc_image_layout(&ri, &raw, &rl) && rl.comp.size && rl.block_views && !rl.direct_upload &&
+         rl.fmt == mali_bc_format(twin) && !rl.alternate && rl.size == rl.comp.size + rl.shadow.size &&
+         !mali_bc_plan_decode_one(&only, &rl, 0x100000, 0, 0, 1, (VkOffset3D){0}, ri.extent) &&
+         only.fmt == rl.fmt && only.push[9] == rl.fmt->mode && !mali_bc_next_shadow(&only, &rl),
+         "%s raw plus opposite signedness", name);
+   ri.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   CHECK(!mali_bc_image_layout(&ri, &raw, &rl) && rl.comp.size && rl.fmt == l->fmt && rl.alternate == mali_bc_format(twin),
+         "%s raw plus opposite signedness and blit", name);
    mali_bc_enable_alternate(l, &ci, NULL);
    CHECK(!l->alternate && l->size == single, "%s immutable", name);
    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -676,8 +703,13 @@ static void t_direct_cases(struct gpu *g)
    unsigned passed[2] = {0};
    for (unsigned i = 0; i < 16; i++)
       for (unsigned volume = 0; volume < 2; volume++)
-         passed[volume] += t_direct_upload(g_all[i], volume, g);
+         passed[volume] += t_direct_upload(g_all[i], g_all[i], volume, g);
    CHECK(passed[0] == 16 && passed[1] == 16, "direct uploads: arrays=%u volumes=%u", passed[0], passed[1]);
+   unsigned twins = 0;
+   for (unsigned i = 8; i < 14; i++)
+      for (unsigned volume = 0; volume < 2; volume++)
+         twins += t_direct_upload(g_all[i], g_all[i ^ 1], volume, g);
+   CHECK(twins == 12, "single signedness uploads: %u of 12", twins);
 }
 
 static void t_ref(void)
