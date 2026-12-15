@@ -263,6 +263,7 @@ jobs:
       - name: Apply the staged set-reuse reference changes for the validation batch
         run: |
           git apply --whitespace=error vk/patches/set-reuse-goldens.patch
+          python3 -I vk/tests/predict_fragment_fau.py
           git apply --whitespace=error vk/patches/fau-verify.patch vk/patches/clear-verify.patch
 
       - name: vk/check.sh (builds the ICD, fake backend)
