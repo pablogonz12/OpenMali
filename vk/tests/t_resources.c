@@ -81,6 +81,13 @@ same(const void *a, const void *b, size_t n, const char *what)
 static int
 test_present_fence_ownership(struct mali_device *md)
 {
+   /* Device creation can unwind before a runtime queue exists. */
+   struct mali_device *partial = calloc(1, sizeof(*partial));
+   CHECK(partial && mali_queue_device_init(partial) == VK_SUCCESS, "partial queue init");
+   CHECK(partial->present_fence_fd == -1, "no owned fence before queue setup");
+   mali_queue_device_finish(partial);
+   free(partial);
+
    struct vk_queue *q = &md->queue.vk;
    CHECK(mali_queue_last_fence_dup(md) == -1, "new device has no present fence");
    struct mali_sync s[3];
