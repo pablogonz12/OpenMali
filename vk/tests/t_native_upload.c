@@ -60,7 +60,7 @@ minify(unsigned n, unsigned level)
 }
 
 static uint64_t
-align64(uint64_t n)
+native_upload_align64(uint64_t n)
 {
    return (n + 63) & ~63ull;
 }
@@ -122,10 +122,10 @@ oracle_layout(struct image *im, unsigned shadow_bpt)
       unsigned z = minify(im->ci.extent.depth, l);
       im->mip_offset[l] = native;
       im->row[l] = ((w + 3) / 4) * im->block_bytes;
-      if (!mali_bc_is_bc(im->ci.format)) im->row[l] = align64(im->row[l]);
+      if (!mali_bc_is_bc(im->ci.format)) im->row[l] = native_upload_align64(im->row[l]);
       im->slice_stride[l] = im->row[l] * ((h + 3) / 4);
-      native = align64(native + im->slice_stride[l] * z);
-      shadow += align64(((w + 3) & ~3u) * shadow_bpt) * ((h + 3) & ~3u) * z;
+      native = native_upload_align64(native + im->slice_stride[l] * z);
+      shadow += native_upload_align64(((w + 3) & ~3u) * shadow_bpt) * ((h + 3) & ~3u) * z;
    }
    im->layer_stride = native;
    im->native_size = native * im->ci.arrayLayers;
