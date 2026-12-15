@@ -4,10 +4,11 @@
 
 The command and emission owners can apply these patches against main at
 b501aaa09defddd3889fc3db4ec0fced5ae6e7ab. The focused draft contains
-the two patches only. If applying with the prefix snapshots from #598, use
+the patches only. If applying with the prefix snapshots from #598, use
 the combined version of split-bind.patch from validation PR #591 at
 d5e80a2ed305797f7c67489238d0757aabc38e22. Its initializer and context
-account for the tagged push pointer. Apply one version of split-bind.patch, then set-reuse.patch.
+account for the tagged push pointer. Apply one version of split-bind.patch, then
+set-reuse.patch and the paired draw reference changes.
 
 ## State ownership
 
@@ -55,6 +56,8 @@ the pinned Mesa headers available.
     git apply vk/patches/split-bind.patch
     git apply --check vk/patches/set-reuse.patch
     git apply vk/patches/set-reuse.patch
+    git apply --check vk/patches/set-reuse-goldens.patch
+    git apply vk/patches/set-reuse-goldens.patch
     timeout 120 vk/tests/build-t_cmd.sh
     mkdir -p vk/out
     timeout 120 cc -Werror -O2 -ffunction-sections -Wl,--gc-sections \
@@ -67,6 +70,16 @@ The fixture checks the selected pointers, resource entries and descriptor
 contents against independent rebuilds on v10, v11 and v13. To isolate
 the regression, run the same fixture after the first patch alone. The
 set-only case should fail its static reuse check.
+
+The accompanying reference patch is for set-reuse.patch only. The first
+203 submissions must stay byte-identical on both architectures. In #204,
+two draws still execute and both SRT pointers switch to the new table.
+The second draw reuses the first draw's shader, blend, depth and vertex
+blocks. The v11 stream drops five redundant writes (73 to 68 instructions),
+and v13 drops four (76 to 72). Descriptor allocations move by 832 and
+768 bytes, respectively. In #205 only the resulting addresses change.
+Compare newly decoded output byte for byte with these references. Reject
+any other change, including a different resource binding or draw count.
 
 Run the full offline gate and compare all six command-stream goldens. For
 timing, compare the same dxvk_frame client on both builds with the same
