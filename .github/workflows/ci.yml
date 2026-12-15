@@ -141,6 +141,20 @@ jobs:
           cc -std=gnu11 -O2 bench/mdbench/src/mdbench.c -ldl -lm -o "$RUNNER_TEMP/mdbench"
           python3 bench/mdbench/tests/test_headless.py "$RUNNER_TEMP/mdbench"
 
+      - name: Paired texelFetch readback on software Vulkan
+        run: |
+          set -euo pipefail
+          lvp=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#lvp[@]}" = 1
+          test -s "${lvp[0]}"
+          client="$RUNNER_TEMP/t_txf_pair"
+          bash vk/tests/build-t_txf_pair.sh "$client"
+          for order in combined-first image-first; do
+            VK_DRIVER_FILES="${lvp[0]}" VK_ICD_FILENAMES="${lvp[0]}" VK_LOADER_LAYERS_DISABLE='~all~' \
+              timeout -k 5s 45s "$client" llvmpipe "$order" | tee "$RUNNER_TEMP/txf-$order.log"
+            grep -Fxq "t_txf_pair: PASS $order 320 texels 1920 checks" "$RUNNER_TEMP/txf-$order.log"
+          done
+
       - name: Offscreen 4x D24S8 LOAD reference (lavapipe software, no device)
         run: bash vk/tests/check-d24s8-lavapipe.sh
       - name: Offscreen RGBA8 partial LOAD/STORE (lavapipe software, no device)

@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Repeat with the binding order reversed so a slot-specific failure is visible.
+#ifdef IMAGE_FIRST
+layout(set = 0, binding = 0) uniform texture2D separateTex;
+layout(set = 0, binding = 1) uniform sampler2D combinedTex;
+#else
+layout(set = 0, binding = 0) uniform sampler2D combinedTex;
+layout(set = 0, binding = 1) uniform texture2D separateTex;
+#endif
+layout(set = 0, binding = 2, std430) writeonly buffer Results { uvec2 pairs[]; };
+layout(push_constant) uniform Config { uint level; } pc;
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+   uint width = 16u >> pc.level;
+   uint index = (pc.level == 0u ? 0u : 256u) + uint(xy.y) * width + uint(xy.x);
+   vec2 uv = (vec2(xy) + 0.5) / float(width);
+   pairs[3u * index] = uvec2(packUnorm4x8(texelFetch(combinedTex, xy, 0)),
+                             packUnorm4x8(texelFetch(separateTex, xy, 0)));
+   pairs[3u * index + 1u] = uvec2(packUnorm4x8(texelFetch(combinedTex, xy, int(pc.level))),
+                                  packUnorm4x8(texelFetch(separateTex, xy, int(pc.level))));
+   pairs[3u * index + 2u] = uvec2(packUnorm4x8(textureLod(combinedTex, uv, float(pc.level))),
+                                  0x5a000000u + index);
+}
