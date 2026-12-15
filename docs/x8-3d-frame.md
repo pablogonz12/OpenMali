@@ -6,6 +6,21 @@ At 120 Hz a new picture is due every 8.33 ms. The CPU can record the next frame 
 
 ## Identify the game path first
 
+The [December 1 X8 pilot](https://github.com/pablogonz12/OpenMali/issues/454) recorded a specific route on build 8df52432. Unity reported D3D11 feature level 10.1 and Zink on mali-own. The launch used [Proton WineD3D](https://github.com/ValveSoftware/Proton#runtime-config-options). [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html) translates OpenGL into Vulkan. That makes the following chain the baseline for reproducing this scene.
+
+```mermaid
+flowchart TD
+    A["Megabonk via D3D11"] --> B["WineD3D and OpenGL"]
+    B --> C["Zink and Vulkan"]
+    C --> D["OpenMali and kbase"]
+    D --> E["G925 tile rendering"]
+    E --> F["Wayland and Android composition"]
+```
+
+The game layer recorded 905 updates in 20.1 seconds in a corridor. The vendor comparison was in the menu. These cannot be used to calculate a speedup. The [Steam WebHelper acceleration issue](https://github.com/pablogonz12/OpenMali/issues/450) also has its own failure mode.
+
+The guest exposed GL 3.3 and six post-processing shaders reported unsupported. Mesa lists tessellation among the additional [GL 4.0 requirements](https://docs.mesa3d.org/drivers/zink.html#opengl-4-0). Main does not expose a working tessellation path. Check the actual guest capability profile and the exact missing shader requirements before attributing the six messages to one feature. Keep unimplemented features disabled.
+
 A Linux x86-64 game using Vulkan can reach the ARM64 host via [FEX library forwarding](https://github.com/FEX-Emu/FEX/blob/main/Readme.md). A Windows D3D11 game under Wine can use [DXVK](https://github.com/doitsujin/dxvk/blob/master/README.md) to generate Vulkan calls. CPU instruction translation and graphics API translation have different costs. Check the game binary, active rendering API, loaded driver, bridge mode and actual presenting surface in the same session. A Steam WebHelper trace or a launch argument cannot establish the game's path. See #573 for the route check and #567 for comparing submitted material data.
 
 | Step | OpenMali implementation | What to measure or check |
@@ -71,7 +86,9 @@ The fixture pins the selected sources by hash, extracts the actual view assignme
 
 For BC4 the bytes `c5 7f b6 6d db b6 6d db` encode endpoints 197 and 127 and selector 6 everywhere. Unsigned interpolation produces 147. With signed endpoints -59 and 127 the same selector chooses the negative extreme, encoded as 128 by [bc4.comp](../vk/shader/bc4.comp). A byte reinterpretation would give -109. The host reference found 16 different bytes in both directions. BC5 and BC6H were checked at the planner and view level only.
 
-This finding explains the reported Megabonk colour problem only if the bad draw actually samples such a view. Compare the same character with two colour choices. Check the submitted material uniform and push bytes, texture views, final shader outputs, blend mask and render target before changing decoding. If the view never switches signedness, deprioritize this mechanism for that defect.
+For Megabonk the first check is the material multiplier. The [prior capture analysis](https://github.com/pablogonz12/OpenMali/pull/465) found a blue vector in 11 matching draws. The original issue traces the earlier material work to a CMF capture. On X8 check the four floats at offset 64 of the matching 96-byte block only after confirming the shader layout and current descriptor generation. If they are already blue with two distinct colour selections, investigate upstream material updates and binding history. If the bytes change correctly, check GPU visibility and what the shader actually reads. Never substitute a hardcoded tint.
+
+The BC mechanism could affect that material only if the bad draw actually samples such a view. Compare the same character with two colour choices. Check the submitted material uniform and push bytes, texture views, final shader outputs, blend mask and render target before changing decoding. If the view never switches signedness, deprioritize this mechanism for that defect.
 
 A possible fix uses a second decoded plane only for mutable sampled images that allow both interpretations. Account for memory at image creation and query time. Update both representations after buffer uploads and image copies, including partial edges, mip levels, layers and 3D slices. Verify simultaneous sampling in both view orders before and after updates. Measure extra memory and upload cost separately.
 
