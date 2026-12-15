@@ -107,6 +107,35 @@ mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t level
    return 0;
 }
 
+void
+mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list)
+{
+   if (lay->alternate || !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) || !(ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+      return;
+
+   VkFormat other;
+   switch (lay->fmt->vk) {
+   case VK_FORMAT_BC4_UNORM_BLOCK: other = VK_FORMAT_BC4_SNORM_BLOCK; break;
+   case VK_FORMAT_BC4_SNORM_BLOCK: other = VK_FORMAT_BC4_UNORM_BLOCK; break;
+   case VK_FORMAT_BC5_UNORM_BLOCK: other = VK_FORMAT_BC5_SNORM_BLOCK; break;
+   case VK_FORMAT_BC5_SNORM_BLOCK: other = VK_FORMAT_BC5_UNORM_BLOCK; break;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK: other = VK_FORMAT_BC6H_SFLOAT_BLOCK; break;
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK: other = VK_FORMAT_BC6H_UFLOAT_BLOCK; break;
+   default: return;
+   }
+
+   /* A missing or empty view format list leaves the compatibility class unrestricted. */
+   if (list && list->viewFormatCount) {
+      uint32_t i = 0;
+      while (i < list->viewFormatCount && list->pViewFormats[i] != other) i++;
+      if (i == list->viewFormatCount) return;
+   }
+
+   /* Equal strides, separate 32-bit bindings. The allocation size is 64-bit. */
+   lay->alternate = mali_bc_format(other);
+   lay->size += lay->shadow.size;
+}
+
 void mali_bc_list_free(struct mali_bc_list *l) { free(l->j); memset(l, 0, sizeof *l); }
 
 int
@@ -156,6 +185,16 @@ mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay,
    return 0;
 }
 
+bool
+mali_bc_next_shadow(struct mali_bc_job *job, const struct mali_bc_layout *lay)
+{
+   if (!lay->alternate || job->fmt != lay->fmt) return false;
+   job->fmt = lay->alternate;
+   job->push[9] = job->fmt->mode;
+   job->bind[1].va += lay->shadow.size;
+   return true;
+}
+
 int
 mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level, uint32_t layer0, uint32_t nlayers,
                     VkOffset3D off, VkExtent3D ext)
@@ -163,13 +202,15 @@ mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, ui
    struct mali_bc_job job;
    int r = mali_bc_plan_decode_one(&job, lay, image_va, level, layer0, nlayers, off, ext);
    if (r) return r;
-   if (l->n == l->cap) {
+   if (l->cap - l->n < (lay->alternate ? 2u : 1u)) {
       unsigned nc = l->cap ? l->cap * 2 : 8;
       struct mali_bc_job *p = realloc(l->j, nc * sizeof *p);
       if (!p) return -ENOMEM;
       l->j = p; l->cap = nc;
    }
    l->j[l->n++] = job;
+   if (mali_bc_next_shadow(&job, lay))
+      l->j[l->n++] = job;
    return 0;
 }
 

@@ -399,6 +399,8 @@ image_layout(unsigned arch, const VkImageCreateInfo *ci, struct mali_image_layou
       d.tiled = false;
       if (ci->samples != 1 || mali_bc_layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, bc) != 0)
          return -EINVAL;
+      if (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+         mali_bc_enable_alternate(bc, ci, vk_find_struct_const(ci->pNext, IMAGE_FORMAT_LIST_CREATE_INFO));
    }
    int r = mali_image_plain_layout(arch, ci, &d, mali_afbc_enabled() && !*is_bc && !etc2, lay);
    if (r || !(*is_bc || etc2))
@@ -702,6 +704,12 @@ mali_GetDeviceImageSubresourceLayout(VkDevice _dev, const VkDeviceImageSubresour
 
 /* ---- VkImageView ---- */
 
+static VkFormat
+requested_view_format(const struct mali_image_view *v)
+{
+   return v->vk.view_format ? v->vk.view_format : v->vk.format;
+}
+
 static void
 view_refresh(struct mali_image_view *v)
 {
@@ -719,10 +727,14 @@ view_refresh(struct mali_image_view *v)
       v->emitted_for_va = img->va;
       return;
    }
-   mali_view_emit(v->arch, vl, img->va, &v->vd, v->payload, v->payload_va, &v->tex);
+   /* Both BC6H variants decode to RGBA16F. Select by the original compressed view. */
+   uint64_t va = img->va;
+   if (img->bc && img->bc_lay.alternate && requested_view_format(v) == img->bc_lay.alternate->vk)
+      va += img->bc_lay.shadow.size;
+   mali_view_emit(v->arch, vl, va, &v->vd, v->payload, v->payload_va, &v->tex);
    struct mali_view_desc sd = v->vd;
    sd.storage = true;
-   mali_view_emit(v->arch, vl, img->va, &sd, v->payload, v->payload_va, &v->storage);   /* same payload, identical content */
+   mali_view_emit(v->arch, vl, va, &sd, v->payload, v->payload_va, &v->storage);   /* same payload, identical content */
    v->emitted = true;
    v->emitted_for_va = img->va;
 }
@@ -736,7 +748,7 @@ mali_CreateImageView(VkDevice _dev, const VkImageViewCreateInfo *ci, const VkAll
    if (!v) return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    v->arch = img->arch;
    v->vd = (struct mali_view_desc){
-      .format = v->vk.view_format ? v->vk.view_format : v->vk.format,
+      .format = requested_view_format(v),
       .type = v->vk.view_type,
       .aspect = v->vk.aspects,
       .base_level = v->vk.base_mip_level,
@@ -755,15 +767,13 @@ mali_CreateImageView(VkDevice _dev, const VkImageViewCreateInfo *ci, const VkAll
       v->vd.layers = v->vk.layer_count;
    }
    if (img->bc && !img->native_view) {
-      /* BC decoders write raw channel bytes. For a mutable UNORM/sRGB pair
-       * the view selects the transfer function on that same decoded plane.
-       * Equal byte counts alone do not imply identical decoding (BC4/5
-       * signedness, BC1 RGB versus RGBA, or BC6H signedness). */
+      /* Transfer-only changes reuse the base bytes. Signedness requires the
+       * second decode selected in view_refresh. */
       const struct mali_bc_fmt *base = img->bc_lay.fmt;
       const struct mali_bc_fmt *view = v->vd.format == base->vk ? NULL : mali_bc_format(v->vd.format);
-      v->vd.format = view && view->srgb != base->srgb && view->sh == base->sh &&
-                     view->mode == base->mode && view->shadow_bpt == base->shadow_bpt
-                     ? view->shadow : base->shadow;
+      const bool transfer = view && view->srgb != base->srgb && view->sh == base->sh &&
+                            view->mode == base->mode && view->shadow_bpt == base->shadow_bpt;
+      v->vd.format = view && (transfer || view == img->bc_lay.alternate) ? view->shadow : base->shadow;
       v->vd.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
    }
    v->ycbcr = v->vk.format == MALI_YCBCR_FORMAT && (v->vk.aspects & VK_IMAGE_ASPECT_PLANE_0_BIT) && (v->vk.aspects & VK_IMAGE_ASPECT_PLANE_1_BIT);

@@ -223,7 +223,11 @@ bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubreso
       e4.depth = 1;
       r = mali_bc_plan_decode_one(&job, &img->bc_lay, img->va, sub.mipLevel, sub.baseArrayLayer, sub.layerCount, o4, e4);
    }
-   return r ? r : mali_meta_list_add_bc(l, &job);
+   if (r) return r;
+   r = mali_meta_list_add_bc(l, &job);
+   if (!r && mali_bc_next_shadow(&job, &img->bc_lay))
+      r = mali_meta_list_add_bc(l, &job);
+   return r;
 }
 
 /* ---- copies ---- */
