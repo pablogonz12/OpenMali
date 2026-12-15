@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -342,7 +342,6 @@
+          abort();
+       }
+    }
+-   const unsigned vs_used = KB_VS_ATTRS + 1 + (nvb ? nvb : 1);   /* entries the vertex shader can read below the dummy sampler */
+
+    if (s1) {
+       o->spd_p = po->spd_p; o->spd_v = po->spd_v; o->spd_f = po->spd_f;
+@@ -408,7 +407,6 @@
+    }
+    if (s2 && s3)
+       return 0;
+-   (void)vs_used;
+
+    /* shader programs */
+    if (s1) {
+@@ -427,7 +425,11 @@
+
+    if (!s1) {
+       /* driver set: attributes 0..15 (unused ones filled), dummy sampler at entry 16 (all zero), buffer descriptors from entry 17 (vertex binding b = 17 + b) */
+-      memset(vsset, 0, vs_used * KB_DESC_SET_STRIDE);
++      /* Each attribute and buffer packer writes its full slot. With no
++       * vertex bindings, clear the reserved buffer slot that has no packer.
++       * The dummy sampler is always cleared separately below. */
++      if (!nvb)
++         memset(vsset + (KB_VS_ATTRS + 1) * KB_DESC_SET_STRIDE, 0, KB_DESC_SET_STRIDE);
+       for (unsigned i = 0; i < KB_VS_ATTRS; i++) {
+          uint32_t *e = (uint32_t *)(vsset + i * KB_DESC_SET_STRIDE);
+          if (i < g->nattr)
