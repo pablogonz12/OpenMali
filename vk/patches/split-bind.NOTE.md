@@ -40,6 +40,12 @@ vertex offsets and FAU contents. Neither that draw nor the next draw can
 share its static group. Unlike the approach in #163, there is no comparison
 of vertex layouts across pipeline changes.
 
+When all per-draw parameters also match, the register path only refreshes
+the vertex and fragment SRT pointers. Changed index addresses, scissor,
+viewport or other register inputs still block this shortcut. The test
+compares both emitted commands against the full register path, checks the
+target stage and pointer, and exercises both sides of an indirect draw.
+
 ## Verification
 
 Use a disposable checkout under the command and emission owners with

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
-index d9e38c5..e446e6b 100644
+index d9e38c5..7bee3f9 100644
 --- a/vk/src/mali_cs_emit.c
 +++ b/vk/src/mali_cs_emit.c
 @@ -219,8 +219,8 @@ struct ddesc {   /* per-draw GPU blocks */
@@ -69,6 +69,22 @@ index d9e38c5..e446e6b 100644
        const bool o3 = o1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !memcmp(pd->vp, d->vp, sizeof d->vp) &&
                        !memcmp(pd->push, d->push, sizeof d->push);
        if ((s1 && !o1) || (s2 && !o2) || (s3 && !o3)) {
+@@ -719,12 +728,12 @@ dwp_of(struct dwp *p, const struct mali_draw *d)
+ }
+
+ /* True when every register emit_draw_regs writes for `b` is the value the previous draw wrote, except the two SRT pointers
+- * (they follow the per-draw dynamic table). The record must renew no state group; the index-buffer fields are per-record
+- * (vkCmdBindIndexBuffer sets no dirty bit), so they are part of the key. */
++ * (they follow the sets and dynamic offsets). Set-only changes reuse the static blocks and refresh both SRT pointers.
++ * The index-buffer fields are per-record (vkCmdBindIndexBuffer sets no dirty bit), so they are part of the key. */
+ static bool
+ same_draw_words(const struct dwp *a, const struct mali_draw *b)
+ {
+-   if (!a || (b->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC | MALI_D_BIND)))
++   if (!a || (b->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VP | MALI_D_SC | MALI_D_VB)))
+       return false;
+    return a->count == b->count && a->instance_count == b->instance_count && a->first_index == b->first_index &&
+           a->first_vertex == b->first_vertex && a->first_instance == b->first_instance && a->occ_mode == b->occ_mode &&
 @@ -860,10 +869,10 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
     memcpy(&maxz, &d->vp[5], 4);
 
@@ -97,10 +113,10 @@ index 0b0b6eb..57fce06 100644
  #define MALI_D_SC     0x40u   /* scissor (a per-draw register: only the pipe block is renewed, the descriptor tables are unaffected) */
 diff --git a/vk/tests/t_set_reuse.c b/vk/tests/t_set_reuse.c
 new file mode 100644
-index 0000000..d094ecd
+index 0000000..e5ba848
 --- /dev/null
 +++ b/vk/tests/t_set_reuse.c
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,134 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Compare each descriptor reuse decision with a full, independent rebuild.
 + * Include the emitter to exercise build_draw_descs like t_draw_descs.c. */
@@ -171,7 +187,7 @@ index 0000000..d094ecd
 +   if (i == PIPE) b.gfx.attr[0].offset = 8;
 +   if (i == FIXED) b.fx.front_ccw = true;
 +   if (i == INSTANCE) b.first_instance = 7;
-+   if (i == INDIRECT) b.ind_va = 0x900000;
++   b.ind_va = i == INDIRECT ? 0x900000 : 0;
 +
 +   struct ddesc first = {0}, out = {0}, full = {0};
 +   CHECK(!build_draw_descs(&hw, &f, &a, &first, NULL, NULL));
@@ -190,6 +206,33 @@ index 0000000..d094ecd
 +      uint64_t va = address(srt + 4 * MALI_DYN_TABLE);
 +      CHECK(va >= BASE && va - BASE <= sizeof arena - KB_DESC_SET_STRIDE);
 +      CHECK(!memcmp(arena + (va - BASE), b.dyn_desc[0], KB_DESC_SET_STRIDE));
++   }
++
++   /* On a set switch, reissue both stage pointers even on the short register path.
++    * The shadow should suppress precisely the same words on the full path. */
++   if (i == SET || i == PUSH_SET) {
++      struct dwp prev;
++      dwp_of(&prev, &a);
++      CHECK(same_draw_words(&prev, &b));
++      struct cs fast = {0}, slow = {0};
++      emit_draw_regs(&fast, &hw.env, &f, &a, &first, 0x500000, 0x500100, false);
++      emit_draw_regs(&slow, &hw.env, &f, &a, &first, 0x500000, 0x500100, false);
++      unsigned n = fast.n;
++      emit_draw_regs(&fast, &hw.env, &f, &b, &out, 0x500000, 0x500100, true);
++      emit_draw_regs(&slow, &hw.env, &f, &b, &out, 0x500000, 0x500100, false);
++      CHECK(!fast.err && !slow.err && fast.n == n + 2 && fast.n == slow.n);
++      CHECK(!memcmp(fast.v, slow.v, fast.n * sizeof *fast.v));
++      uint64_t ptr = kb_draw_srt_ptr(out.vst, 1 + b.nsets);
++      unsigned vs_reg = arch == 13 ? KB13_IDVS_VERTEX_SRT : KB_IDVS_VERTEX_SRT;
++      unsigned fs_reg = arch == 13 ? KB13_IDVS_FRAGMENT_SRT : KB_IDVS_FRAGMENT_SRT;
++      CHECK(fast.v[n] == kb_cs_move48(vs_reg, ptr) && fast.v[n + 1] == kb_cs_move48(fs_reg, ptr));
++      free(fast.v);
++      free(slow.v);
++      b.index_va += 64;
++      CHECK(!same_draw_words(&prev, &b));
++      b.index_va = a.index_va;
++      b.dirty |= MALI_D_SC;
++      CHECK(!same_draw_words(&prev, &b));
 +   }
 +   return 0;
 +}
