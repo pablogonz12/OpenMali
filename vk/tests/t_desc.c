@@ -266,6 +266,71 @@ test_pool_limits(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+static unsigned view_calls, sampler_calls, generation;
+
+static int
+count_view(VkImageView view, VkDescriptorType type, struct mali_hw_desc *hw)
+{
+   view_calls++;
+   *hw = (struct mali_hw_desc){ .w = { (uint32_t)(uintptr_t)view, type, generation } };
+   return 0;
+}
+
+static int
+count_sampler(VkSampler sampler, struct mali_hw_desc *hw)
+{
+   sampler_calls++;
+   *hw = (struct mali_hw_desc){ .w = { (uint32_t)(uintptr_t)sampler, generation } };
+   return 0;
+}
+
+static void
+test_image_runs(void)
+{
+   static const struct mali_desc_res_ops ops = { .image_view = count_view, .sampler = count_sampler };
+   static const VkDescriptorType types[] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER };
+   mali_desc_set_res_ops(&ops);
+   for (unsigned t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+      const VkDescriptorType type = types[t];
+      const bool combined = type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      const bool immutable = t == 4;
+      const uint32_t stride = combined ? 2 : 1;
+      struct mali_lbinding b[2];
+      for (unsigned i = 0; i < 2; i++)
+         b[i] = (struct mali_lbinding){ .type = type, .count = 5, .slot = i * 5 * stride,
+            .stride = stride, .imm_off = immutable ? i * 5 : MALI_NO_IMM_SAMPLER };
+      struct mali_dsl layout = { .nbindings = 2, .b = b };
+      struct mali_hw_desc out[20], ref[20];
+      struct mali_dset set = { .layout = &layout, .cpu = (uint8_t *)out };
+      VkDescriptorImageInfo info[8];
+      VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstArrayElement = 1,
+         .descriptorType = type, .descriptorCount = 8, .pImageInfo = info };
+      memset(out, 0x55, sizeof out);
+      memset(ref, 0x55, sizeof ref);
+      /* Both handles repeat across the rollover. Change each independently,
+       * and change resolver output between writes to catch stale reuse. */
+      for (generation = 1; generation <= 2; generation++) {
+         const bool with_null = generation == 2 && !combined && type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+         for (unsigned i = 0; i < 8; i++) {
+            uint32_t v = with_null && i == 2 ? 0 : (i == 5 || i == 6 ? 2 : 1);
+            uint32_t h = i < 2 ? 7 : 8;
+            info[i] = (VkDescriptorImageInfo){ .imageView = (VkImageView)(uintptr_t)v, .sampler = (VkSampler)(uintptr_t)h,
+                                               .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            const unsigned slot = (i + 1) * stride;
+            ref[slot] = v ? (struct mali_hw_desc){ .w = { v, type, generation } } : (struct mali_hw_desc){0};
+            if (combined && !immutable) ref[slot + 1] = (struct mali_hw_desc){ .w = { h, generation } };
+         }
+         view_calls = sampler_calls = 0;
+         mali_dset_write(&set, &w);
+         CHECK(!memcmp(out, ref, sizeof out), "type %u image array bytes, sampler slots and guards", type);
+         CHECK(view_calls == (with_null ? 5 : 4), "type %u view runs: %u", type, view_calls);
+         CHECK(sampler_calls == (combined && !immutable ? 3 : 0), "type %u sampler runs: %u", type, sampler_calls);
+      }
+   }
+   mali_desc_set_res_ops(&k_res);
+}
+
 static void
 test_material_slices(unsigned arch)
 {
@@ -702,6 +767,7 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
+   test_image_runs();
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
       test_material_slices(a);

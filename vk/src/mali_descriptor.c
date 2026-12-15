@@ -445,6 +445,41 @@ write_buffers(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx,
    }
 }
 
+/* A view and its sampler can repeat independently. Only reuse a successful
+ * resolution within this binding slice. A later update must refresh the view
+ * again, and immutable samplers must never read the ignored sampler field. */
+static void
+write_images(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx,
+             VkDescriptorType type, const VkDescriptorImageInfo *info, uint32_t count)
+{
+   const bool write_sampler = type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->imm_off == MALI_NO_IMM_SAMPLER;
+   VkImageView last_view = VK_NULL_HANDLE;
+   VkSampler last_sampler = VK_NULL_HANDLE;
+   struct mali_hw_desc tex, sampler;
+   for (uint32_t j = 0; j < count; j++, idx++) {
+      struct mali_hw_desc *dst = slot_at(s, b->slot + idx * b->stride);
+      VkImageView v = info[j].imageView;
+      if (!v) {
+         last_view = VK_NULL_HANDLE;
+         dst[0] = (struct mali_hw_desc){0};
+      } else if (v == last_view || g_res->image_view(v, type, &tex) == 0) {
+         last_view = v;
+         dst[0] = tex;
+      } else {
+         last_view = VK_NULL_HANDLE;
+      }
+      if (write_sampler) {
+         VkSampler h = info[j].sampler;
+         if (h && (h == last_sampler || g_res->sampler(h, &sampler) == 0)) {
+            last_sampler = h;
+            dst[1] = sampler;
+         } else {
+            last_sampler = VK_NULL_HANDLE;
+         }
+      }
+   }
+}
+
 static void
 write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, const VkWriteDescriptorSet *w, uint32_t i)
 {
@@ -473,23 +508,7 @@ write_one(struct mali_dset *s, const struct mali_lbinding *b, uint32_t idx, cons
          } else if (g_res->image_view_planes && g_res->image_view_planes(ii->imageView, pl) == (int)b->ycbcr_planes) {
             for (unsigned k = 0; k < b->ycbcr_planes; k++) *slot_at(s, base + k) = pl[k];
          }
-         break;
       }
-      if (ii->imageView && g_res->image_view(ii->imageView, type, &hw) == 0)
-         *slot_at(s, base) = hw;
-      else if (!ii->imageView)
-         *slot_at(s, base) = null_hw;
-      if (b->imm_off == MALI_NO_IMM_SAMPLER && ii->sampler && g_res->sampler(ii->sampler, &hw) == 0)
-         *slot_at(s, base + 1) = hw;
-      break;
-   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-      ii = &w->pImageInfo[i];
-      if (!ii->imageView)
-         *slot_at(s, base) = null_hw;
-      else if (g_res->image_view(ii->imageView, type, &hw) == 0)
-         *slot_at(s, base) = hw;
       break;
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
@@ -536,6 +555,16 @@ mali_dset_write(struct mali_dset *s, const VkWriteDescriptorSet *w)
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
          write_buffers(s, b, elem, &w->pBufferInfo[i], n);
          break;
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         if (!b->ycbcr_planes) {
+            write_images(s, b, elem, w->descriptorType, &w->pImageInfo[i], n);
+            break;
+         }
+         /* Multi-plane combined samplers keep their dedicated resolver. */
+         /* fall through */
       default:
          for (uint32_t j = 0; j < n; j++)
             write_one(s, b, elem + j, w, i + j);
