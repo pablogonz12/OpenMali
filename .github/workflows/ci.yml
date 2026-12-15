@@ -266,6 +266,9 @@ jobs:
       - name: vk/check.sh (builds the ICD, fake backend)
         run: timeout 600 vk/check.sh
 
+      - name: Check draw list recycling
+        run: bash vk/tests/test-draw-recycle.sh
+
       - name: Inspect decoded draw streams for the validation batch
         if: always()
         run: |

@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -1531,7 +1531,7 @@
+
+ /* Standard 64 KiB pool chunks are recycled through a small process-wide free list instead of calloc/free per frame: a 3000-draw frame
+  * needs ~16 chunks, and returning them to glibc every frame cost a brk trim + fresh zero pages (page faults) on the next one. Blocks
+- * are memset individually in mali_frame_blk, so the chunks need no zeroing. At most MALI_POOL_KEEP chunks are kept (4 MiB). */
++ * are cleared by mali_frame_blk or fully overwritten by the caller. At most MALI_POOL_KEEP chunks are kept (4 MiB). */
+ #define MALI_POOL_CHUNK (64u << 10)
+ #define MALI_POOL_KEEP 64
+ static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -1584,7 +1584,7 @@
+ }
+
+ void *
+-mali_frame_blk(struct mali_frame *f, size_t n)
++mali_frame_blk_overwrite(struct mali_frame *f, size_t n)
+ {
+    n = (n + 15) & ~(size_t)15;
+    struct mali_pool *p = f->pool;
+@@ -1597,7 +1597,15 @@
+    }
+    void *r = p->mem + p->used;
+    p->used += n;
+-   memset(r, 0, n);   /* the pool is calloc'd per chunk, but blocks are small: keep padding deterministic */
++   return r;
++}
++
++void *
++mali_frame_blk(struct mali_frame *f, size_t n)
++{
++   void *r = mali_frame_blk_overwrite(f, n);
++   if (r)
++      memset(r, 0, (n + 15) & ~(size_t)15);
+    return r;
+ }
+
+--- a/vk/src/mali_cs_emit.h
++++ b/vk/src/mali_cs_emit.h
+@@ -319,6 +319,9 @@
+ int mali_frame_add_draw(struct mali_frame *f, const struct mali_draw *d);   /* full draw (preload): new blocks, dirty ALL. 0 or -ENOMEM */
+ int mali_frame_add_rec(struct mali_frame *f, const struct mali_rec *r);     /* 0 or -ENOMEM */
+ unsigned mali_frame_pool_cached(void);                                      /* test hook: recycled pool chunks parked */
++/* Only for snapshots whose caller initializes every member before publication.
++ * Recycled storage and any trailing alignment bytes are unspecified. */
++void *mali_frame_blk_overwrite(struct mali_frame *f, size_t n);
+ void *mali_frame_blk(struct mali_frame *f, size_t n);                       /* zeroed block from the frame pool, NULL on ENOMEM */
+ /* Updates the running full draw `x` (zero-initialised before the first rec of a frame) with the groups rec `r` renewed. */
+ void mali_draw_expand(struct mali_draw *x, const struct mali_rec *r);
+--- a/vk/src/mali_cmd.c
++++ b/vk/src/mali_cmd.c
+@@ -536,7 +536,7 @@
+    if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
+       d->dyn = NULL;
+    if ((m & MALI_D_DYNBUF) && cmd->ndyn) {
+-      struct mali_bdyn *bd = mali_frame_blk(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
++      struct mali_bdyn *bd = mali_frame_blk_overwrite(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
+       if (!bd)
+          return false;
+       bd->n = cmd->ndyn;
+@@ -544,7 +544,7 @@
+       d->dyn = bd;
+    }
+    if (m & MALI_D_VB) {
+-      struct mali_bvb *bb = mali_frame_blk(fr, sizeof *bb);
++      struct mali_bvb *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
+       if (!bb)
+          return false;
+       memcpy(bb->vb_va, cmd->vb_va, sizeof bb->vb_va);
+@@ -553,7 +553,7 @@
+       d->vb = bb;
+    }
+    if (m & MALI_D_SETS) {
+-      struct mali_bsets *bb = mali_frame_blk(fr, sizeof *bb);
++      struct mali_bsets *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
+       if (!bb)
+          return false;
+       bb->nsets = cmd->nsets;
+@@ -575,7 +575,7 @@
+    /* Preserve the full stage views across pipeline switches. The two tails are known
+     * zero only until the first wide graphics write. XFB always needs its address slots. */
+    if ((m & MALI_D_PUSH) && !cmd->wide_push && !xfb) {
+-      struct mali_bpush_short *bu = mali_frame_blk(fr, sizeof *bu);
++      struct mali_bpush_short *bu = mali_frame_blk_overwrite(fr, sizeof *bu);
+       if (!bu)
+          return false;
+       memcpy(bu->push[0], cmd->push[0], MALI_SHORT_PUSH);
+@@ -583,7 +583,7 @@
+       d->prefix = bu;
+       d->short_push = true;
+    } else if (m & MALI_D_PUSH) {
+-      struct mali_bpush *bu = mali_frame_blk(fr, sizeof *bu);
++      struct mali_bpush *bu = mali_frame_blk_overwrite(fr, sizeof *bu);
+       if (!bu)
+          return false;
+       memcpy(bu->push, cmd->push, sizeof bu->push);

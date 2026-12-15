@@ -990,6 +990,13 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
    VkRenderingAttachmentInfo ca;
    VkRenderingInfo ri = rendering_info(&ca, true);
    mali_CmdBeginRendering(cb, &ri);
+   /* Make stale contents visible in the following binding snapshots. */
+   struct mali_frame poison = {0};
+   void *chunk = mali_frame_blk(&poison, 8192);
+   CHECK(chunk, "binding poison");
+   if (chunk)
+      memset(chunk, 0xab, 8192);
+   mali_frame_finish(&poison);
    struct mali_dsl layout = {.dyn_count = 1};
    struct mali_dyn_buf dyn = {.va = 0x20000, .size = 128};
    struct mali_dset a = {.va = 0x10000, .bytes = 32, .arch = ARCH};
@@ -1026,6 +1033,8 @@ test_bind_snapshots(VkCommandPool pool, VkBuffer vb)
    for (unsigned i = 0; i < 7; i++) {
       mali_draw_expand(&x, &r[i]);
       CHECK(x.vb_va[0] == F.vb.gpu_va + (i < 2 ? 0 : i < 6 ? 4 : 8), "expanded vertex %u", i);
+      CHECK(!x.vb_va[1] && !x.vb_size[1] && !x.vb_stride[1] && !x.set_va[1] && !x.set_bytes[1],
+            "unused bindings inherited pool bytes %u", i);
       CHECK(x.nsets == (i != 0) && x.ndyn == (i >= 3), "expanded counts %u", i);
       if (i)
          CHECK(x.set_va[0] == (i < 3 ? a.va : b.va) && x.set_bytes[0] == (i < 3 ? a.bytes : b.bytes), "expanded set %u", i);
@@ -2172,6 +2181,14 @@ int main(int argc, char **argv)
       memset(a, 0xAB, 4096);
       mali_frame_finish(&pf);
       CHECK(mali_frame_pool_cached() == c0 + 1, "pool chunk not recycled: %u -> %u", c0, mali_frame_pool_cached());
+      /* A complete overwrite must not clear the recycled bytes first. The
+       * ordinary block API still clears every byte, after an unaligned size. */
+      uint8_t *raw = mali_frame_blk_overwrite(&pf, sizeof(struct mali_bsets));
+      CHECK(raw == a && raw && raw[0] == 0xab && raw[sizeof(struct mali_bsets) - 1] == 0xab, "overwrite block cleared");
+      uint8_t *next = mali_frame_blk(&pf, 17);
+      CHECK(next && !((uintptr_t)next & 15) && next[0] == 0 && next[16] == 0,
+            "zeroed neighbor of overwrite block");
+      mali_frame_finish(&pf);
       uint8_t *b = mali_frame_blk(&pf, 4096);
       CHECK(b == a && mali_frame_pool_cached() == c0, "pool chunk not reused (%p vs %p)", (void *)b, (void *)a);
       int nz = 0;

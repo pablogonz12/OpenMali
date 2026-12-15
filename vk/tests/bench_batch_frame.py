@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 client = Path("vk/out/arm64-ci/t_vk_draw")
-drivers = dict(zip(("previous", "without_word_skip", "without_reuse", "candidate"), map(Path, sys.argv[1:]), strict=True))
+drivers = dict(zip(("previous", "earlier", "overwrite", "recycle", "candidate"), map(Path, sys.argv[1:]), strict=True))
 cpu = min(os.sched_getaffinity(0))
 os.sched_setaffinity(0, {cpu})
 env = {k: v for k, v in os.environ.items() if not k.startswith("MALI_")}
@@ -24,10 +24,11 @@ for draws, frames in [(3000, 100), (300, 500), (30, 1000)]:
     # Each build appears in every position equally often. Each fresh client
     # discards five warmup frames and times recording and submit separately.
     # Balanced Latin square. Every ordered pair of distinct builds occurs
-    # once as immediate neighbours per block.
+    # twice as immediate neighbours per ten rounds.
     names = list(drivers)
-    orders = [[names[(base + i) % 4] for i in (0, 1, 3, 2)] for base in range(4)]
-    for pair, order in enumerate(orders * 3):
+    orders = [[names[(base + i) % 5] for i in (0, 1, 4, 2, 3)] for base in range(5)]
+    orders += [row[::-1] for row in orders]
+    for pair, order in enumerate(orders * 2):
         for key in order:
             proc = subprocess.run([client, "--direct", drivers[key], "--spv-dir", "vk/shader",
                                    "--only", "dxvk_frame"], env=env, text=True, stdout=subprocess.PIPE,
@@ -50,7 +51,7 @@ for draws, frames in [(3000, 100), (300, 500), (30, 1000)]:
         values = {k: [r[field] for r in v] for k, v in samples.items()}
         if not all(math.isfinite(x) and x > 0 for vals in values.values() for x in vals):
             raise SystemExit("invalid timing")
-        for key in ("previous", "without_word_skip", "without_reuse"):
+        for key in ("previous", "earlier", "overwrite", "recycle"):
             ratios = [a / b for a, b in zip(values["candidate"], values[key])]
             print(json.dumps(dict(draws=draws, metric=field, reference=key, before=med(values[key]),
                                   after=med(values["candidate"]), wins=sum(x < 1 for x in ratios),

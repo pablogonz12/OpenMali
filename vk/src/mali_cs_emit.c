@@ -1531,7 +1531,7 @@ struct mali_pool {
 
 /* Standard 64 KiB pool chunks are recycled through a small process-wide free list instead of calloc/free per frame: a 3000-draw frame
  * needs ~16 chunks, and returning them to glibc every frame cost a brk trim + fresh zero pages (page faults) on the next one. Blocks
- * are memset individually in mali_frame_blk, so the chunks need no zeroing. At most MALI_POOL_KEEP chunks are kept (4 MiB). */
+ * are cleared by mali_frame_blk or fully overwritten by the caller. At most MALI_POOL_KEEP chunks are kept (4 MiB). */
 #define MALI_POOL_CHUNK (64u << 10)
 #define MALI_POOL_KEEP 64
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1584,7 +1584,7 @@ mali_frame_pool_cached(void)   /* test hook: chunks parked in the free list */
 }
 
 void *
-mali_frame_blk(struct mali_frame *f, size_t n)
+mali_frame_blk_overwrite(struct mali_frame *f, size_t n)
 {
    n = (n + 15) & ~(size_t)15;
    struct mali_pool *p = f->pool;
@@ -1597,8 +1597,65 @@ mali_frame_blk(struct mali_frame *f, size_t n)
    }
    void *r = p->mem + p->used;
    p->used += n;
-   memset(r, 0, n);   /* the pool is calloc'd per chunk, but blocks are small: keep padding deterministic */
    return r;
+}
+
+void *
+mali_frame_blk(struct mali_frame *f, size_t n)
+{
+   void *r = mali_frame_blk_overwrite(f, n);
+   if (r)
+      memset(r, 0, (n + 15) & ~(size_t)15);
+   return r;
+}
+
+/* Keep at most four medium draw lists (4096 records in total, 576 KiB
+ * with 144-byte records). A FIFO preserves the order of render passes
+ * when a command buffer is recorded again. Small passes never take the
+ * lock. Only finished frames return their arrays, never a submit copy. */
+#define DRAW_LIST_MIN 256u
+#define DRAW_LIST_MAX 2048u
+#define DRAW_LIST_BUDGET 4096u
+#define DRAW_LIST_SLOTS 4u
+static struct {
+   struct mali_rec *draws;
+   unsigned cap;
+} draw_lists[DRAW_LIST_SLOTS];
+static unsigned draw_head, draw_count, draw_records;
+
+static void
+draw_list_put(struct mali_rec *draws, unsigned cap)
+{
+   if (draws && cap >= DRAW_LIST_MIN && cap <= DRAW_LIST_MAX) {
+      pthread_mutex_lock(&g_pool_lock);
+      if (draw_count < DRAW_LIST_SLOTS && cap <= DRAW_LIST_BUDGET - draw_records) {
+         unsigned tail = (draw_head + draw_count) % DRAW_LIST_SLOTS;
+         draw_lists[tail].draws = draws;
+         draw_lists[tail].cap = cap;
+         draw_count++;
+         draw_records += cap;
+         draws = NULL;
+      }
+      pthread_mutex_unlock(&g_pool_lock);
+   }
+   free(draws);
+}
+
+static struct mali_rec *
+draw_list_take(unsigned *cap)
+{
+   struct mali_rec *draws = NULL;
+   pthread_mutex_lock(&g_pool_lock);
+   if (draw_count) {
+      draws = draw_lists[draw_head].draws;
+      *cap = draw_lists[draw_head].cap;
+      draw_lists[draw_head].draws = NULL;
+      draw_records -= *cap;
+      draw_head = (draw_head + 1) % DRAW_LIST_SLOTS;
+      draw_count--;
+   }
+   pthread_mutex_unlock(&g_pool_lock);
+   return draws;
 }
 
 struct mali_rec *
@@ -1606,9 +1663,24 @@ mali_frame_draw_slot(struct mali_frame *f)
 {
    if (f->ndraws == f->cap) {
       unsigned nc = f->cap ? f->cap * 2 : 8;
-      struct mali_rec *nd = realloc(f->draws, nc * sizeof *nd);
-      if (!nd)
+      if (nc <= f->cap)
          return NULL;
+      struct mali_rec *nd = NULL;
+      if (nc == DRAW_LIST_MIN)
+         nd = draw_list_take(&nc);
+      if (nd) {
+         /* Only the committed prefix is live. Each new record is filled
+          * before ndraws advances, just as on the realloc path. */
+         memcpy(nd, f->draws, f->ndraws * sizeof *nd);
+         free(f->draws);
+      } else {
+         size_t bytes;
+         if (__builtin_mul_overflow((size_t)nc, sizeof *nd, &bytes))
+            return NULL;
+         nd = realloc(f->draws, bytes);
+         if (!nd)
+            return NULL;
+      }
       f->draws = nd;
       f->cap = nc;
    }
@@ -1721,7 +1793,7 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
 void
 mali_frame_finish(struct mali_frame *f)
 {
-   free(f->draws);
+   draw_list_put(f->draws, f->cap);
    for (struct mali_pool *p = f->pool, *n; p; p = n) {
       n = p->next;
       pool_chunk_put(p);

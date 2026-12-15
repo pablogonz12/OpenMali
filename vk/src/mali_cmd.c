@@ -536,7 +536,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
    if ((m & MALI_D_DYNBUF) && !cmd->ndyn)
       d->dyn = NULL;
    if ((m & MALI_D_DYNBUF) && cmd->ndyn) {
-      struct mali_bdyn *bd = mali_frame_blk(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
+      struct mali_bdyn *bd = mali_frame_blk_overwrite(fr, sizeof *bd + cmd->ndyn * sizeof bd->d[0]);
       if (!bd)
          return false;
       bd->n = cmd->ndyn;
@@ -544,7 +544,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       d->dyn = bd;
    }
    if (m & MALI_D_VB) {
-      struct mali_bvb *bb = mali_frame_blk(fr, sizeof *bb);
+      struct mali_bvb *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
       if (!bb)
          return false;
       memcpy(bb->vb_va, cmd->vb_va, sizeof bb->vb_va);
@@ -553,7 +553,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       d->vb = bb;
    }
    if (m & MALI_D_SETS) {
-      struct mali_bsets *bb = mali_frame_blk(fr, sizeof *bb);
+      struct mali_bsets *bb = mali_frame_blk_overwrite(fr, sizeof *bb);
       if (!bb)
          return false;
       bb->nsets = cmd->nsets;
@@ -575,7 +575,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
    /* Preserve the full stage views across pipeline switches. The two tails are known
     * zero only until the first wide graphics write. XFB always needs its address slots. */
    if ((m & MALI_D_PUSH) && !cmd->wide_push && !xfb) {
-      struct mali_bpush_short *bu = mali_frame_blk(fr, sizeof *bu);
+      struct mali_bpush_short *bu = mali_frame_blk_overwrite(fr, sizeof *bu);
       if (!bu)
          return false;
       memcpy(bu->push[0], cmd->push[0], MALI_SHORT_PUSH);
@@ -583,7 +583,7 @@ snapshot_draw(struct mali_cmd_buffer *cmd, struct mali_rec *d, uint32_t count, u
       d->prefix = bu;
       d->short_push = true;
    } else if (m & MALI_D_PUSH) {
-      struct mali_bpush *bu = mali_frame_blk(fr, sizeof *bu);
+      struct mali_bpush *bu = mali_frame_blk_overwrite(fr, sizeof *bu);
       if (!bu)
          return false;
       memcpy(bu->push, cmd->push, sizeof bu->push);

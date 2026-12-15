@@ -289,21 +289,30 @@ jobs:
       - name: 'Batch validation only: compare complete ARM64 drivers on the v13 fake backend'
         run: |
           set -euo pipefail
-          previous=8b5ccf3197db24c7c009aa3f88a56b1862843a4b
-          git merge-base --is-ancestor "$previous" HEAD
-          git diff --exit-code "$previous" HEAD -- vk/tests/t_vk_draw.c
+          previous=bbf80b4c95ce646cbbff83fbfb7bb6fad9b0df0c
+          earlier=8b5ccf3197db24c7c009aa3f88a56b1862843a4b
+          for rev in "$previous" "$earlier"; do
+            git merge-base --is-ancestor "$rev" HEAD
+            git diff --exit-code "$rev" HEAD -- vk/tests/t_vk_draw.c
+          done
           git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
-          middle=43549b67bcd1e4bc7ce6e3cae96728a85a24c225
-          git merge-base --is-ancestor "$middle" HEAD
-          reuse=d0e9eb8c192b376d11e1fed7ab5ebd6610c609b7
-          git merge-base --is-ancestor "$reuse" HEAD
-          git worktree add --detach "$RUNNER_TEMP/no-words" "$reuse"
-          git -C "$RUNNER_TEMP/no-words" diff --stat "$GITHUB_SHA" -- vk/src libkbase > "$ARM_EVIDENCE/words-change.txt"
+          git worktree add --detach "$RUNNER_TEMP/earlier" "$earlier"
+          git worktree add --detach "$RUNNER_TEMP/overwrite" "$previous"
+          git worktree add --detach "$RUNNER_TEMP/recycle" "$previous"
+          git -C "$RUNNER_TEMP/overwrite" apply "$PWD/vk/patches/record-overwrite.patch"
+          git -C "$RUNNER_TEMP/recycle" apply "$PWD/vk/patches/draw-recycle.patch"
+          for variant in overwrite recycle; do
+            git -C "$RUNNER_TEMP/$variant" diff --stat -- vk/src > "$ARM_EVIDENCE/$variant-change.txt"
+          done
+          git -C "$RUNNER_TEMP/previous" apply "$PWD/vk/patches/draw-recycle.patch"
+          git -C "$RUNNER_TEMP/previous" apply "$PWD/vk/patches/record-overwrite.patch"
+          git -C "$RUNNER_TEMP/previous" diff --exit-code "$GITHUB_SHA" -- vk/src libkbase
+          git -C "$RUNNER_TEMP/previous" apply -R "$PWD/vk/patches/record-overwrite.patch"
+          git -C "$RUNNER_TEMP/previous" apply -R "$PWD/vk/patches/draw-recycle.patch"
+          git -C "$RUNNER_TEMP/previous" diff --exit-code
           git worktree add --detach "$RUNNER_TEMP/no-vertex" HEAD
           git -C "$RUNNER_TEMP/no-vertex" apply -R vk/patches/vertex-table.patch
           git -C "$RUNNER_TEMP/no-vertex" diff --stat -- vk/src libkbase > "$ARM_EVIDENCE/vertex-change.txt"
-          git worktree add --detach "$RUNNER_TEMP/no-reuse" "$middle"
-          git -C "$RUNNER_TEMP/no-reuse" diff --stat "$GITHUB_SHA" -- vk/src libkbase > "$ARM_EVIDENCE/reuse-change.txt"
           for test_tree in "$RUNNER_TEMP/no-vertex" "$PWD"; do
             timeout 120 cc -O2 -Wall -Werror -ffunction-sections -Wl,--gc-sections \
               -Ithird_party/mesa/include -I"$test_tree/vk/src" -I"$test_tree/libkbase/include" \
@@ -320,7 +329,8 @@ jobs:
             vk/tests/t_set_reuse.c vk/src/mali_blend.c \
             libkbase/src/draw.c libkbase/src/draw_v13.c -lm -pthread -o "$RUNNER_TEMP/test-reuse"
           MALI_DIRTY_CHECK=1 timeout 120 "$RUNNER_TEMP/test-reuse" | tee "$ARM_EVIDENCE/set-reuse.log"
-          for variant in previous no-words no-reuse; do
+          bash vk/tests/test-draw-recycle.sh | tee "$ARM_EVIDENCE/draw-recycle.log"
+          for variant in previous earlier overwrite recycle; do
             tree="$RUNNER_TEMP/$variant"
             mkdir -p "$tree/third_party"
             ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
@@ -330,8 +340,9 @@ jobs:
           done
           timeout -k 5 120 python3 -I vk/tests/bench_batch_frame.py \
             "$RUNNER_TEMP/previous/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/no-words/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/no-reuse/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/earlier/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/overwrite/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/recycle/vk/out/arm64-ci/libvulkan_mali.so" \
             vk/out/arm64-ci/libvulkan_mali.so | tee "$ARM_EVIDENCE/dxvk-frame-arm.log"
 
       - name: Collect binary and build evidence
