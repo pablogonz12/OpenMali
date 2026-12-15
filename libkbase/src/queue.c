@@ -83,7 +83,7 @@ int kb_queue_create(struct kb_ctx *ctx, const struct kb_queue_opts *opts, struct
 	q->group_handle = gc.out.group_handle;
 	q->group_uid = gc.out.group_uid;
 	q->group_live = true;
-	ctx->group_faulted[q->group_handle] = false;
+	__atomic_store_n(&ctx->group_faulted[q->group_handle], false, __ATOMIC_RELAXED);
 
 	union kbase_ioctl_cs_queue_bind bd;
 	memset(&bd, 0, sizeof bd);
@@ -129,7 +129,11 @@ kb_queue_piece_instrs(uint32_t ring_size)
 
 uint64_t kb_queue_extract(const struct kb_queue *q) { DMB(); return *q->cs_extract; }
 bool kb_queue_idle(const struct kb_queue *q) { return kb_queue_extract(q) == q->insert; }
-bool kb_queue_faulted(const struct kb_queue *q) { return q->ctx->group_faulted[q->group_handle]; }
+/* Notification readers publish faults to concurrent fence waiters. */
+bool kb_queue_faulted(const struct kb_queue *q)
+{
+	return __atomic_load_n(&q->ctx->group_faulted[q->group_handle], __ATOMIC_RELAXED);
+}
 
 int kb_queue_submit(struct kb_queue *q, const uint64_t *ins, size_t n, enum kb_kick how)
 {
@@ -284,7 +288,7 @@ int kb_event_read(struct kb_ctx *ctx, struct kb_event *ev, int timeout_ms)
 			snprintf(ev->text, sizeof ev->text, "group %d unknown error type %d", ev->group, e->error_type);
 		}
 		if (ev->fatal && (unsigned)ev->group < 256)
-			ctx->group_faulted[ev->group] = true;
+			__atomic_store_n(&ctx->group_faulted[ev->group], true, __ATOMIC_RELAXED);
 		if (ev->fatal) { ctx->last_fatal = *ev; ctx->have_fatal = true; }
 		break;
 	}

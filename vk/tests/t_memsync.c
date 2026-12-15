@@ -23,6 +23,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include "mali_backend.h"
 #include "mali_crc.h"
 #include "internal.h"
@@ -51,27 +52,126 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
    return 0;
 }
 
-int __real_pthread_mutex_lock(pthread_mutex_t *);
-int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex)
+static void profile_lock_entry(void)
 {
    if (profile_clock_enabled && profile_capture_next_lock) {
       profile_lock_entry_ns = profile_clock_ns;
       profile_clock_ns += profile_next_lock_delay_ns;
       profile_capture_next_lock = false;
    }
+}
+
+int __real_pthread_mutex_lock(pthread_mutex_t *);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex)
+{
+   profile_lock_entry();
    return __real_pthread_mutex_lock(mutex);
 }
+
+int __real_pthread_mutex_trylock(pthread_mutex_t *);
+int __wrap_pthread_mutex_trylock(pthread_mutex_t *mutex)
+{
+   profile_lock_entry();
+   return __real_pthread_mutex_trylock(mutex);
+}
+
+/* Park one notification reader inside wait_lock until a second thread has
+ * checked independent fences. The watchdog only bounds a broken implementation.
+ * The test checks ordering, never scheduler timing. */
+static struct {
+   pthread_barrier_t entered;
+   int fd, release, result;
+   bool released;
+} holder = {.fd = -1};
 
 static struct kb_ctx *injected_ctx;
 int __real_kb_fence_wait_observe(struct kb_ctx *, int, int, void (*)(const struct kb_event *, void *), void *);
 int __wrap_kb_fence_wait_observe(struct kb_ctx *ctx, int fd, int timeout,
                                  void (*observe)(const struct kb_event *, void *), void *user)
 {
+   if (fd == holder.fd) {
+      pthread_barrier_wait(&holder.entered);
+      struct pollfd release = {holder.release, POLLIN, 0};
+      holder.released = poll(&release, 1, 2000) == 1 && (release.revents & POLLIN);
+   }
    return __real_kb_fence_wait_observe(injected_ctx ? injected_ctx : ctx, fd, timeout, observe, user);
 }
 
 static int fails;
 #define EXPECT(c, ...) do { if (!(c)) { fails++; printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } else { printf("ok    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static void *hold_notifications(void *arg)
+{
+   holder.result = mali_backend_kbase.fence_wait(arg, holder.fd, 20);
+   return NULL;
+}
+
+static pthread_t park_reader(struct mali_kdev *k)
+{
+   holder.fd = eventfd(1, EFD_CLOEXEC);
+   holder.release = eventfd(0, EFD_CLOEXEC);
+   pthread_t worker;
+   if (holder.fd < 0 || holder.release < 0 || pthread_barrier_init(&holder.entered, NULL, 2))
+      abort();
+   if (pthread_create(&worker, NULL, hold_notifications, k))
+      abort();
+   pthread_barrier_wait(&holder.entered);
+   return worker;
+}
+
+static void resume_reader(pthread_t worker, int expected)
+{
+   if (eventfd_write(holder.release, 1) || pthread_join(worker, NULL))
+      abort();
+   EXPECT(holder.released && holder.result == expected,
+          "independent fences completed before the notification owner was released");
+   pthread_barrier_destroy(&holder.entered);
+   close(holder.fd);
+   close(holder.release);
+   holder.fd = -1;
+}
+
+static void test_contended_wait(struct mali_kdev *k, struct mali_bo *imp, int ready)
+{
+   const struct mali_backend_ops *b = &mali_backend_kbase;
+   int pending = eventfd(0, EFD_CLOEXEC);
+   if (pending < 0)
+      abort();
+   pthread_t worker = park_reader(k);
+   unsigned n = kb_fake_memsync_count(imp->gpu_va);
+   EXPECT(b->fence_wait(k, pending, 1) == -ETIMEDOUT &&
+          kb_fake_memsync_count(imp->gpu_va) == n,
+          "pending contended wait times out without syncing imports");
+   const unsigned char value = 0xb5;
+   EXPECT(!kb_fake_gpu_write(imp->gpu_va, 0, &value, 1) &&
+          !b->fence_wait(k, ready, 1) && kb_fake_memsync_count(imp->gpu_va) == n + 1 &&
+          *(unsigned char *)imp->cpu == value,
+          "ready contended fence still invalidates observable imports");
+   EXPECT(!b->fence_wait(k, ready, -1) && kb_fake_memsync_count(imp->gpu_va) == n + 2,
+          "infinite wait on a ready fence skips the busy notification lock");
+
+   resume_reader(worker, 0);
+   close(pending);
+}
+
+static int test_contended_error(void)
+{
+   const struct mali_backend_ops *b = &mali_backend_kbase;
+   struct mali_gpu_info gi = {.arch_major = 13, .uapi_major = 1, .uapi_minor = 21, .core_count = 2};
+   struct mali_kdev *k;
+   int p[2];
+   if (b->device_create(&gi, &k) || pipe(p))
+      abort();
+   close(p[0]); /* The write end now reports POLLERR. */
+   pthread_t worker = park_reader(k);
+   EXPECT(!atomic_load(&mali_crc_off) && b->fence_wait(k, p[1], 10) == -EIO &&
+          atomic_load(&mali_crc_off) && b->device_lost(k),
+          "contended fence error loses the device and disables CRC");
+   resume_reader(worker, -EIO);
+   close(p[1]);
+   b->device_destroy(k);
+   return fails != 0;
+}
 
 struct race_ctx {
    const struct mali_backend_ops *b;
@@ -159,6 +259,8 @@ static int test_profile_wait_lock(void)
 
 int main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--contended-error"))
+      return test_contended_error();
    if (argc == 2 && !strcmp(argv[1], "--profile-wait-lock"))
       return test_profile_wait_lock();
    const struct mali_backend_ops *b = &mali_backend_kbase;
@@ -213,6 +315,7 @@ int main(int argc, char **argv)
          n = kb_fake_memsync_count(imp.gpu_va);
          EXPECT(b->fence_wait(k, event, 10) == 0 && kb_fake_memsync_count(imp.gpu_va) == n + 1,
                 "mapped import synced on blocking wait");
+         test_contended_wait(k, &imp, event);
          unsigned char mapped_value = 0x52;
          for (int i = 0; i < 3; i++) {
             mapped_value++;

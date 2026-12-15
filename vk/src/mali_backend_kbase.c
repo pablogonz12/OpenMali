@@ -919,12 +919,41 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
          left = 0;
       int slice = left > 20 ? 20 : (int)left;
       uint64_t lock_start = memprof_enabled ? memprof_now() : 0;
-      pthread_mutex_lock(&k->wait_lock);
+      int lock_err = pthread_mutex_trylock(&k->wait_lock);
+      if (lock_err && lock_err != EBUSY)
+         return -lock_err;
+      bool owns_notifications = !lock_err;
       uint64_t start = memprof_enabled ? memprof_now() : 0;
-      int r = kb_fence_wait_observe(k->ctx, fence_fd, slice, crc_observe_event, NULL);
+      int r;
+      if (owns_notifications) {
+         r = kb_fence_wait_observe(k->ctx, fence_fd, slice, crc_observe_event, NULL);
+      } else {
+         /* Another reader owns the shared notification fd. Our sync_file
+          * remains valid for this call. Wait on it alone for one slice so
+          * a ready fence need not queue behind an unrelated GPU wait.
+          * Retry notification ownership on the next slice. */
+         struct pollfd pf = {fence_fd, POLLIN, 0};
+         int n = poll(&pf, 1, slice);
+         if (n < 0)
+            r = -errno;
+         else if (!n) {
+            /* The reader may have left during poll. At the deadline
+             * pick up any fatal notification now, without blocking. */
+            r = -ETIMEDOUT;
+            if (timeout_ms >= 0 && left <= slice && !pthread_mutex_trylock(&k->wait_lock)) {
+               owns_notifications = true;
+               r = kb_fence_wait_observe(k->ctx, fence_fd, 0, crc_observe_event, NULL);
+            }
+         } else if (pf.revents & POLLNVAL)
+            r = -EBADF;
+         else if (pf.revents & (POLLERR | POLLHUP))
+            r = -EIO;
+         else
+            r = (pf.revents & POLLIN) ? 0 : -EIO;
+      }
       if (r == -EIO) {
          mali_crc_fault();
-         if (getenv("MALI_PIPE_DBG")) {
+         if (owns_notifications && getenv("MALI_PIPE_DBG")) {
             struct kb_event ev;
             while (kb_event_read(k->ctx, &ev, 0) > 0)
                fprintf(stderr, "mali_vk: after fence EIO event fatal=%d: %s\n", ev.fatal, ev.text);
@@ -935,10 +964,15 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
          mali_wait_prof.kb_ns += memprof_now() - start;
          mali_wait_prof.wait_lock_ns += start - lock_start;
       }
-      pthread_mutex_unlock(&k->wait_lock);
+      if (owns_notifications)
+         pthread_mutex_unlock(&k->wait_lock);
+      if (k->lost || kb_queue_faulted(&k->queue)) {
+         k->lost = true;
+         return -EIO;
+      }
+      if (r == -EINTR)
+         continue; /* recompute the remaining budget */
       if (r == 0) {
-         if (k->lost)
-            return -EIO;
          start = memprof_enabled ? memprof_now() : 0;
          mem_sync_bos(k, 2, SYNC_FENCE); /* blocking wait: sync observable imports and native BOs */
          if (memprof_enabled)
@@ -949,10 +983,6 @@ kbase_fence_wait(struct mali_kdev *k, int fence_fd, int timeout_ms)
          if (getenv("MALI_PIPE_DBG"))
             fprintf(stderr, "mali_vk: fence wait EIO, queue faulted=%d\n", kb_queue_faulted(&k->queue));
          k->lost = true;
-         return -EIO;
-      }
-      if (r == -ETIMEDOUT && kb_queue_faulted(&k->queue)) {
-         k->lost = true; /* another thread read the fatal notification */
          return -EIO;
       }
       if (r != -ETIMEDOUT)
