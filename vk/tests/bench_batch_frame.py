@@ -14,7 +14,8 @@ client = Path("vk/out/arm64-ci/t_vk_draw")
 drivers = dict(zip(("previous", "without_short_push", "candidate"), map(Path, sys.argv[1:]), strict=True))
 cpu = min(os.sched_getaffinity(0))
 os.sched_setaffinity(0, {cpu})
-env = dict(os.environ, MALI_BACKEND="fake", MALI_FAKE_GPU="v13")
+env = {k: v for k, v in os.environ.items() if not k.startswith("MALI_")}
+env.update(MALI_BACKEND="fake", MALI_FAKE_GPU="v13", MALI_DXVK_NO_STATS="1")
 digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 print(json.dumps({"client": digest(client), "drivers": {k: digest(v) for k, v in drivers.items()},
                   "cpu": cpu, "env": {k: v for k, v in env.items() if k.startswith("MALI_")}}), flush=True)
@@ -32,7 +33,11 @@ for draws, frames in [(3000, 100), (300, 500)]:
             result = [r for r in rows if r.get("test") == "dxvk_frame"]
             if proc.returncode or len(result) != 1 or not result[0].get("ok"):
                 raise SystemExit(f"frame test failed {key} {proc.returncode} {proc.stdout[-1000:]}")
+            if [r["device"] for r in rows if "device" in r] != ["Mali-G925 MC11 (mali-own, fake backend)"]:
+                raise SystemExit("unexpected fake GPU")
             row = result[0]
+            if row["alloc_B_per_draw"] != -1:
+                raise SystemExit("allocation stats still enabled")
             if (row["draws"], row["frames"], row["passes"]) != (draws, frames, 3):
                 raise SystemExit("workload mismatch")
             samples[key].append(row)

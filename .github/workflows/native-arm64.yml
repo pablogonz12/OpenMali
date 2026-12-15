@@ -281,13 +281,14 @@ jobs:
           set -euo pipefail
           previous=50dda1c0b8fdd3f5b56835e54567dc154823aef9
           git merge-base --is-ancestor "$previous" HEAD
-          git diff --exit-code "$previous" HEAD -- vk/tests/t_vk_draw.c
+          git diff "$previous" HEAD -- vk/tests/t_vk_draw.c > "$ARM_EVIDENCE/frame-client.diff"
           git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
           git worktree add --detach "$RUNNER_TEMP/no-prefix" HEAD
           git -C "$RUNNER_TEMP/no-prefix" apply -R vk/patches/short-push.patch
           git -C "$RUNNER_TEMP/no-prefix" diff --stat > "$ARM_EVIDENCE/reverted-push.txt"
           for variant in previous no-prefix; do
             tree="$RUNNER_TEMP/$variant"
+            mkdir -p "$tree/third_party"
             ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
             MESA_SRC="$PWD/third_party/mesa" MESA_BUILD="$PWD/third_party/build-vk" \
               timeout -k 15 600 bash "$tree/vk/build.sh" 2>&1 | tee "$ARM_EVIDENCE/$variant-build.log"

@@ -1725,7 +1725,10 @@ test_dxvk_frame(void)
       CHECK(AllocateDescriptorSets(dev, &dai, dxsets) == VK_SUCCESS, "dx sets");
       free(ls);
    }
-   alloc_stats_start();
+   /* Validation branch only. File I/O inside QueueSubmit can dominate short frames. */
+   const int count_alloc = !getenv("MALI_DXVK_NO_STATS");
+   if (count_alloc)
+      alloc_stats_start();
    double t_rec = 0, t_sub = 0, t_all = 0;
    int ok = 1;
    for (int rep = -5; ok && rep < nrep; rep++) {   /* 5 warm-up frames */
@@ -1795,7 +1798,7 @@ test_dxvk_frame(void)
    }
    printf("{\"test\":\"dxvk_frame\",\"draws\":%d,\"passes\":3,\"frames\":%d,\"ns_per_draw\":%.1f,\"record_ns_per_draw\":%.1f,\"submit_ns_per_draw\":%.1f,\"submit_ns\":%.0f,\"alloc_B_per_draw\":%.0f,\"ok\":%s}\n",
           n, nrep, t_all * 1000.0 / nrep / n, t_rec * 1000.0 / nrep / n, t_sub * 1000.0 / nrep / n, t_sub * 1000.0 / nrep,
-          (double)alloc_bytes() / (nrep + 5) / n, ok ? "true" : "false");
+          count_alloc ? (double)alloc_bytes() / (nrep + 5) / n : -1.0, ok ? "true" : "false");
    g_dxvk = 0;
    if (dxpool) DestroyDescriptorPool(dev, dxpool, NULL);
    free(dxsets);
