@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 client = Path("vk/out/arm64-ci/t_vk_draw")
-drivers = dict(zip(("previous", "without_vertex_patch", "with_stream", "candidate"), map(Path, sys.argv[1:]), strict=True))
+drivers = dict(zip(("previous", "without_vertex_patch", "without_reuse", "candidate"), map(Path, sys.argv[1:]), strict=True))
 cpu = min(os.sched_getaffinity(0))
 os.sched_setaffinity(0, {cpu})
 env = {k: v for k, v in os.environ.items() if not k.startswith("MALI_")}
@@ -50,7 +50,7 @@ for draws, frames in [(3000, 100), (300, 500), (30, 1000)]:
         values = {k: [r[field] for r in v] for k, v in samples.items()}
         if not all(math.isfinite(x) and x > 0 for vals in values.values() for x in vals):
             raise SystemExit("invalid timing")
-        for key in ("previous", "without_vertex_patch", "with_stream"):
+        for key in ("previous", "without_vertex_patch", "without_reuse"):
             ratios = [a / b for a, b in zip(values["candidate"], values[key])]
             print(json.dumps(dict(draws=draws, metric=field, reference=key, before=med(values[key]),
                                   after=med(values["candidate"]), wins=sum(x < 1 for x in ratios),

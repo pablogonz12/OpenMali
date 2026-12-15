@@ -219,8 +219,8 @@ struct ddesc {   /* per-draw GPU blocks */
    uint8_t *vsset;           /* the driver set (VS and FS share it and one SRT: the FS reads only the all-zero dummy sampler), reused by every draw with the same static state */
    uint64_t vsset_va;
    uint32_t bl23[2];         /* words 2..3 of the blend descriptor (CPU copy: the arena is write-combined, never read back) */
-   bool static_same;         /* this draw's static state (pipeline, FX, bound sets, firstInstance) equals the previous draw's (s1) */
-   bool dyn_same;            /* ... and so do its dynamic offsets (s2) */
+   bool static_same;         /* this draw's static state (pipeline, FX, vertex buffers, firstInstance) equals the previous draw's (s1) */
+   bool dyn_same;            /* ... and so do its sets and dynamic offsets (s2) */
 };
 
 static bool
@@ -274,19 +274,28 @@ check_dirty(void)
    return c;
 }
 
-/* Draws that differ only in counts / dynamic offsets / push constants / viewport share the pipeline-derived blocks (shader program
+/* Draws that differ only in counts / sets / dynamic offsets / push constants / viewport share the pipeline-derived blocks (shader program
  * descriptors, blend, depth-stencil): `a` is the previous draw of the frame. Everything these blocks are built from is compared. */
 static bool
 same_static(const struct mali_draw *a, const struct mali_draw *b)
 {
    if (!a || memcmp(&a->gfx, &b->gfx, sizeof a->gfx) || memcmp(&a->fx, &b->fx, sizeof a->fx))
       return false;
-   if (a->nsets != b->nsets || a->ndyn != b->ndyn || a->first_instance != b->first_instance)
+   if (a->first_instance != b->first_instance)
       return false;
    if (memcmp(a->vb_va, b->vb_va, sizeof a->vb_va) || memcmp(a->vb_size, b->vb_size, sizeof a->vb_size) ||
        (a->gfx.dyn_stride && memcmp(a->vb_stride, b->vb_stride, sizeof a->vb_stride)))   /* a stride change between draws rebuilds the shared driver set */
       return false;
-   return !memcmp(a->set_va, b->set_va, b->nsets * sizeof b->set_va[0]) && !memcmp(a->set_bytes, b->set_bytes, b->nsets * sizeof b->set_bytes[0]);
+   return true;
+}
+
+static bool
+same_resources(const struct mali_draw *a, const struct mali_draw *b)
+{
+   if (a->nsets != b->nsets || a->ndyn != b->ndyn)
+      return false;
+   return !memcmp(a->set_va, b->set_va, b->nsets * sizeof b->set_va[0]) && !memcmp(a->set_bytes, b->set_bytes, b->nsets * sizeof b->set_bytes[0]) &&
+          !memcmp(a->dyn_desc, b->dyn_desc, b->ndyn * sizeof b->dyn_desc[0]);
 }
 
 static int
@@ -324,17 +333,17 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
    /* s1/s2/s3 from the record-time dirty mask (no state compares). first_instance is a per-draw parameter.
     * A GPU-read indirect draw (`ind_va`) never reuses: its arguments are unknown at build, so the FAU block that carries
     * BaseVertex/BaseInstance is patched per draw by the command stream (emit_draw_regs) and must not be shared. */
-   const bool s1 = po && pd && !d->ind_va && !pd->ind_va && !(d->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_BIND)) &&
+   const bool s1 = po && pd && !d->ind_va && !pd->ind_va && !(d->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VB)) &&
                    pd->first_instance == d->first_instance;
-   /* s1: static state incl. first_instance, vertex buffers and bound sets: shader programs, blend, depth-stencil and the driver set are reused.
-    * s2: also the same dynamic offsets: the SRT and dynamic table are reused too. */
-   const bool s2 = s1 && !(d->dirty & MALI_D_DYNBUF);
+   /* s1: static state incl. first_instance and vertex buffers: shader programs, blend, depth-stencil and the driver set are reused.
+    * s2: also the same bound sets and dynamic offsets: the SRT and dynamic table are reused too. */
+   const bool s2 = s1 && !(d->dirty & (MALI_D_SETS | MALI_D_DYNBUF));
    o->static_same = s1;   /* emit_draw_regs skips the registers derived from the static state when the previous draw set them */
    o->dyn_same = s2;
    const bool s3 = s1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !(d->dirty & (MALI_D_VP | MALI_D_PUSH));   /* FAUs reusable */
    if (check_dirty()) {   /* trap: whatever the mask lets us reuse must be byte-equal to what the compares would have reused */
       const bool o1 = po && same_static(pd, d);
-      const bool o2 = o1 && !memcmp(pd->dyn_desc, d->dyn_desc, d->ndyn * sizeof d->dyn_desc[0]);
+      const bool o2 = o1 && same_resources(pd, d);
       const bool o3 = o1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !memcmp(pd->vp, d->vp, sizeof d->vp) &&
                       !memcmp(pd->push, d->push, sizeof d->push);
       if ((s1 && !o1) || (s2 && !o2) || (s3 && !o3)) {
@@ -862,10 +871,10 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
    memcpy(&maxz, &d->vp[5], 4);
 
    /* The registers derived from the static state (shader programs, blend, depth-stencil, the frame's tiler/FBD pointers) are re-emitted
-    * only when this draw's record says the previous draw of the frame did not already write the identical values: MALI_D_PIPE/FX/BIND
+    * only when this draw's record says the previous draw of the frame did not already write the identical values: MALI_D_PIPE/FX/VB
     * clean and the same firstInstance (`static_same`, the same predicate build_draw_descs reuses the blocks with). The hardware keeps
     * the last write, and the `known` shadow would have suppressed an identical value anyway, so the command stream is unchanged.
-    * The SRT pointers follow the per-draw dynamic table, so they belong to the `dyn_same` group instead. */
+    * The SRT pointers follow the bound sets and per-draw dynamic table, so they belong to the `dyn_same` group instead. */
    if (!v13) {
       if (!o->dyn_same) {
          M48(c, KB_IDVS_VERTEX_SRT, kb_draw_srt_ptr(o->vst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
