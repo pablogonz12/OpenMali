@@ -1,0 +1,91 @@
+diff --git a/vk/src/mali_cmd.c b/vk/src/mali_cmd.c
+index 718ac42..d1793e4 100644
+--- a/vk/src/mali_cmd.c
++++ b/vk/src/mali_cmd.c
+@@ -1846,19 +1846,13 @@ mali_CmdClearAttachments(VkCommandBuffer h, uint32_t na, const VkClearAttachment
+          f->colour.clear = true;   /* a loadOp CLEAR patch of the FBD */
+          memcpy(f->colour.clear_color, att[i].clearValue.color.float32, sizeof f->colour.clear_color);
+       }
+-      if (att[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+-         if (!f->has_zs) {
+-            unsupported(cmd, "depth clear without depth attachment");
+-            return;
+-         }
++      /* A missing view has no effect on that aspect alone, just as on
++       * the quad path. Keep the other aspect and later attachments. */
++      if (f->has_zs && (att[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+          f->zs.clear = true;
+          f->zs.clear_depth = att[i].clearValue.depthStencil.depth;
+       }
+-      if (att[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+-         if (!f->has_st) {
+-            unsupported(cmd, "stencil clear without stencil attachment");
+-            return;
+-         }
++      if (f->has_st && (att[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+          f->st.clear = true;
+          f->st.clear_stencil = (uint8_t)att[i].clearValue.depthStencil.stencil;
+       }
+diff --git a/vk/tests/t_cmd.c b/vk/tests/t_cmd.c
+index aec07c1..3889f3d 100644
+--- a/vk/tests/t_cmd.c
++++ b/vk/tests/t_cmd.c
+@@ -1394,6 +1394,50 @@ test_stencil_store_stride_baseline(void)
+ }
+
+ /* Exercise the producer, not just a hand-constructed mali_frame. */
++/* The full-area fold must ignore absent aspects individually. Use non-overlapping
++ * 4x views (5 = colour, 9 = D32F + S8) and the same view for both Z/S aspects. */
++static void
++test_clear_attachment_aspects(VkCommandPool pool)
++{
++   DFN(EndCommandBuffer);
++   const VkImageAspectFlags z = VK_IMAGE_ASPECT_DEPTH_BIT, s = VK_IMAGE_ASPECT_STENCIL_BIT;
++   const VkImageAspectFlags aspects[] = {0, z, s, z | s};
++   const VkRenderingAttachmentInfo colour = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
++      .imageView = (VkImageView)(uintptr_t)5, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
++   const VkRenderingAttachmentInfo zs = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
++      .imageView = (VkImageView)(uintptr_t)9, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
++      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
++   const VkClearRect rect = {.rect = {{0, 0}, {32, 32}}, .layerCount = 1};
++   for (unsigned i = 0; i < 4; i++) {
++      const VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
++         .renderArea = rect.rect, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &colour,
++         .pDepthAttachment = (aspects[i] & z) ? &zs : NULL, .pStencilAttachment = (aspects[i] & s) ? &zs : NULL};
++      for (unsigned j = 1; j < 4; j++) {
++         VkCommandBuffer cb;
++         struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(new_cmd(pool, &cb));
++         mali_CmdBeginRendering(cb, &ri);
++         const struct mali_frame *f = &cmd->cur;
++         CHECK(cmd->in_render && f->has_colour && f->has_zs == !!(aspects[i] & z) && f->has_st == !!(aspects[i] & s),
++               "clear aspect bindings %u", i);
++         const VkClearAttachment att[] = {
++            {.aspectMask = aspects[j], .clearValue.depthStencil = {0.25f, 0x5a}},
++            {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue.color.float32 = {1, 0, 0, 1}},
++         };
++         mali_CmdClearAttachments(cb, 2, att, 1, &rect);
++         VkImageAspectFlags active = aspects[i] & aspects[j];
++         CHECK(f->zs.clear == !!(active & z) && (!f->zs.clear || f->zs.clear_depth == 0.25f),
++               "depth clear %u/%u", i, j);
++         CHECK(f->st.clear == !!(active & s) && (!f->st.clear || f->st.clear_stencil == 0x5a),
++               "stencil clear %u/%u", i, j);
++         CHECK(!f->ndraws && f->colour.clear && f->colour.clear_color[0] == 1.0f,
++               "following colour clear %u/%u", i, j);
++         mali_CmdEndRendering(cb);
++         CHECK(EndCommandBuffer(cb) == VK_SUCCESS, "clear aspect end %u/%u", i, j);
++      }
++   }
++}
++
+ static void
+ test_stencil_store_recording(VkCommandPool pool)
+ {
+@@ -1877,6 +1921,7 @@ int main(int argc, char **argv)
+       test_crc_default_stream(pool);
+       test_resolve_mismatched_view(pool);
+       test_stencil_store_recording(pool);
++      test_clear_attachment_aspects(pool);
+    }
+    if (extra) {
+       /* Exercise real refusal sites with debugging disabled, including a
