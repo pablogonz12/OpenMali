@@ -8,7 +8,7 @@
  *   - after every write to the compressed data (CopyBufferToImage2, CopyImage2 into it, UpdateBuffer cannot, clears are illegal) the command
  *     buffer appends mali_bc_plan_decode() for the written subresources: one compute job per region, 1 invocation = 1 block, 2 SSBO bindings
  *     (compressed, shadow), 48 B push constants. Frames are serialised (R3 M12), so no barrier is needed before the first sampler read.
- *   - image views of a BC image (same format only, no block-texel-view in this first cut) are built over the shadow with the shadow format.
+ *   - BC views sample the decoded shadow. Mutable UNORM/sRGB twins select the view's transfer function over the same raw bytes.
  * Plain C like mali_meta.h (only <vulkan/vulkan_core.h> for the enums). mali_bc_ref_run() is the host-pointer software reference of the shaders
  * with a pluggable block decoder (tests use Mesa's util_format_*). Shaders: shader/bc{1,4,6h,7}.comp -> mali_bc_spv.h (gen-bc-spv.sh). */
 #ifndef MALI_BC_H
