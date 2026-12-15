@@ -8,6 +8,8 @@
  *   - after every write to the compressed data (CopyBufferToImage2, CopyImage2 into it, UpdateBuffer cannot, clears are illegal) the command
  *     buffer appends mali_bc_plan_decode() for the written subresources: one compute job per region per shadow, 1 invocation = 1 block, 2 SSBO bindings
  *     (compressed, shadow), 48 B push constants. Frames are serialised (R3 M12), so no barrier is needed before the first sampler read.
+ *   - Uncompressed block views read the original bytes with one texel per block. An explicit
+ *     raw-only view list on a sampled upload without blits needs no decoded plane.
  *   - BC views sample the decoded shadow. Mutable UNORM/sRGB twins select the view's transfer function over the same raw bytes.
  *     BC4/5/6H signedness instead changes decoding, so a permitted alternate sampled view needs a second shadow.
  * Plain C like mali_meta.h (only <vulkan/vulkan_core.h> for the enums). mali_bc_ref_run() is the host-pointer software reference of the shaders
@@ -56,7 +58,7 @@ VkFormatFeatureFlags mali_bc_optimal_features(VkFormat f);
 /* 0 or VK_ERROR_FORMAT_NOT_SUPPORTED: BC supports 2D and 3D (not 1D), optimal tiling, 1 sample, usage in {SAMPLED, TRANSFER_SRC, TRANSFER_DST}
  * (no storage, attachments, input attachment: the shadow is read-only), no DISJOINT/ALIAS-less creation flags beyond
  * {MUTABLE_FORMAT within a compatible BC class, CUBE_COMPATIBLE,
- * 2D_ARRAY_COMPATIBLE, SPARSE* not}. BLOCK_TEXEL_VIEW_COMPATIBLE is rejected. */
+ * 2D_ARRAY_COMPATIBLE, SPARSE* not}. BLOCK_TEXEL_VIEW_COMPATIBLE requires MUTABLE_FORMAT. */
 VkResult mali_bc_image_supported(VkFormat f, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
                                  uint32_t samples);
 
@@ -82,14 +84,17 @@ struct mali_bc_layout {
    uint32_t levels, layers;
    struct mali_bc_surf comp, shadow;
    const struct mali_bc_fmt *alternate; /* optional second decode, same strides immediately after shadow */
-   uint64_t size;            /* total allocation: comp + one or two shadows */
+   uint64_t size;            /* total allocation: comp + zero to two shadows */
    uint32_t alignment;       /* 64 */
+   bool block_views;         /* original blocks may be sampled as uncompressed texels */
 };
 #define MALI_BC_ALIGN 64u
 
 /* 0, -EINVAL (not BC / zero or too many levels / extents / 1D / layers>1 with depth>1), -ERANGE (> 4 GiB per region). */
 int mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t levels, uint32_t layers, struct mali_bc_layout *out);
 
+/* Select aligned raw blocks and zero, one or two decoded planes for a BC image. */
+int mali_bc_image_layout(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list, struct mali_bc_layout *out);
 /* After layout_init, before reporting memory requirements or binding the image. */
 void mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list);
 

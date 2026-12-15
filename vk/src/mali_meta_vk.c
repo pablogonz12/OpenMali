@@ -203,6 +203,7 @@ zcount(const struct mali_image *img, VkImageSubresourceLayers sub, VkExtent3D e)
 static int
 bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e)
 {
+   if (!img->bc_lay.shadow.size) return 0;   /* raw block views read the copy directly */
    struct mali_bc_job job;
    const bool is3d = img->lay.d.type == VK_IMAGE_TYPE_3D;
    int r;

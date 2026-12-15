@@ -126,6 +126,37 @@ static void t_formats(void)
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1) != VK_SUCCESS, "%s attachment rejected", f->name);
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, 0, 4) != VK_SUCCESS, "%s msaa rejected", f->name);
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT, 1) != VK_SUCCESS, "%s btvc rejected", f->name);
+      const VkImageCreateFlags block = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+      const VkImageUsageFlags upload = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      for (unsigned ext = 0; ext < 2; ext++) {
+         VkImageCreateFlags flags = block | (ext ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0);
+         CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, upload | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                       flags, 1) == VK_SUCCESS, "%s block views (extended=%u)", f->name, ext);
+         CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, upload | VK_IMAGE_USAGE_STORAGE_BIT,
+                                       flags, 1) == VK_ERROR_FORMAT_NOT_SUPPORTED, "%s raw storage unsupported", f->name);
+      }
+      const VkFormat views[] = { f->block_bytes == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT, f->vk };
+      VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = block, .usage = upload, .format = f->vk,
+                               .imageType = VK_IMAGE_TYPE_2D, .extent = {33, 19, 1}, .mipLevels = 2, .arrayLayers = 2, .samples = 1 };
+      VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pViewFormats = views };
+      struct mali_bc_layout l;
+      CHECK(!mali_bc_image_layout(&ci, NULL, &l) && l.shadow.size, "%s unrestricted", f->name);
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size, "%s empty list", f->name);
+      list.viewFormatCount = 2;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size && !l.alternate, "%s mixed list", f->name);
+      list.viewFormatCount = 1;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && !l.shadow.size && l.size == l.comp.size &&
+            l.comp.lv[0].row == (f->block_bytes == 8 ? 128u : 192u), "%s raw upload", f->name);
+      ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size && !l.alternate, "%s keep blit source", f->name);
+      if (f->vk == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
+         /* A discarded 4 GiB shadow must not trip the per-binding limit. Layout arithmetic only. */
+         ci.extent = (VkExtent3D){16384, 16384, 1};
+         ci.mipLevels = 1;
+         CHECK(mali_bc_image_layout(&ci, &list, &l) == -ERANGE, "oversized blit plane");
+         ci.usage = upload;
+         CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.size == (512ull << 20), "large raw-only BC6H");
+      }
    }
    /* shadow formats */
    CHECK(mali_bc_format(VK_FORMAT_BC7_SRGB_BLOCK)->shadow == VK_FORMAT_R8G8B8A8_SRGB && mali_bc_format(VK_FORMAT_BC1_RGBA_UNORM_BLOCK)->shadow == VK_FORMAT_R8G8B8A8_UNORM, "rgba8 shadow");

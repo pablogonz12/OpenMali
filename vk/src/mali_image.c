@@ -303,7 +303,14 @@ mali_view_emit(unsigned arch, const struct mali_image_layout *l, uint64_t image_
    unsigned array = v->layers;
    if (dim == 0) array = v->layers / 6 ? v->layers / 6 : 1;   /* cube: array size counts cubes (payload still holds 6 faces each) */
    if (dim == 3) array = 1;
-   const unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx), h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
+   unsigned w0 = div_up(minify(d->extent.width, v->base_level), 1u << p->ssx);
+   unsigned h0 = div_up(minify(d->extent.height, v->base_level), 1u << p->ssy);
+   /* VkImageViewCreateInfo: an uncompressed view sees one texel per
+    * compressed block, including partial edges of the selected mip.
+    * As in pan_texture_get_extent and emit_generic_plane, adjust only
+    * the texture header. The plane retains the source image extent. */
+   if (!vf.compressed && p->bw > 1) w0 = div_up(w0, p->bw);
+   if (!vf.compressed && p->bh > 1) h0 = div_up(h0, p->bh);
    const unsigned z0 = d->type == VK_IMAGE_TYPE_3D ? minify(d->extent.depth, v->base_level) : 1;
    unsigned swz = 0x688;   /* identity RGBA */
    if (!v->storage) {
@@ -397,10 +404,10 @@ image_layout(unsigned arch, const VkImageCreateInfo *ci, struct mali_image_layou
                      mali_bc_layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, bc) == 0;
    if (*is_bc) {
       d.tiled = false;
-      if (ci->samples != 1 || mali_bc_layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, bc) != 0)
+      const VkImageFormatListCreateInfo *list = (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ?
+         vk_find_struct_const(ci->pNext, IMAGE_FORMAT_LIST_CREATE_INFO) : NULL;
+      if (ci->samples != 1 || mali_bc_image_layout(ci, list, bc) != 0)
          return -EINVAL;
-      if (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
-         mali_bc_enable_alternate(bc, ci, vk_find_struct_const(ci->pNext, IMAGE_FORMAT_LIST_CREATE_INFO));
    }
    int r = mali_image_plain_layout(arch, ci, &d, mali_afbc_enabled() && !*is_bc && !etc2, lay);
    if (r || !(*is_bc || etc2))
@@ -432,7 +439,7 @@ image_layout(unsigned arch, const VkImageCreateInfo *ci, struct mali_image_layou
    lay->size = bc->size;
    if (bc->alignment > lay->alignment)
       lay->alignment = bc->alignment;
-   if (!sh)
+   if (!sh || !bc->shadow.size)
       return 0;
    struct mali_image_desc sd = d;
    sd.format = bc->fmt->shadow;
@@ -715,7 +722,7 @@ view_refresh(struct mali_image_view *v)
 {
    struct mali_image *img = container_of(v->vk.image, struct mali_image, vk);
    if (v->emitted && v->emitted_for_va == img->va) return;
-   const struct mali_image_layout *vl = img->bc && !img->native_view ? &img->sh_lay : &img->lay;   /* BC: views sample the decoded shadow (ETC2: native) */
+   const struct mali_image_layout *vl = img->bc && !img->native_view && !v->raw_bc ? &img->sh_lay : &img->lay;
    if (v->ycbcr) {   /* NV12: two ordinary textures, luma (R8) and chroma (R8G8); the conversion happens in the shader */
       struct mali_view_desc y = v->vd, c = v->vd;
       y.format = VK_FORMAT_R8_UNORM; y.aspect = VK_IMAGE_ASPECT_PLANE_0_BIT;
@@ -766,7 +773,23 @@ mali_CreateImageView(VkDevice _dev, const VkImageViewCreateInfo *ci, const VkAll
    if (img->lay.d.type == VK_IMAGE_TYPE_3D && v->vd.type != VK_IMAGE_VIEW_TYPE_3D) {
       v->vd.layers = v->vk.layer_count;
    }
-   if (img->bc && !img->native_view) {
+   v->raw_bc = img->bc && !img->native_view && !mali_bc_is_bc(v->vd.format);
+   if (v->raw_bc) {
+      /* A raw texel covers exactly one compressed block. This device does
+       * not advertise blockTexelViewCompatibleMultipleLayers. */
+      struct mali_fmt raw;
+      if (!img->bc_lay.block_views || v->vd.levels != 1 || v->vd.layers != 1 ||
+          v->vd.aspect != VK_IMAGE_ASPECT_COLOR_BIT || !mali_format_get(v->arch, v->vd.format, &raw) ||
+          raw.compressed || raw.ycbcr || raw.has_depth || raw.has_stencil ||
+          raw.bs != img->bc_lay.fmt->block_bytes || !(raw.optimal & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+         vk_image_view_destroy(&dev->vk, alloc, &v->vk);
+         return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      }
+   } else if (img->bc && !img->native_view) {
+      if (!img->bc_lay.shadow.size) {
+         vk_image_view_destroy(&dev->vk, alloc, &v->vk);
+         return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      }
       /* Transfer-only changes reuse the base bytes. Signedness requires the
        * second decode selected in view_refresh. */
       const struct mali_bc_fmt *base = img->bc_lay.fmt;
