@@ -214,6 +214,9 @@ done
 
 # M5/M7: buffers, images, views, samplers, memory binding, descriptor sets, updates, templates (white-box, static link).
 for g in v11 v13; do run "resources $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_resources"; done
+# Compressed upload objects, exact CPU copy replay and fallback decode-job counts.
+# No GPU execution: sampled pixels and decode output still need device validation.
+for g in v10 v11 v13; do run "native compressed uploads $g" 0 MALI_BACKEND=fake MALI_FAKE_GPU=$g "$OUT/t_native_upload"; done
 run "resources CRC v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=1 MALI_PROF=1 "$OUT/t_resources"
 run "resources CRC write mode disabled v11" 0 MALI_BACKEND=fake MALI_FAKE_GPU=v11 MALI_CRC=write "$OUT/t_resources"
 
