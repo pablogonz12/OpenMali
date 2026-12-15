@@ -536,60 +536,27 @@ copy_is_read_only(uint32_t type)
    }
 }
 
-void
-mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_dset *src)
+/* Isolate both loops so the common read-only copy need not save
+ * registers for a binding walk or a storage dependency merge. */
+static __attribute__((noinline)) void
+copy_across_bindings(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_dset *src,
+                     const struct mali_lbinding *sb, const struct mali_lbinding *db)
 {
-   const struct mali_lbinding *sb = &src->layout->b[c->srcBinding], *db = &dst->layout->b[c->dstBinding];
-   if (sb->inline_bytes || db->inline_bytes) {   /* inline block: dstArrayElement/srcArrayElement are byte offsets, descriptorCount bytes */
-      if (!sb->inline_bytes || !db->inline_bytes || c->srcArrayElement > sb->inline_bytes || c->dstArrayElement > db->inline_bytes ||
-          c->descriptorCount > sb->inline_bytes - c->srcArrayElement || c->descriptorCount > db->inline_bytes - c->dstArrayElement)
-         return;
-      memmove(dst->cpu + (size_t)(db->slot + 1) * MALI_DESC_SLOT_SIZE + c->dstArrayElement,
-              src->cpu + (size_t)(sb->slot + 1) * MALI_DESC_SLOT_SIZE + c->srcArrayElement, c->descriptorCount);
-      return;
-   }
-   /* M15: copying a texture or UBO must not import unrelated storage
-    * writes or a full-sweep flag. Keep the destination's prior marks. */
-   if (sb->type != db->type || !copy_is_read_only(sb->type)) {
-      for (unsigned i = 0; i < src->nwrote; i++)
-         mali_dset_mark_write(dst, src->wrote[i]);
-      if (src->wrote_full)
-         dst->wrote_full = true;
-   }
-
-   /* A complete run in two ordinary arrays is a single byte copy. Leave
-    * immutable samplers, plane conversions and binding rollover below. */
+   const struct mali_lbinding *send = src->layout->b + src->layout->nbindings;
+   const struct mali_lbinding *dend = dst->layout->b + dst->layout->nbindings;
    const uint32_t count = c->descriptorCount;
-   if (count && sb->type == db->type && sb->stride == db->stride &&
-       sb->imm_off == MALI_NO_IMM_SAMPLER && db->imm_off == MALI_NO_IMM_SAMPLER &&
-       count <= sb->count && c->srcArrayElement <= sb->count - count &&
-       count <= db->count && c->dstArrayElement <= db->count - count) {
-      if (sb->stride)
-         memcpy(slot_at(dst, db->slot + c->dstArrayElement * db->stride),
-                slot_at(src, sb->slot + c->srcArrayElement * sb->stride),
-                (size_t)count * sb->stride * MALI_DESC_SLOT_SIZE);
-      else if (count == 1)
-         dst->dyn[db->dyn_idx + c->dstArrayElement] = src->dyn[sb->dyn_idx + c->srcArrayElement];
-      else
-         memcpy(&dst->dyn[db->dyn_idx + c->dstArrayElement], &src->dyn[sb->dyn_idx + c->srcArrayElement],
-                (size_t)count * sizeof(*dst->dyn));
-      return;
-   }
-
    /* spec: a copy that runs past the end of a binding continues into the next consecutive binding, on both sides */
-   uint32_t sbi = c->srcBinding, dbi = c->dstBinding, se = c->srcArrayElement, de = c->dstArrayElement;
+   uint32_t se = c->srcArrayElement, de = c->dstArrayElement;
    for (uint32_t i = 0; i < count;) {
-      while (sbi < src->layout->nbindings && se >= src->layout->b[sbi].count) {
-         se -= src->layout->b[sbi].count;
-         sbi++;
+      while (sb < send && se >= sb->count) {
+         se -= sb->count;
+         sb++;
       }
-      while (dbi < dst->layout->nbindings && de >= dst->layout->b[dbi].count) {
-         de -= dst->layout->b[dbi].count;
-         dbi++;
+      while (db < dend && de >= db->count) {
+         de -= db->count;
+         db++;
       }
-      if (sbi >= src->layout->nbindings || dbi >= dst->layout->nbindings) return;
-      sb = &src->layout->b[sbi];
-      db = &dst->layout->b[dbi];
+      if (sb == send || db == dend) return;
       if (sb->type == MALI_DT_NONE || db->type == MALI_DT_NONE) return;
       /* Stop a byte run at either binding boundary. Sparse layouts may
        * leave unrelated slots between bindings, even with equal strides. */
@@ -610,6 +577,54 @@ mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_
       de += n;
       i += n;
    }
+}
+
+static __attribute__((noinline)) void
+copy_dependencies(struct mali_dset *dst, const struct mali_dset *src)
+{
+   for (unsigned i = 0; i < src->nwrote; i++)
+      mali_dset_mark_write(dst, src->wrote[i]);
+   if (src->wrote_full)
+      dst->wrote_full = true;
+}
+
+void
+mali_dset_copy(struct mali_dset *dst, const VkCopyDescriptorSet *c, struct mali_dset *src)
+{
+   const struct mali_lbinding *sb = &src->layout->b[c->srcBinding], *db = &dst->layout->b[c->dstBinding];
+   if (sb->inline_bytes || db->inline_bytes) {   /* inline block: dstArrayElement/srcArrayElement are byte offsets, descriptorCount bytes */
+      if (!sb->inline_bytes || !db->inline_bytes || c->srcArrayElement > sb->inline_bytes || c->dstArrayElement > db->inline_bytes ||
+          c->descriptorCount > sb->inline_bytes - c->srcArrayElement || c->descriptorCount > db->inline_bytes - c->dstArrayElement)
+         return;
+      memmove(dst->cpu + (size_t)(db->slot + 1) * MALI_DESC_SLOT_SIZE + c->dstArrayElement,
+              src->cpu + (size_t)(sb->slot + 1) * MALI_DESC_SLOT_SIZE + c->srcArrayElement, c->descriptorCount);
+      return;
+   }
+   /* M15: copying a texture or UBO must not import unrelated storage
+    * writes or a full-sweep flag. Keep the destination's prior marks. */
+   if (sb->type != db->type || !copy_is_read_only(sb->type))
+      copy_dependencies(dst, src);
+
+   /* A complete run in two ordinary arrays needs one copy. Leave
+    * immutable samplers, plane conversions and rollover to the walk. */
+   const uint32_t count = c->descriptorCount;
+   if (count && sb->type == db->type && sb->stride == db->stride &&
+       sb->imm_off == MALI_NO_IMM_SAMPLER && db->imm_off == MALI_NO_IMM_SAMPLER &&
+       (uint64_t)c->srcArrayElement + count <= sb->count &&
+       (uint64_t)c->dstArrayElement + count <= db->count) {
+      if (sb->stride)
+         memcpy(slot_at(dst, db->slot + c->dstArrayElement * db->stride),
+                slot_at(src, sb->slot + c->srcArrayElement * sb->stride),
+                (size_t)count * sb->stride * MALI_DESC_SLOT_SIZE);
+      else if (count == 1)
+         dst->dyn[db->dyn_idx + c->dstArrayElement] = src->dyn[sb->dyn_idx + c->srcArrayElement];
+      else
+         memcpy(&dst->dyn[db->dyn_idx + c->dstArrayElement], &src->dyn[sb->dyn_idx + c->srcArrayElement],
+                (size_t)count * sizeof(*dst->dyn));
+      return;
+   }
+
+   copy_across_bindings(dst, c, src, sb, db);
 }
 
 void
