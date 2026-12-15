@@ -1,0 +1,405 @@
+# SPDX-License-Identifier: MIT
+diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
+index 299a9bc..5d9fafe 100644
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -1590,14 +1590,78 @@ mali_frame_blk(struct mali_frame *f, size_t n)
+    return r;
+ }
+
++/* Keep at most four medium draw lists (4096 records in total, 576 KiB
++ * with 144-byte records). A FIFO preserves the order of render passes
++ * when a command buffer is recorded again. Small passes never take the
++ * lock. Only finished frames return their arrays, never a submit copy. */
++#define DRAW_LIST_MIN 256u
++#define DRAW_LIST_MAX 2048u
++#define DRAW_LIST_BUDGET 4096u
++#define DRAW_LIST_SLOTS 4u
++static struct {
++   struct mali_rec *draws;
++   unsigned cap;
++} draw_lists[DRAW_LIST_SLOTS];
++static unsigned draw_head, draw_count, draw_records;
++
++static void
++draw_list_put(struct mali_rec *draws, unsigned cap)
++{
++   if (draws && cap >= DRAW_LIST_MIN && cap <= DRAW_LIST_MAX) {
++      pthread_mutex_lock(&g_pool_lock);
++      if (draw_count < DRAW_LIST_SLOTS && cap <= DRAW_LIST_BUDGET - draw_records) {
++         unsigned tail = (draw_head + draw_count) % DRAW_LIST_SLOTS;
++         draw_lists[tail].draws = draws;
++         draw_lists[tail].cap = cap;
++         draw_count++;
++         draw_records += cap;
++         draws = NULL;
++      }
++      pthread_mutex_unlock(&g_pool_lock);
++   }
++   free(draws);
++}
++
++static struct mali_rec *
++draw_list_take(unsigned *cap)
++{
++   struct mali_rec *draws = NULL;
++   pthread_mutex_lock(&g_pool_lock);
++   if (draw_count) {
++      draws = draw_lists[draw_head].draws;
++      *cap = draw_lists[draw_head].cap;
++      draw_lists[draw_head].draws = NULL;
++      draw_records -= *cap;
++      draw_head = (draw_head + 1) % DRAW_LIST_SLOTS;
++      draw_count--;
++   }
++   pthread_mutex_unlock(&g_pool_lock);
++   return draws;
++}
++
+ struct mali_rec *
+ mali_frame_draw_slot(struct mali_frame *f)
+ {
+    if (f->ndraws == f->cap) {
+       unsigned nc = f->cap ? f->cap * 2 : 8;
+-      struct mali_rec *nd = realloc(f->draws, nc * sizeof *nd);
+-      if (!nd)
++      if (nc <= f->cap)
+          return NULL;
++      struct mali_rec *nd = NULL;
++      if (nc == DRAW_LIST_MIN)
++         nd = draw_list_take(&nc);
++      if (nd) {
++         /* Only the committed prefix is live. Each new record is filled
++          * before ndraws advances, just as on the realloc path. */
++         memcpy(nd, f->draws, f->ndraws * sizeof *nd);
++         free(f->draws);
++      } else {
++         size_t bytes;
++         if (__builtin_mul_overflow((size_t)nc, sizeof *nd, &bytes))
++            return NULL;
++         nd = realloc(f->draws, bytes);
++         if (!nd)
++            return NULL;
++      }
+       f->draws = nd;
+       f->cap = nc;
+    }
+@@ -1696,7 +1760,7 @@ mali_draw_expand(struct mali_draw *x, const struct mali_rec *r)
+ void
+ mali_frame_finish(struct mali_frame *f)
+ {
+-   free(f->draws);
++   draw_list_put(f->draws, f->cap);
+    for (struct mali_pool *p = f->pool, *n; p; p = n) {
+       n = p->next;
+       pool_chunk_put(p);
+diff --git a/vk/tests/t_draw_recycle.c b/vk/tests/t_draw_recycle.c
+new file mode 100644
+index 0000000..3e7cec5
+--- /dev/null
++++ b/vk/tests/t_draw_recycle.c
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: MIT */
++/* Standalone host test. Link mali_cs_emit.c with -ffunction-sections
++ * -Wl,--gc-sections,--wrap=realloc,--wrap=free -pthread. */
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "mali_cs_emit.h"
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
++
++static unsigned growths, frees;
++static bool fail_growth;
++void *__real_realloc(void *, size_t);
++void __real_free(void *);
++
++void *__wrap_realloc(void *ptr, size_t size)
++{
++   growths++;
++   return fail_growth ? NULL : __real_realloc(ptr, size);
++}
++
++void __wrap_free(void *ptr)
++{
++   if (ptr)
++      frees++;
++   __real_free(ptr);
++}
++
++static void verify(const struct mali_frame *f, unsigned n, unsigned tag)
++{
++   CHECK(f->ndraws == n && f->cap >= n);
++   for (unsigned i = 0; i < n; i++) {
++      const struct mali_rec *r = &f->draws[i];
++      CHECK(r->draw_id == i && r->first_instance == tag && r->occ_mode == (i & 1));
++   }
++}
++
++static void record(struct mali_frame *f, unsigned n, unsigned tag)
++{
++   for (unsigned i = f->ndraws; i < n; i++) {
++      struct mali_rec r = {.draw_id = i, .first_instance = tag, .occ_mode = i & 1};
++      CHECK(mali_frame_add_rec(f, &r) == 0);
++   }
++   verify(f, n, tag);
++}
++
++static void finish(struct mali_frame *f, bool released)
++{
++   unsigned before = frees;
++   mali_frame_finish(f);
++   CHECK(frees == before + released);
++   CHECK(!f->draws && !f->cap && !f->ndraws);
++}
++
++int main(void)
++{
++   struct mali_frame small = {0};
++   record(&small, 128, 42);
++   struct mali_rec *old = small.draws;
++   fail_growth = true;
++   CHECK(mali_frame_add_rec(&small, &(struct mali_rec){0}) == -ENOMEM);
++   CHECK(small.draws == old && small.cap == 128);
++   verify(&small, 128, 42);
++   fail_growth = false;
++   finish(&small, true);
++   record(&small, 2049, 43);
++   finish(&small, true);
++
++   /* Keep all three passes live until the end of each recording. */
++   const unsigned draws[] = {1800, 900, 300}, caps[] = {2048, 1024, 512};
++   struct mali_frame pass[3] = {0};
++   for (unsigned run = 0; run < 8; run++) {
++      growths = 0;
++      for (unsigned p = 0; p < 3; p++) {
++         record(&pass[p], draws[p], run * 3 + p);
++         CHECK(pass[p].cap == caps[p]);
++         for (unsigned j = 0; j < p; j++)
++            CHECK(pass[p].draws != pass[j].draws);
++      }
++      CHECK(growths == (run ? 15 : 24));
++      for (unsigned p = 0; p < 3; p++)
++         verify(&pass[p], draws[p], run * 3 + p);
++      if (run != 7)
++         for (unsigned p = 0; p < 3; p++)
++            finish(&pass[p], false);
++   }
++
++   /* With the last recording still live the FIFO is empty. Fill exactly
++    * 4096 records in two slots, then reject a third, smaller list. */
++   struct mali_frame extra[5] = {0};
++   for (unsigned i = 0; i < 3; i++)
++      record(&extra[i], i < 2 ? 1800 : 129, i);
++   for (unsigned i = 0; i < 3; i++)
++      finish(&extra[i], i == 2);
++
++   /* At 128 records no list is consumed. At 129 both large lists
++    * must still be available, with no realloc beyond the small prefix. */
++   struct mali_frame held[2] = {0};
++   for (unsigned i = 0; i < 2; i++) {
++      record(&held[i], 128, i);
++      CHECK(held[i].cap == 128);
++      fail_growth = true;
++      record(&held[i], 129, i);
++      fail_growth = false;
++      CHECK(held[i].cap == 2048);
++   }
++
++   /* Four slots are the other bound, even with ample records left. */
++   for (unsigned i = 0; i < 5; i++)
++      record(&extra[i], 129, i);
++   for (unsigned i = 0; i < 5; i++)
++      finish(&extra[i], i == 4);
++   for (unsigned i = 0; i < 2; i++)
++      finish(&held[i], true);
++   for (unsigned i = 0; i < 3; i++)
++      finish(&pass[i], true);
++   puts("draw recycle: 3000 draws, 24 cold / 15 warm realloc calls, OOM and bounds OK");
++   return 0;
++}
+diff --git a/vk/tests/t_draw_threaded.c b/vk/tests/t_draw_threaded.c
+new file mode 100644
+index 0000000..ff032b8
+--- /dev/null
++++ b/vk/tests/t_draw_threaded.c
+@@ -0,0 +1,159 @@
++/* SPDX-License-Identifier: MIT */
++/* Standalone stress test. Include emitter to observe cache totals under g_pool_lock.
++ * Build with -ffunction-sections -Wl,--gc-sections,--wrap=realloc -pthread. */
++#include "mali_cs_emit.c"
++#include <sched.h>
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); abort(); } } while (0)
++enum { THREADS = 8, RUNS = 1024 };
++static pthread_barrier_t barrier;
++static struct mali_frame live[THREADS];
++static unsigned long totals[THREADS];
++static unsigned max_cap, max_count;
++static _Thread_local bool fail_once;
++
++void *__real_realloc(void *, size_t);
++void *__wrap_realloc(void *ptr, size_t size)
++{
++   if (fail_once) {
++      fail_once = false;
++      errno = ENOMEM;
++      return NULL;
++   }
++   return __real_realloc(ptr, size);
++}
++
++static void audit(const struct mali_frame *live_frame)
++{
++   CHECK(!pthread_mutex_lock(&g_pool_lock));
++   CHECK(draw_count <= 4 && draw_head < 4 && draw_records <= 4096);
++   unsigned actual = 0;
++   for (unsigned i = 0; i < draw_count; ++i) {
++      unsigned idx = (draw_head + i) % 4;
++      struct mali_rec *d = draw_lists[idx].draws;
++      unsigned cap = draw_lists[idx].cap;
++      CHECK(d && (!live_frame || d != live_frame->draws));
++      CHECK(cap == 256 || cap == 512 || cap == 1024 || cap == 2048);
++      for (unsigned j = 0; j < i; ++j)
++         CHECK(draw_lists[(draw_head + j) % 4].draws != d);
++      actual += cap;
++   }
++   CHECK(actual == draw_records);
++   if (max_count < draw_count) max_count = draw_count;
++   if (max_cap < draw_records) max_cap = draw_records;
++   CHECK(!pthread_mutex_unlock(&g_pool_lock));
++}
++
++static void record(struct mali_frame *f, unsigned n, unsigned tag)
++{
++   struct mali_bpipe *pipe = mali_frame_blk(f, sizeof *pipe);
++   CHECK(pipe);
++   pipe->sc[0] = tag;
++   pipe->gfx.poly_mode = tag % 3;
++   for (unsigned i = 0; i < n; ++i) {
++      const struct mali_rec r = {
++         .pipe = pipe, .dirty = MALI_D_PIPE, .draw_id = i, .indexed = true,
++         .first_instance = tag, .occ_mode = i & 1, .ind_va = (tag & 1) ? 4096 : 0
++      };
++      CHECK(!mali_frame_add_rec(f, &r));
++   }
++   CHECK(f->cur_pipe == pipe);
++}
++
++static void verify(const struct mali_frame *f, unsigned n, unsigned tag)
++{
++   CHECK(f->ndraws == n && f->cap >= n && !(f->cap & (f->cap - 1)));
++   CHECK(f->poly_cpu == !!(tag % 3) && f->any_ind == !!(tag & 1) && !f->any_ind_cpu);
++   CHECK(f->cur_pipe && f->cur_pipe->sc[0] == (int)tag);
++   for (unsigned i = 0; i < n; ++i) {
++      const struct mali_rec *d = &f->draws[i];
++      CHECK(d->draw_id == i && d->first_instance == tag && d->occ_mode == (i & 1));
++      CHECK(d->pipe == f->cur_pipe && d->ind_va == ((tag & 1) ? 4096 : 0));
++   }
++}
++
++static void regrow(void)
++{
++   struct mali_frame seed = {0};
++   record(&seed, 129, 80);
++   struct mali_rec *expected = seed.draws;
++   mali_frame_finish(&seed);
++   for (unsigned cap = 256; cap <= 2048; cap *= 2) {
++      struct mali_frame f = {0};
++      unsigned tag = cap + 1;
++      record(&f, cap, tag);
++      CHECK(f.draws == expected && f.cap == cap);
++      verify(&f, cap, tag);
++      const struct mali_rec next = {
++         .pipe = f.cur_pipe, .dirty = MALI_D_PIPE, .indexed = true,
++         .draw_id = cap, .first_instance = tag, .ind_va = 4096
++      };
++      fail_once = true;
++      CHECK(mali_frame_add_rec(&f, &next) == -ENOMEM);
++      CHECK(!fail_once && f.draws == expected && f.cap == cap);
++      verify(&f, cap, tag);
++      CHECK(!mali_frame_add_rec(&f, &next));
++      CHECK(f.cap == 2 * cap);
++      verify(&f, cap + 1, tag);
++      expected = f.draws;
++      mali_frame_finish(&f);
++      audit(NULL);
++   }
++   CHECK(draw_count == 0 && draw_records == 0);
++}
++
++static void sync_workers(void)
++{
++   int rc = pthread_barrier_wait(&barrier);
++   CHECK(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
++}
++
++static void *worker(void *data)
++{
++   unsigned id = (uintptr_t)data;
++   const unsigned sizes[] = {1, 8, 63, 128, 129, 255, 256, 257, 300, 511, 512, 513,
++                            900, 1024, 1025, 1800, 2048, 2049, 3000, 4097};
++   struct mali_frame *f = &live[id];
++   for (unsigned k = 0; k < RUNS; k++) {
++      unsigned tag = k * THREADS + id;
++      unsigned n = sizes[(k * 7 + id * 3) % (sizeof sizes / sizeof sizes[0])];
++      *f = (struct mali_frame){0};
++      record(f, n, tag);
++      totals[id] += n;
++      audit(f);
++      if (k % 8 == 0) {
++         sync_workers();
++         for (unsigned other = 0; other < id; other++) {
++            CHECK(f->draws != live[other].draws);
++            CHECK(f->cur_pipe != live[other].cur_pipe);
++         }
++         sync_workers();
++      } else if (tag & 1) {
++         sched_yield();
++      }
++      verify(f, n, tag);
++      mali_frame_finish(f);
++      CHECK(!f->draws && !f->ndraws && !f->cap && !f->pool);
++      audit(NULL);
++   }
++   return NULL;
++}
++
++int main(void)
++{
++   regrow();
++   CHECK(!pthread_barrier_init(&barrier, NULL, THREADS));
++   pthread_t th[THREADS];
++   unsigned long total = 0;
++   for (uintptr_t i = 0; i < THREADS; i++)
++      CHECK(!pthread_create(&th[i], NULL, worker, (void *)i));
++   for (unsigned i = 0; i < THREADS; i++) {
++      CHECK(!pthread_join(th[i], NULL));
++      total += totals[i];
++   }
++   CHECK(!pthread_barrier_destroy(&barrier));
++   audit(NULL);
++   printf("OK threads=%u frames=%u draws=%lu bounds_peak=%u/%u retained=%u/%u regrow_oom_retry=4\n",
++          THREADS, THREADS * RUNS, total, max_count, max_cap, draw_count, draw_records);
++   return 0;
++}
+diff --git a/vk/tests/test-draw-recycle.sh b/vk/tests/test-draw-recycle.sh
+new file mode 100644
+index 0000000..c653fe3
+--- /dev/null
++++ b/vk/tests/test-draw-recycle.sh
+@@ -0,0 +1,14 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT
++timeout 120 cc -O2 -Werror -ffunction-sections -fdata-sections -Ivk/src -Ilibkbase/include \
++  -I"${MESA_SRC:-third_party/mesa}/include" vk/tests/t_draw_recycle.c vk/src/mali_cs_emit.c \
++  -Wl,--gc-sections,--wrap=realloc,--wrap=free -pthread -lm -o "$out/test"
++timeout 120 "$out/test"
++timeout 120 cc -O2 -Werror -ffunction-sections -fdata-sections -Ivk/src -Ilibkbase/include \
++  -I"${MESA_SRC:-third_party/mesa}/include" vk/tests/t_draw_threaded.c \
++  -Wl,--gc-sections,--wrap=realloc -pthread -lm -o "$out/threaded"
++timeout 120 "$out/threaded"
