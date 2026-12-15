@@ -53,11 +53,304 @@ static PFN_vkVoidFunction (*gdpa)(VkDevice, const char *);
 #define F(n) static PFN_vk##n p_##n;
 #define LOAD(n) do { p_##n = (PFN_vk##n)gdpa(dev, "vk" #n); if (!p_##n) { printf("{\"fail\":\"missing vk" #n "\"}\n"); return 1; } } while (0)
 F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements)
-F(CreateImageView) F(DestroyImageView) F(CreateSampler) F(DestroySampler) F(CreateBufferView) F(DestroyBufferView)
+F(GetDeviceImageMemoryRequirements) F(CreateImageView) F(DestroyImageView) F(CreateSampler) F(DestroySampler) F(CreateBufferView) F(DestroyBufferView)
 F(AllocateMemory) F(FreeMemory) F(BindBufferMemory) F(BindImageMemory) F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout)
 F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) F(FreeDescriptorSets) F(UpdateDescriptorSets)
 F(CreateDescriptorUpdateTemplateKHR) F(DestroyDescriptorUpdateTemplateKHR) F(UpdateDescriptorSetWithTemplateKHR)
 F(CreatePipelineLayout) F(DestroyPipelineLayout) F(DestroyDevice)
+
+/* The five BC classes with UNORM/sRGB twins share decoded bytes. Check the
+ * actual combined-sampler slot against the requested RGBA8 transfer function
+ * and the plane address against the selected mip/layer of the same shadow. */
+static int
+test_bc_twin_views(VkPhysicalDevice pd, unsigned arch, VkDescriptorSet set, VkSampler sampler)
+{
+   static const struct {
+      VkFormat pair[2];
+      enum mali_bc_shader shader;
+      unsigned mode;
+   } cases[] = {
+      {{VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC1_RGB_SRGB_BLOCK}, MALI_BC_BC1, 3},
+      {{VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK}, MALI_BC_BC1, 0},
+      {{VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK}, MALI_BC_BC1, 1},
+      {{VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK}, MALI_BC_BC1, 2},
+      {{VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK}, MALI_BC_BC7, 0},
+   };
+   PFN_vkGetPhysicalDeviceImageFormatProperties query =
+      (PFN_vkGetPhysicalDeviceImageFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceImageFormatProperties");
+   struct mali_fmt rgba[2];
+   CHECK(query && mali_format_get(arch, VK_FORMAT_R8G8B8A8_UNORM, &rgba[0]) &&
+         mali_format_get(arch, VK_FORMAT_R8G8B8A8_SRGB, &rgba[1]) &&
+         rgba[0].plane[0].hw != rgba[1].plane[0].hw, "distinct RGBA8 hardware formats");
+   unsigned views = 0;
+   for (unsigned f = 0; f < sizeof cases / sizeof *cases; f++) {
+      for (unsigned base = 0; base < 2; base++) {
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            .imageType = VK_IMAGE_TYPE_2D, .format = cases[f].pair[base], .extent = {20, 12, 1},
+            .mipLevels = 2, .arrayLayers = 2, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         VkImageFormatProperties props;
+         CHECK(query(pd, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &props) == VK_SUCCESS &&
+               props.maxMipLevels >= 2 && props.maxArrayLayers >= 2 && props.maxExtent.width >= 20 &&
+               props.maxExtent.height >= 12 && (props.sampleCounts & ci.samples), "mutable BC support %u", ci.format);
+         VkImage image;
+         CHECK(p_CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS, "mutable BC image %u", ci.format);
+         VkMemoryRequirements req;
+         p_GetImageMemoryRequirements(dev, image, &req);
+         CHECK(req.memoryTypeBits && req.alignment && req.size, "BC memory requirements");
+         VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size + req.alignment};
+         while (!(req.memoryTypeBits & (1u << ai.memoryTypeIndex))) ai.memoryTypeIndex++;
+         VkDeviceMemory memory;
+         CHECK(p_AllocateMemory(dev, &ai, NULL, &memory) == VK_SUCCESS, "BC memory");
+         CHECK(p_BindImageMemory(dev, image, memory, req.alignment) == VK_SUCCESS, "BC bind");
+         const struct mali_image *img = mali_image_from_handle(image);
+         const struct mali_bc_layout *bc = &img->bc_lay;
+         CHECK(img->bc && !img->native_view && bc->fmt->sh == cases[f].shader && bc->fmt->mode == cases[f].mode,
+               "BC decoder %u", ci.format);
+         const uint64_t expected_va = mali_memory_from_handle(memory)->bo.gpu_va + req.alignment +
+            bc->shadow.base + bc->shadow.array_stride + bc->shadow.lv[1].off;
+         for (unsigned srgb = 0; srgb < 2; srgb++) {
+            VkImageViewCreateInfo vi = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+               .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cases[f].pair[srgb],
+               .components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A},
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1, 1},
+            };
+            VkImageView view;
+            CHECK(p_CreateImageView(dev, &vi, NULL, &view) == VK_SUCCESS, "BC view %u", vi.format);
+            VkDescriptorImageInfo ii = {sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
+               .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+            p_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+            const struct mali_image_view *v = mali_image_view_from_handle(view);
+            struct mali_hw_desc tex, plane;
+            memcpy(&tex, mali_dset_from_handle(set)->cpu + 32, sizeof tex);
+            CHECK((tex.w[0] >> 10) == rgba[srgb].plane[0].hw, "BC transfer image %u view %u", ci.format, vi.format);
+            CHECK(tex.w[1] == (9u | (5u << 16)) && (tex.w[2] & 0xfff) == (2u | (1u << 3) | (3u << 9)),
+                  "BC dimensions and BGRA swizzle");
+            CHECK(v->payload_entries == 1 && ((uint64_t)tex.w[5] << 32 | tex.w[4]) == v->payload_va, "BC payload");
+            memcpy(&plane, v->payload, sizeof plane);
+            CHECK(((uint64_t)plane.w[3] << 32 | plane.w[2]) == expected_va && plane.w[4] == bc->shadow.lv[1].row,
+                  "BC shared shadow mip and layer");
+            p_DestroyImageView(dev, view, NULL);
+            views++;
+         }
+         p_DestroyImage(dev, image, NULL);
+         p_FreeMemory(dev, memory, NULL);
+      }
+   }
+   printf("{\"test\":\"bc_twin_views\",\"views\":%u,\"ok\":true}\n", views);
+   return 0;
+}
+
+/* Signed and unsigned BC twins need independent decodes, even when both
+ * resulting texture descriptors use the same hardware format (BC6H). */
+static int
+test_bc_signed_views(unsigned arch, VkDescriptorSet set, VkSampler sampler)
+{
+   static const struct {
+      VkFormat pair[2], decoded[2];
+   } cases[] = {
+      {{VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC4_SNORM_BLOCK}, {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM}},
+      {{VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC5_SNORM_BLOCK}, {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SNORM}},
+      {{VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK}, {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT}},
+   };
+   unsigned views = 0;
+   for (unsigned f = 0; f < sizeof cases / sizeof *cases; f++) {
+      for (unsigned base = 0; base < 2; base++) {
+         const VkFormat formats[] = {cases[f].pair[base], cases[f].pair[1 - base]};
+         /* No list, base only, and both formats explicitly listed. */
+         for (unsigned count = 0; count <= 2; count++) {
+            const unsigned planes = count == 1 ? 1 : 2;
+            VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                                .viewFormatCount = count, .pViewFormats = formats};
+            VkImageCreateInfo ci = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = count ? &list : NULL,
+               .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = formats[0],
+               .extent = {20, 12, 1}, .mipLevels = 2, .arrayLayers = 2, .samples = VK_SAMPLE_COUNT_1_BIT,
+               .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            };
+            VkDeviceImageMemoryRequirements info = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &ci};
+            VkMemoryRequirements2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+            p_GetDeviceImageMemoryRequirements(dev, &info, &pre);
+            VkImage image;
+            CHECK(p_CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS, "BC image %u list %u", ci.format, count);
+            const struct mali_bc_layout *bc = &mali_image_from_handle(image)->bc_lay;
+            CHECK(bc->fmt && bc->fmt->vk == formats[0] &&
+                  (planes == 1 ? !bc->alternate : bc->alternate && bc->alternate->vk == formats[1]),
+                  "BC decoder pair %u list %u", ci.format, count);
+            VkMemoryRequirements req;
+            p_GetImageMemoryRequirements(dev, image, &req);
+            CHECK(req.memoryTypeBits && req.alignment && req.size == pre.memoryRequirements.size &&
+                  req.alignment == pre.memoryRequirements.alignment && req.memoryTypeBits == pre.memoryRequirements.memoryTypeBits,
+                  "BC precreation requirements %u list %u", ci.format, count);
+            CHECK(bc->size == bc->shadow.base + planes * bc->shadow.size && req.size >= bc->size && req.size - bc->size < req.alignment,
+                  "BC shadow allocation %u list %u", ci.format, count);
+            VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size + req.alignment};
+            while (!(req.memoryTypeBits & (1u << ai.memoryTypeIndex))) ai.memoryTypeIndex++;
+            VkDeviceMemory memory;
+            CHECK(p_AllocateMemory(dev, &ai, NULL, &memory) == VK_SUCCESS, "BC memory");
+            CHECK(p_BindImageMemory(dev, image, memory, req.alignment) == VK_SUCCESS, "BC bind");
+            VkImageView view[2];
+            for (unsigned i = 0; i < planes; i++) {
+               VkImageViewCreateInfo vi = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+                  .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = formats[i],
+                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1, 1},
+               };
+               CHECK(p_CreateImageView(dev, &vi, NULL, &view[i]) == VK_SUCCESS, "BC view %u of %u", vi.format, ci.format);
+            }
+            /* Keep both views alive while reading back the actual combined-sampler slot for each. */
+            for (unsigned i = 0; i < planes; i++) {
+               VkDescriptorImageInfo ii = {sampler, view[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+               VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
+                  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+               p_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+               const struct mali_image_view *v = mali_image_view_from_handle(view[i]);
+               struct mali_hw_desc tex, plane;
+               struct mali_fmt decoded;
+               memcpy(&tex, mali_dset_from_handle(set)->cpu + 32, sizeof tex);
+               CHECK(mali_format_get(arch, cases[f].decoded[base ^ i], &decoded) && (tex.w[0] >> 10) == decoded.plane[0].hw,
+                     "BC pixel format %u of %u", formats[i], ci.format);
+               CHECK(v->payload_entries == 1 && ((uint64_t)tex.w[5] << 32 | tex.w[4]) == v->payload_va, "BC payload");
+               memcpy(&plane, v->payload, sizeof plane);
+               const uint64_t va = mali_memory_from_handle(memory)->bo.gpu_va + req.alignment + bc->shadow.base +
+                                   i * bc->shadow.size + bc->shadow.array_stride + bc->shadow.lv[1].off;
+               CHECK(((uint64_t)plane.w[3] << 32 | plane.w[2]) == va && plane.w[4] == bc->shadow.lv[1].row,
+                     "BC plane %u of %u list %u", formats[i], ci.format, count);
+               views++;
+            }
+            for (unsigned i = 0; i < planes; i++) p_DestroyImageView(dev, view[i], NULL);
+            p_DestroyImage(dev, image, NULL);
+            p_FreeMemory(dev, memory, NULL);
+         }
+      }
+   }
+   printf("{\"test\":\"bc_signed_views\",\"views\":%u,\"ok\":true}\n", views);
+   return 0;
+}
+
+/* BC formats are consecutive UNORM/sRGB or unsigned/signed pairs in VkFormat.
+ * Bind the raw view between the two decoded views of the same subresource. */
+static int
+test_bc_raw_views(VkPhysicalDevice pd, unsigned arch, VkDescriptorSet set, VkSampler sampler)
+{
+   PFN_vkGetPhysicalDeviceImageFormatProperties query =
+      (PFN_vkGetPhysicalDeviceImageFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceImageFormatProperties");
+   PFN_vkGetPhysicalDeviceFormatProperties get_fmt =
+      (PFN_vkGetPhysicalDeviceFormatProperties)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFormatProperties");
+   CHECK(query && get_fmt, "BC format queries");
+   unsigned views = 0;
+   for (VkFormat f = VK_FORMAT_BC1_RGB_UNORM_BLOCK; f <= VK_FORMAT_BC7_SRGB_BLOCK; f++) {
+      const bool small = f <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK || f == VK_FORMAT_BC4_UNORM_BLOCK || f == VK_FORMAT_BC4_SNORM_BLOCK;
+      const VkFormat raw = small ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT;
+      const VkFormat twin = VK_FORMAT_BC1_RGB_UNORM_BLOCK + ((f - VK_FORMAT_BC1_RGB_UNORM_BLOCK) ^ 1u);
+      const VkFormat formats[] = { f, raw, twin };
+      VkFormatProperties fp;
+      get_fmt(pd, raw, &fp);
+      CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, "raw BC sampling %u", raw);
+      /* Unrestricted 2D and 3D images, then a raw-only list without and with blits. */
+      for (unsigned scenario = 0; scenario < 4; scenario++) {
+         const bool volume = scenario == 1, restricted = scenario >= 2, no_decode = scenario == 2;
+         VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                               .viewFormatCount = 1, .pViewFormats = &raw };
+         const unsigned layer = volume ? 0 : 1;
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = restricted ? &list : NULL,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+            .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = f,
+            .extent = {67, 39, volume ? 9 : 1}, .mipLevels = 2, .arrayLayers = volume ? 1 : 2,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         if (no_decode) ci.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+         VkImageFormatProperties props;
+         CHECK(query(pd, f, ci.imageType, ci.tiling, ci.usage, ci.flags, &props) == VK_SUCCESS &&
+               props.maxMipLevels >= 2 && props.maxArrayLayers >= ci.arrayLayers && (props.sampleCounts & ci.samples) &&
+               props.maxExtent.width >= 67 && props.maxExtent.height >= 39 && props.maxExtent.depth >= ci.extent.depth,
+               "BC block view support %u/%u", f, volume);
+         VkDeviceImageMemoryRequirements info = { .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &ci };
+         VkMemoryRequirements2 pre = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+         p_GetDeviceImageMemoryRequirements(dev, &info, &pre);
+         VkImage image;
+         CHECK(p_CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS, "BC block image %u/%u", f, volume);
+         const struct mali_bc_layout *bc = &mali_image_from_handle(image)->bc_lay;
+         VkMemoryRequirements req;
+         p_GetImageMemoryRequirements(dev, image, &req);
+         CHECK(pre.memoryRequirements.size == req.size && pre.memoryRequirements.alignment == req.alignment &&
+               bc->block_views && (!!bc->shadow.size == !no_decode) && (!restricted || !bc->alternate) &&
+               bc->size == bc->comp.size + bc->shadow.size * (bc->alternate ? 2 : 1),
+               "BC raw image layout %u/%u", f, scenario);
+         if (no_decode) {
+            struct mali_bc_list jobs = {0};
+            CHECK(!mali_bc_plan_decode_all(&jobs, bc, 0x100000) && !jobs.n && !jobs.j, "BC raw upload skipped %u", f);
+         }
+         CHECK(req.memoryTypeBits && req.alignment && req.size >= bc->size && req.size - bc->size < req.alignment,
+               "BC block memory requirements");
+         VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size + req.alignment};
+         while (!(req.memoryTypeBits & (1u << ai.memoryTypeIndex))) ai.memoryTypeIndex++;
+         VkDeviceMemory memory;
+         CHECK(p_AllocateMemory(dev, &ai, NULL, &memory) == VK_SUCCESS, "BC block memory");
+         CHECK(p_BindImageMemory(dev, image, memory, req.alignment) == VK_SUCCESS, "BC block bind");
+         const uint64_t va = mali_memory_from_handle(memory)->bo.gpu_va + req.alignment;
+         VkImageView view[3];
+         const unsigned first = restricted ? 1 : 0, end = restricted ? 2 : 3;
+         for (unsigned i = first; i < end; i++) {
+            VkImageViewCreateInfo vi = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .format = formats[i],
+               .viewType = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, layer, 1},
+            };
+            CHECK(p_CreateImageView(dev, &vi, NULL, &view[i]) == VK_SUCCESS, "BC block view %u/%u/%u", f, volume, i);
+         }
+         for (unsigned i = first; i < end; i++) {
+            VkDescriptorImageInfo ii = {sampler, view[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
+               .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+            p_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+            const struct mali_image_view *v = mali_image_view_from_handle(view[i]);
+            const bool block = i == 1;
+            const bool second = i == 2 && f >= VK_FORMAT_BC4_UNORM_BLOCK && f <= VK_FORMAT_BC6H_SFLOAT_BLOCK;
+            const struct mali_bc_surf *surf = block ? &bc->comp : &bc->shadow;
+            const struct mali_bc_level *mip = &surf->lv[1];
+            const uint64_t expected = va + surf->base + layer * surf->array_stride + mip->off + (second ? surf->size : 0);
+            const VkFormat sampled = block ? raw : mali_bc_format(formats[i])->shadow;
+            struct mali_fmt fmt;
+            struct mali_hw_desc tex, plane;
+            memcpy(&tex, mali_dset_from_handle(set)->cpu + 32, sizeof tex);
+            CHECK(mali_format_get(arch, sampled, &fmt) && (tex.w[0] >> 10) == fmt.plane[0].hw &&
+                  !(tex.w[2] & (1u << 12)), "BC block descriptor format %u/%u/%u", f, volume, i);
+            /* Mip 1 has 33x19 pixels, covering 9x5 blocks. Only the texture header switches units. */
+            const uint32_t pixels = 32u | (18u << 16);
+            CHECK(tex.w[1] == (block ? (8u | (4u << 16)) : pixels) && tex.w[7] == (volume ? 3u : 0u),
+                  "BC block dimensions %u/%u/%u", f, volume, i);
+            CHECK(v->payload_entries == 1 && ((uint64_t)tex.w[5] << 32 | tex.w[4]) == v->payload_va, "BC block payload");
+            memcpy(&plane, v->payload, sizeof plane);
+            CHECK(((uint64_t)plane.w[3] << 32 | plane.w[2]) == expected && plane.w[1] == mip->size &&
+                  plane.w[4] == mip->row && plane.w[6] == (volume ? mip->slice : 0) && plane.w[7] == pixels,
+                  "BC block plane %u/%u/%u", f, volume, i);
+            if (block) {
+               const struct mali_plane_layout *p = &mali_image_from_handle(image)->lay.plane[0];
+               const uint32_t row = small ? 128u : 192u; /* 9 blocks, 8 or 16 bytes each, aligned to 64 */
+               CHECK((plane.w[0] >> 24) == (small ? 3u : 4u) && mip->row == row && mip->slice == 5u * row &&
+                     mip->size == mip->slice * (volume ? 4u : 1u) && expected + mip->size <= va + bc->comp.size,
+                     "BC raw block range %u", f);
+               CHECK(expected == va + p->offset + layer * p->array_stride + p->slice[1].offset &&
+                     mip->row == p->slice[1].row_stride && mip->slice == p->slice[1].surface_stride,
+                     "BC raw view and copy layout disagree %u", f);
+            }
+            views++;
+         }
+         for (unsigned i = first; i < end; i++) p_DestroyImageView(dev, view[i], NULL);
+         p_DestroyImage(dev, image, NULL);
+         p_FreeMemory(dev, memory, NULL);
+      }
+   }
+   printf("{\"test\":\"bc_raw_views\",\"views\":%u,\"ok\":true}\n", views);
+   return 0;
+}
 
 static int
 same(const void *a, const void *b, size_t n, const char *what)
@@ -76,7 +369,8 @@ static int
 run(void)
 {
    PFN_vkCreateInstance ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(NULL, "vkCreateInstance");
-   VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+   VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
    CHECK(ci(&ici, NULL, &inst) == VK_SUCCESS, "instance");
    PFN_vkEnumeratePhysicalDevices en = (PFN_vkEnumeratePhysicalDevices)vk_icdGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
    uint32_t n = 1;
@@ -87,10 +381,15 @@ run(void)
    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio};
    const char *exts[] = {"VK_KHR_descriptor_update_template"};
    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = 1, .ppEnabledExtensionNames = exts};
+   VkPhysicalDeviceFeatures enabled = {.textureCompressionBC = VK_TRUE};
+   VkPhysicalDeviceMaintenance4Features m4 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
+                                               .maintenance4 = VK_TRUE};
+   dci.pNext = &m4;
+   dci.pEnabledFeatures = &enabled;
    CHECK(cd(pd, &dci, NULL, &dev) == VK_SUCCESS, "device");
    gdpa = (PFN_vkVoidFunction(*)(VkDevice, const char *))vk_icdGetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
    LOAD(CreateBuffer); LOAD(DestroyBuffer); LOAD(GetBufferMemoryRequirements); LOAD(CreateImage); LOAD(DestroyImage);
-   LOAD(GetImageMemoryRequirements); LOAD(CreateImageView); LOAD(DestroyImageView); LOAD(CreateSampler); LOAD(DestroySampler);
+   LOAD(GetDeviceImageMemoryRequirements); LOAD(GetImageMemoryRequirements); LOAD(CreateImageView); LOAD(DestroyImageView); LOAD(CreateSampler); LOAD(DestroySampler);
    LOAD(CreateBufferView); LOAD(DestroyBufferView); LOAD(AllocateMemory); LOAD(FreeMemory); LOAD(BindBufferMemory);
    LOAD(BindImageMemory); LOAD(CreateDescriptorSetLayout); LOAD(DestroyDescriptorSetLayout); LOAD(CreateDescriptorPool);
    LOAD(DestroyDescriptorPool); LOAD(AllocateDescriptorSets); LOAD(FreeDescriptorSets); LOAD(UpdateDescriptorSets);
@@ -316,6 +615,9 @@ run(void)
                                       .descriptorSetCount = 1, .pSetLayouts = &dsl};
    VkDescriptorSet set;
    CHECK(p_AllocateDescriptorSets(dev, &dai, &set) == VK_SUCCESS, "set");
+   if (test_bc_twin_views(pd, arch, set, smp)) return 1;
+   if (test_bc_signed_views(arch, set, smp)) return 1;
+   if (test_bc_raw_views(pd, arch, set, smp)) return 1;
 
    {  /* zero-capacity pool + zero-binding layout: alloc_set must not memset(NULL, 0, 0) */
       VkDescriptorSetLayoutCreateInfo elci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};

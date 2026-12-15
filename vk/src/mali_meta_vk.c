@@ -203,7 +203,8 @@ zcount(const struct mali_image *img, VkImageSubresourceLayers sub, VkExtent3D e)
 static int
 bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e)
 {
-   struct mali_bc_list bl = { 0 };
+   if (!img->bc_lay.shadow.size) return 0;   /* raw block views read the copy directly */
+   struct mali_bc_job job;
    const bool is3d = img->lay.d.type == VK_IMAGE_TYPE_3D;
    int r;
    if (!img->va)
@@ -217,15 +218,16 @@ bc_decode(struct mali_meta_list *l, const struct mali_image *img, VkImageSubreso
    if ((uint32_t)o4.x + e4.width > lv.width) e4.width = lv.width - (uint32_t)o4.x;
    if ((uint32_t)o4.y + e4.height > lv.height) e4.height = lv.height - (uint32_t)o4.y;
    if (is3d) {
-      r = mali_bc_plan_decode(&bl, &img->bc_lay, img->va, sub.mipLevel, 0, 1, o4, e4);
+      r = mali_bc_plan_decode_one(&job, &img->bc_lay, img->va, sub.mipLevel, 0, 1, o4, e4);
    } else {
       o4.z = 0;
       e4.depth = 1;
-      r = mali_bc_plan_decode(&bl, &img->bc_lay, img->va, sub.mipLevel, sub.baseArrayLayer, sub.layerCount, o4, e4);
+      r = mali_bc_plan_decode_one(&job, &img->bc_lay, img->va, sub.mipLevel, sub.baseArrayLayer, sub.layerCount, o4, e4);
    }
-   for (unsigned i = 0; !r && i < bl.n; i++)
-      r = mali_meta_list_add_bc(l, &bl.j[i]);
-   mali_bc_list_free(&bl);
+   if (r) return r;
+   r = mali_meta_list_add_bc(l, &job);
+   if (!r && mali_bc_next_shadow(&job, &img->bc_lay))
+      r = mali_meta_list_add_bc(l, &job);
    return r;
 }
 

@@ -66,7 +66,8 @@ mali_bc_image_supported(VkFormat f, VkImageType type, VkImageTiling tiling, VkIm
    const VkImageUsageFlags ok = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    if (usage & ~ok) return no;
    const VkImageCreateFlags fok = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
-                                  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+                                  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   if ((flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) && !(flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return no;
    if (flags & ~fok) return no;
    if ((flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && type != VK_IMAGE_TYPE_2D) return no;
    if ((flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) && type != VK_IMAGE_TYPE_3D) return no;
@@ -76,8 +77,9 @@ mali_bc_image_supported(VkFormat f, VkImageType type, VkImageTiling tiling, VkIm
 static uint32_t mip(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1; }
 static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
-int
-mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t levels, uint32_t layers, struct mali_bc_layout *o)
+static int
+layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t levels, uint32_t layers,
+            bool block_views, bool raw_only, struct mali_bc_layout *o)
 {
    memset(o, 0, sizeof *o);
    const struct mali_bc_fmt *fm = mali_bc_format(f);
@@ -86,16 +88,22 @@ mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t level
    if (type == VK_IMAGE_TYPE_2D && ext.depth != 1) return -EINVAL;
    if (type == VK_IMAGE_TYPE_3D && layers != 1) return -EINVAL;
    o->fmt = fm; o->type = type; o->ext = ext; o->levels = levels; o->layers = layers; o->alignment = MALI_BC_ALIGN;
+   o->block_views = block_views;
    uint64_t coff = 0, soff = 0;
    for (uint32_t l = 0; l < levels; l++) {
       uint32_t w = mip(ext.width, l), h = mip(ext.height, l), d = type == VK_IMAGE_TYPE_3D ? mip(ext.depth, l) : 1;
       uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
       struct mali_bc_level *c = &o->comp.lv[l], *s = &o->shadow.lv[l];
       c->w = s->w = w; c->h = s->h = h; c->d = s->d = d; c->bw = s->bw = bw; c->bh = s->bh = bh;
-      c->off = coff; c->row = bw * fm->block_bytes; c->slice = (uint64_t)c->row * bh; c->size = c->slice * d;
+      /* When the sampler reads blocks directly, align rows like native
+       * linear textures. Copies and the decoder use this same pitch. */
+      c->off = coff;
+      c->row = block_views ? (uint32_t)align_up(bw * fm->block_bytes, MALI_BC_ALIGN) : bw * fm->block_bytes;
+      c->slice = (uint64_t)c->row * bh; c->size = c->slice * d;
+      coff = align_up(coff + c->size, MALI_BC_ALIGN);
+      if (raw_only) continue;
       s->off = soff; s->row = (uint32_t)align_up((uint64_t)bw * 4 * fm->shadow_bpt, MALI_BC_ALIGN);
       s->slice = (uint64_t)s->row * bh * 4; s->size = s->slice * d;
-      coff = align_up(coff + c->size, MALI_BC_ALIGN);
       soff = align_up(soff + s->size, MALI_BC_ALIGN);
    }
    o->comp.array_stride = coff; o->shadow.array_stride = soff;
@@ -107,27 +115,73 @@ mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t level
    return 0;
 }
 
-void mali_bc_list_free(struct mali_bc_list *l) { free(l->j); memset(l, 0, sizeof *l); }
-
-static struct mali_bc_job *
-job_new(struct mali_bc_list *l)
+int
+mali_bc_layout_init(VkFormat f, VkImageType type, VkExtent3D ext, uint32_t levels, uint32_t layers, struct mali_bc_layout *o)
 {
-   if (l->n == l->cap) {
-      unsigned nc = l->cap ? l->cap * 2 : 8;
-      struct mali_bc_job *p = realloc(l->j, nc * sizeof *p);
-      if (!p) return NULL;
-      l->j = p; l->cap = nc;
-   }
-   struct mali_bc_job *j = &l->j[l->n++];
-   memset(j, 0, sizeof *j);
-   return j;
+   return layout_init(f, type, ext, levels, layers, false, false, o);
+}
+
+static bool
+raw_only(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list)
+{
+   /* TRANSFER_SRC permits blits in the image format, regardless of the allowed view formats. */
+   if (ci->usage != (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+       !list || !list->viewFormatCount)
+      return false;
+   for (uint32_t i = 0; i < list->viewFormatCount; i++)
+      if (mali_bc_is_bc(list->pViewFormats[i]))
+         return false;
+   return true;
 }
 
 int
-mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level, uint32_t layer0, uint32_t nlayers,
-                    VkOffset3D off, VkExtent3D ext)
+mali_bc_image_layout(const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list, struct mali_bc_layout *o)
 {
-   if (!lay->fmt || level >= lay->levels || nlayers == 0 || layer0 + nlayers > lay->layers) return -EINVAL;
+   const bool blocks = (ci->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
+   if (blocks && !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return -EINVAL;
+   int r = layout_init(ci->format, ci->imageType, ci->extent, ci->mipLevels, ci->arrayLayers, blocks,
+                       blocks && raw_only(ci, list), o);
+   if (!r && o->shadow.size && (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      mali_bc_enable_alternate(o, ci, list);
+   return r;
+}
+
+void
+mali_bc_enable_alternate(struct mali_bc_layout *lay, const VkImageCreateInfo *ci, const VkImageFormatListCreateInfo *list)
+{
+   if (lay->alternate || !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) || !(ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+      return;
+
+   VkFormat other;
+   switch (lay->fmt->vk) {
+   case VK_FORMAT_BC4_UNORM_BLOCK: other = VK_FORMAT_BC4_SNORM_BLOCK; break;
+   case VK_FORMAT_BC4_SNORM_BLOCK: other = VK_FORMAT_BC4_UNORM_BLOCK; break;
+   case VK_FORMAT_BC5_UNORM_BLOCK: other = VK_FORMAT_BC5_SNORM_BLOCK; break;
+   case VK_FORMAT_BC5_SNORM_BLOCK: other = VK_FORMAT_BC5_UNORM_BLOCK; break;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK: other = VK_FORMAT_BC6H_SFLOAT_BLOCK; break;
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK: other = VK_FORMAT_BC6H_UFLOAT_BLOCK; break;
+   default: return;
+   }
+
+   /* A missing or empty view format list leaves the compatibility class unrestricted. */
+   if (list && list->viewFormatCount) {
+      uint32_t i = 0;
+      while (i < list->viewFormatCount && list->pViewFormats[i] != other) i++;
+      if (i == list->viewFormatCount) return;
+   }
+
+   /* Equal strides, separate 32-bit bindings. The allocation size is 64-bit. */
+   lay->alternate = mali_bc_format(other);
+   lay->size += lay->shadow.size;
+}
+
+void mali_bc_list_free(struct mali_bc_list *l) { free(l->j); memset(l, 0, sizeof *l); }
+
+int
+mali_bc_plan_decode_one(struct mali_bc_job *j, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level,
+                        uint32_t layer0, uint32_t nlayers, VkOffset3D off, VkExtent3D ext)
+{
+   if (!lay->fmt || !lay->shadow.size || level >= lay->levels || nlayers == 0 || layer0 + nlayers > lay->layers) return -EINVAL;
    const struct mali_bc_level *c = &lay->comp.lv[level], *s = &lay->shadow.lv[level];
    const bool is3d = lay->type == VK_IMAGE_TYPE_3D;
    if (off.x < 0 || off.y < 0 || off.z < 0 || !ext.width || !ext.height || !ext.depth) return -EINVAL;
@@ -153,8 +207,7 @@ mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, ui
    dst_base += (uint64_t)by0 * 4 * s->row + (uint64_t)bx0 * 4 * f->shadow_bpt;
    if (src_base > 0xffffffffull || dst_base > 0xffffffffull || src_z > 0xffffffffull || dst_z > 0xffffffffull) return -ERANGE;
 
-   struct mali_bc_job *j = job_new(l);
-   if (!j) return -ENOMEM;
+   memset(j, 0, sizeof *j);
    j->sh = f->sh; j->fmt = f;
    uint32_t *p = j->push;
    p[0] = (uint32_t)src_base; p[1] = c->row; p[2] = (uint32_t)src_z;
@@ -168,6 +221,36 @@ mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, ui
    j->groups[0] = g > 32768 ? 32768 : (uint32_t)g;
    j->groups[1] = (uint32_t)((g + 32767) / 32768);
    j->groups[2] = 1;
+   return 0;
+}
+
+bool
+mali_bc_next_shadow(struct mali_bc_job *job, const struct mali_bc_layout *lay)
+{
+   if (!lay->alternate || job->fmt != lay->fmt) return false;
+   job->fmt = lay->alternate;
+   job->push[9] = job->fmt->mode;
+   job->bind[1].va += lay->shadow.size;
+   return true;
+}
+
+int
+mali_bc_plan_decode(struct mali_bc_list *l, const struct mali_bc_layout *lay, uint64_t image_va, uint32_t level, uint32_t layer0, uint32_t nlayers,
+                    VkOffset3D off, VkExtent3D ext)
+{
+   if (lay->block_views && !lay->shadow.size) return 0;
+   struct mali_bc_job job;
+   int r = mali_bc_plan_decode_one(&job, lay, image_va, level, layer0, nlayers, off, ext);
+   if (r) return r;
+   if (l->cap - l->n < (lay->alternate ? 2u : 1u)) {
+      unsigned nc = l->cap ? l->cap * 2 : 8;
+      struct mali_bc_job *p = realloc(l->j, nc * sizeof *p);
+      if (!p) return -ENOMEM;
+      l->j = p; l->cap = nc;
+   }
+   l->j[l->n++] = job;
+   if (mali_bc_next_shadow(&job, lay))
+      l->j[l->n++] = job;
    return 0;
 }
 

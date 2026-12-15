@@ -126,6 +126,37 @@ static void t_formats(void)
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1) != VK_SUCCESS, "%s attachment rejected", f->name);
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, 0, 4) != VK_SUCCESS, "%s msaa rejected", f->name);
       CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT, 1) != VK_SUCCESS, "%s btvc rejected", f->name);
+      const VkImageCreateFlags block = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+      const VkImageUsageFlags upload = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      for (unsigned ext = 0; ext < 2; ext++) {
+         VkImageCreateFlags flags = block | (ext ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0);
+         CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, upload | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                       flags, 1) == VK_SUCCESS, "%s block views (extended=%u)", f->name, ext);
+         CHECK(mali_bc_image_supported(f->vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, upload | VK_IMAGE_USAGE_STORAGE_BIT,
+                                       flags, 1) == VK_ERROR_FORMAT_NOT_SUPPORTED, "%s raw storage unsupported", f->name);
+      }
+      const VkFormat views[] = { f->block_bytes == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT, f->vk };
+      VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = block, .usage = upload, .format = f->vk,
+                               .imageType = VK_IMAGE_TYPE_2D, .extent = {33, 19, 1}, .mipLevels = 2, .arrayLayers = 2, .samples = 1 };
+      VkImageFormatListCreateInfo list = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pViewFormats = views };
+      struct mali_bc_layout l;
+      CHECK(!mali_bc_image_layout(&ci, NULL, &l) && l.shadow.size, "%s unrestricted", f->name);
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size, "%s empty list", f->name);
+      list.viewFormatCount = 2;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size && !l.alternate, "%s mixed list", f->name);
+      list.viewFormatCount = 1;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && !l.shadow.size && l.size == l.comp.size &&
+            l.comp.lv[0].row == (f->block_bytes == 8 ? 128u : 192u), "%s raw upload", f->name);
+      ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.shadow.size && !l.alternate, "%s keep blit source", f->name);
+      if (f->vk == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
+         /* A discarded 4 GiB shadow must not trip the per-binding limit. Layout arithmetic only. */
+         ci.extent = (VkExtent3D){16384, 16384, 1};
+         ci.mipLevels = 1;
+         CHECK(mali_bc_image_layout(&ci, &list, &l) == -ERANGE, "oversized blit plane");
+         ci.usage = upload;
+         CHECK(!mali_bc_image_layout(&ci, &list, &l) && l.size == (512ull << 20), "large raw-only BC6H");
+      }
    }
    /* shadow formats */
    CHECK(mali_bc_format(VK_FORMAT_BC7_SRGB_BLOCK)->shadow == VK_FORMAT_R8G8B8A8_SRGB && mali_bc_format(VK_FORMAT_BC1_RGBA_UNORM_BLOCK)->shadow == VK_FORMAT_R8G8B8A8_UNORM, "rgba8 shadow");
@@ -231,6 +262,18 @@ static void t_planner(void)
    CHECK(j->push[3] == dofs && j->push[4] == l.shadow.lv[0].row && j->push[5] == l.shadow.array_stride, "dst push %u vs %llu", j->push[3], (unsigned long long)dofs);
    CHECK(j->bind[0].va == 0x100000 && j->bind[1].va == 0x100000 + l.shadow.base && j->bind[0].size == l.comp.size && j->bind[1].size == l.shadow.size, "binds");
    CHECK(j->groups[0] == 1 && j->groups[1] == 1 && j->groups[2] == 1, "groups %u", j->groups[0]);
+   /* The upload path uses caller storage. Include reserved push words and precise
+    * bindings in the comparison to catch stale stack data. */
+   struct mali_bc_job one;
+   memset(&one, 0xa5, sizeof one);
+   int r = mali_bc_plan_decode_one(&one, &l, 0x100000, 0, 1, 2, (VkOffset3D){ 8, 4, 0 }, (VkExtent3D){ 24, 12, 1 });
+   CHECK(!r && one.sh == j->sh && one.fmt == j->fmt && one.push_bytes == j->push_bytes &&
+         !memcmp(one.push, j->push, sizeof one.push) && !one.push[10] && !one.push[11] &&
+         one.nbind == 2 && !memcmp(one.groups, j->groups, sizeof one.groups), "single BC job metadata");
+   for (unsigned i = 0; i < 2; i++)
+      CHECK(one.bind[i].va == j->bind[i].va && one.bind[i].size == j->bind[i].size, "single BC job binding %u", i);
+   CHECK(mali_bc_plan_decode_one(&one, &l, 0, 0, 1, 2, (VkOffset3D){ 2, 0, 0 }, (VkExtent3D){ 4, 4, 1 }) == -EINVAL,
+         "single BC job must reject misaligned offsets");
    /* edge-reaching extent that is not a multiple of 4 */
    mali_bc_list_free(&jl);
    mali_bc_layout_init(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_2D, (VkExtent3D){ 13, 9, 1 }, 1, 1, &l);
@@ -311,6 +354,103 @@ static unsigned count_pattern(const struct img *im, uint64_t lo, uint64_t hi)
 static void run_ref(const struct mali_bc_list *jl)
 {
    for (unsigned i = 0; i < jl->n; i++) mali_bc_ref_run(&jl->j[i], mesa_dec);
+}
+
+/* A mutable signed/unsigned pair shares compressed bytes but needs two distinct
+ * decodes. Check both directions, including BC6H where the shadow formats match. */
+static void t_mutable_pair(VkFormat base, VkFormat twin, bool volume)
+{
+   const VkFormat views[] = { base, twin };
+   VkImageFormatListCreateInfo list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pViewFormats = views,
+   };
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = base,
+      .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+      .extent = { 20, 12, volume ? 6 : 1 }, .mipLevels = 5, .arrayLayers = volume ? 1 : 3,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   struct img im = mk_img(base, ci.imageType, ci.extent, ci.mipLevels, ci.arrayLayers, 415);
+   struct mali_bc_layout *l = &im.lay;
+   const char *name = l->fmt->name;
+   const uint64_t single = l->size;
+   mali_bc_enable_alternate(l, &ci, NULL);
+   CHECK(!l->alternate && l->size == single, "%s immutable", name);
+   ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   mali_bc_enable_alternate(l, &ci, NULL);
+   CHECK(!l->alternate && l->size == single, "%s transfer only", name);
+   ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+   list.viewFormatCount = 1;
+   mali_bc_enable_alternate(l, &ci, &list);
+   CHECK(!l->alternate && l->size == single, "%s base only", name);
+   for (unsigned count = 0; count <= 2; count += 2) {
+      struct mali_bc_layout copy = *l;
+      list.viewFormatCount = count;
+      mali_bc_enable_alternate(&copy, &ci, &list);
+      CHECK(copy.alternate == mali_bc_format(twin) && copy.size == single + l->shadow.size,
+            "%s list count %u", name, count);
+   }
+   mali_bc_enable_alternate(l, &ci, NULL);
+   bool ok = l->alternate == mali_bc_format(twin) && l->size == single + l->shadow.size;
+   CHECK(ok, "%s unrestricted pair", name);
+   if (!ok) { free(im.mem); return; }
+
+   struct mali_bc_list jobs = { 0 };
+   const size_t bytes = l->size + 64;
+   uint8_t *expected = malloc(bytes), *mem = aligned_alloc(64, bytes);
+   CHECK(expected && mem, "%s pair allocation", name);
+   if (!expected || !mem) { free(expected); free(mem); free(im.mem); return; }
+   memset(mem, 0xaa, bytes);
+   memcpy(mem, im.mem, l->comp.size);
+   free(im.mem);
+   im.mem = mem;
+   memcpy(expected, mem, bytes);
+   const uint64_t va = (uintptr_t)mem;
+   /* Mip 1 is 10x6. Update just the bottom-right block in layers/slices 1 and 2.
+    * Compare the whole allocation, including untouched mips, padding and guard. */
+   int r = mali_bc_plan_decode(&jobs, l, va, 1, volume ? 0 : 1, volume ? 1 : 2,
+                               (VkOffset3D){ 8, 4, volume ? 1 : 0 }, (VkExtent3D){ 2, 2, volume ? 2 : 1 });
+   CHECK(!r && jobs.n == 2, "%s partial pair jobs %u", name, jobs.n);
+   if (!r && jobs.n == 2) {
+      const struct mali_bc_level *c = &l->comp.lv[1], *s = &l->shadow.lv[1];
+      for (unsigned i = 0; i < 2; i++) {
+         const struct mali_bc_job *j = &jobs.j[i];
+         const struct mali_bc_fmt *f = i ? l->alternate : l->fmt;
+         uint64_t dst = l->shadow.base + i * l->shadow.size;
+         CHECK(j->fmt == f && j->sh == l->fmt->sh && j->push[9] == (l->fmt->mode ^ i) &&
+               j->nbind == 2 && j->bind[0].va == va && j->bind[0].size == l->comp.size &&
+               j->bind[1].va == va + dst && j->bind[1].size == l->shadow.size &&
+               !memcmp(j->push, jobs.j[0].push, 9 * sizeof(uint32_t)) &&
+               !memcmp(j->groups, jobs.j[0].groups, sizeof(j->groups)), "%s job %u", name, i);
+         for (unsigned z = 1; z <= 2; z++) {
+            uint8_t block[16 * 8];
+            uint64_t src = c->off + z * (volume ? c->slice : l->comp.array_stride);
+            uint64_t out = dst + s->off + z * (volume ? s->slice : l->shadow.array_stride);
+            mesa_dec(f, expected + src + c->row + 2 * f->block_bytes, block);
+            for (unsigned y = 0; y < 4; y++)
+               memcpy(expected + out + (4 + y) * s->row + 8 * f->shadow_bpt,
+                      block + y * 4 * f->shadow_bpt, 4 * f->shadow_bpt);
+         }
+      }
+      run_ref(&jobs);
+      CHECK(!memcmp(mem, expected, bytes), "%s partial pair or guard mismatch (3D=%d)", name, volume);
+   }
+   mali_bc_list_free(&jobs);
+   r = mali_bc_plan_decode_all(&jobs, l, va);
+   CHECK(!r && jobs.n == 2 * l->levels, "%s all pair jobs %u", name, jobs.n);
+   if (!r && jobs.n == 2 * l->levels) {
+      run_ref(&jobs);
+      CHECK(!verify(&im, 0, 0, ~0u, ~0u, ~0u, 0, l->layers), "%s primary mips", name);
+      l->fmt = l->alternate;
+      l->shadow.base = single;
+      CHECK(!verify(&im, 0, 0, ~0u, ~0u, ~0u, 0, l->layers), "%s alternate mips", name);
+      CHECK(!memcmp(mem, expected, l->comp.size) && !memcmp(mem + l->size, expected + l->size, 64),
+            "%s compressed bytes or guard changed", name);
+   }
+   mali_bc_list_free(&jobs);
+   free(expected);
+   free(mem);
 }
 
 /* Khronos Data Format 1.3.1 §18.1, Table 105: RGB565 endpoints only, so
@@ -404,6 +544,9 @@ static void t_ref(void)
 {
    t_bc1_rgb_endpoints();
    t_etc1_cross();
+   for (unsigned i = 8; i < 14; i++)
+      for (unsigned volume = 0; volume < 2; volume++)
+         t_mutable_pair(g_all[i], g_all[i ^ 1], volume);
    for (int i = 0; i < NEVERY; i++) {
       VkFormat f = every(i);
       /* 2D array + mips, odd sizes */
