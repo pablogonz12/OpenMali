@@ -165,6 +165,7 @@ test_pool(void)
    CHECK(s[2] == VK_NULL_HANDLE, "failed alloc returns null handle");
    struct mali_dset *a = mali_dset_from_handle(s[0]), *c = mali_dset_from_handle(s[1]);
    CHECK(c->va == a->va + 64 && (a->va % 32) == 0, "contiguous, 32-aligned");
+   CHECK(!a->dyn && !c->dyn, "static sets have no dynamic storage");
    uint64_t freed_va = a->va;
    mali_free_descriptor_sets(&g_dev, pool, 1, &s[0]);
    CHECK(mali_allocate_descriptor_sets(&g_dev, &ai, &s[2]) == VK_SUCCESS && mali_dset_from_handle(s[2])->va == freed_va, "reuses the freed hole");
@@ -262,6 +263,62 @@ test_pool_limits(unsigned arch)
    VkDescriptorPoolSize huge = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0x10000000u };
    pi.pPoolSizes = &huge;
    CHECK(mali_create_descriptor_pool(&g_dev, arch, &pi, NULL, &np) == VK_ERROR_OUT_OF_DEVICE_MEMORY, "pool over 1 GiB rejected");
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+}
+
+struct set_alloc_stats { unsigned calls, frees, fail_at; };
+
+static VKAPI_ATTR void *VKAPI_CALL
+set_alloc(void *user, size_t size, size_t alignment, VkSystemAllocationScope scope)
+{
+   struct set_alloc_stats *stats = user;
+   if (++stats->calls == stats->fail_at) return NULL;
+   void *ptr = vk_alloc(vk_default_allocator(), size, alignment, scope);
+   if (ptr) memset(ptr, 0xa5, size);   /* initialization must not rely on fresh pages */
+   return ptr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+set_free(void *user, void *ptr)
+{
+   struct set_alloc_stats *stats = user;
+   stats->frees++;
+   vk_free(vk_default_allocator(), ptr);
+}
+
+static void
+test_dynamic_alloc(unsigned arch)
+{
+   printf("dynamic set allocation and rollback, v%u\n", arch);
+   VkDescriptorSetLayoutBinding b = { .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                                      .descriptorCount = 8, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT };
+   struct mali_dsl *l = mk_layout(arch, 1, &b);
+   VkDescriptorPool pool = mk_pool(arch, 2, b.descriptorType, 16, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+   VkDescriptorSet sets[2] = {0};
+   VkAllocationCallbacks saved = g_dev.alloc;
+   struct set_alloc_stats stats = { .fail_at = 2 };
+   g_dev.alloc.pUserData = &stats;
+   g_dev.alloc.pfnAllocation = set_alloc;
+   g_dev.alloc.pfnFree = set_free;
+
+   CHECK(alloc_n(pool, 2, l, sets) == VK_ERROR_OUT_OF_HOST_MEMORY, "fail second allocation");
+   CHECK(!sets[0] && !sets[1] && !mali_dpool_from_handle(pool)->nsets && stats.frees == 1, "rollback frees first set");
+   stats = (struct set_alloc_stats){0};
+   CHECK(alloc_n(pool, 2, l, sets) == VK_SUCCESS && stats.calls == 2, "one allocation per dynamic set, got %u", stats.calls);
+   if (sets[0] && sets[1]) {
+      struct mali_dset *a = mali_dset_from_handle(sets[0]), *c = mali_dset_from_handle(sets[1]);
+      CHECK(!a->bytes && !c->bytes, "dynamic data takes no pool slots");
+      for (unsigned i = 0; i < b.descriptorCount; i++) {
+         CHECK(!a->dyn[i].va && !a->dyn[i].size, "dynamic buffer %u initialized", i);
+         a->dyn[i] = (struct mali_dyn_buf){ g_buf_va, g_buf_size };
+         CHECK(!c->dyn[i].va && !c->dyn[i].size, "dynamic buffer %u independent", i);
+      }
+   }
+   mali_free_descriptor_sets(&g_dev, pool, 1, sets);
+   mali_reset_descriptor_pool(&g_dev, pool);
+   CHECK(stats.frees == 2, "one free per dynamic set, got %u", stats.frees);
+   g_dev.alloc = saved;
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
@@ -662,8 +719,10 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
+   test_dynamic_alloc(10);
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
+      test_dynamic_alloc(a);
       test_write_copy(a);
       test_inline_template_imm(a);
    }
