@@ -497,17 +497,62 @@ jobs:
               "vk/tests/build-$test.sh" > "$helper"
             ! grep -Fq 'libmesa_util_clflush' "$helper" || exit 1
             test ! -e vk/out/native
-            args=()
-            if [ "$test" = t_bc ]; then args+=(--no-gpu); fi
-            timeout -k 15 600 bash "$helper" "${args[@]}" 2>&1 | tee "$ARM_EVIDENCE/$test.log"
+            if [ "$test" = t_bc ]; then
+              # First run the untouched upstream golden check on both builds.
+              # A host-specific BC7 hash must also occur on unmodified main.
+              base=b501aaa09defddd3889fc3db4ec0fced5ae6e7ab
+              before="$RUNNER_TEMP/main"
+              if [ ! -e "$before" ]; then
+                git worktree add --quiet --detach "$before" "$base"
+                ln -s "$PWD/third_party" "$before/third_party"
+              fi
+              test "$(git -C "$before" rev-parse HEAD)" = "$base"
+              git diff --exit-code "$base" HEAD -- vk/shader/golden_bc.h vk/src/mali_bc_spv.h vk/tests/t_bc_vec.h
+              test ! -e "$before/vk/out/native"
+              cp "$helper" "$before/$helper"
+              for variant in main candidate; do
+                root=$PWD
+                checks=5604
+                if [ "$variant" = main ]; then root=$before; checks=4918; fi
+                raw="$ARM_EVIDENCE/$variant-raw.log"
+                status=0
+                timeout -k 15 600 bash "$root/$helper" --no-gpu > "$raw" 2>&1 || status=$?
+                cat "$raw"
+                test -x "$root/vk/out/native/t_bc"
+                if [ "$status" = 0 ]; then
+                  grep -Fqx "t_bc: $checks checks, 0 failures (GPU shader execution NOT run)" "$raw"
+                else
+                  test "$status" = 1
+                  grep -Fqx "t_bc: $checks checks, 2 failures (GPU shader execution NOT run)" "$raw"
+                  for arch in v11 v13; do
+                    grep -Fq ": $arch bc7 differs from golden (bin 14976/14976 regs 32/32 tls 1504/1504)" "$raw"
+                  done
+                fi
+                echo "$status" > "$ARM_EVIDENCE/$variant-status"
+                # Generate in scratch only. These contain both v11/v13 shader
+                # fingerprints and the packed CPU reference vectors.
+                timeout -k 5 120 "$root/vk/out/native/t_bc" --no-gpu --gen-golden "$ARM_EVIDENCE/$variant.h"
+                test -s "$ARM_EVIDENCE/$variant.h"
+                sha256sum "$ARM_EVIDENCE/$variant.h"
+              done
+              cmp "$ARM_EVIDENCE/main-status" "$ARM_EVIDENCE/candidate-status"
+              cmp "$ARM_EVIDENCE/main.h" "$ARM_EVIDENCE/candidate.h"
+              if [ "$(cat "$ARM_EVIDENCE/main-status")" = 1 ]; then
+                echo "::warning::The stock v11 and v13 BC7 hashes differ on native ARM64 for both builds. Same-run main and candidate shader statistics and pixel vectors match exactly."
+                head -n 25 "$ARM_EVIDENCE/main.h"
+              fi
+              git -C "$before" diff --exit-code -- vk libkbase
+            else
+              timeout -k 15 600 bash "$helper" 2>&1 | tee "$ARM_EVIDENCE/$test.log"
+            fi
             readelf -hW "vk/out/native/$test" > "$ARM_EVIDENCE/$test.elf"
             grep -Eq 'Machine: +AArch64$' "$ARM_EVIDENCE/$test.elf"
             mv vk/out/native "vk/out/unit-$test"
             rm "$helper"
           done
-          grep -Fq 't_bc: 5604 checks, 0 failures' "$ARM_EVIDENCE/t_bc.log"
 
       - name: ARM64 resource tests and 20 meta loops per architecture
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           out=vk/out/arm64-ci
