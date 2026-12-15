@@ -77,20 +77,34 @@ Run the [reduced host probe](../tools/megabonk/probe-bc-views.sh) against each s
 bash tools/megabonk/probe-bc-views.sh /path/to/checkout
 ```
 
-The fixture pins the selected sources by hash, extracts the actual view assignment and compiles the BC layout and decode planner. Each direction uses one 4×4 block and a single layer and mip. Exit 1 indicates detected mismatches. Exit 2 indicates unsupported sources or a fixture failure. This historical diagnostic stays outside automatic pass criteria.
+The fixture pins the selected sources by hash, extracts the actual view assignment (and second-plane address selection for #610) and compiles the BC layout and decode planner. Each direction uses one 4×4 block and a single layer and mip. Exit 1 indicates detected mismatches. Exit 2 indicates unsupported sources or a fixture failure. This historical diagnostic stays outside automatic pass criteria.
 
 | Source | Same-format controls | Linear/sRGB switches correct | Signedness switches correct |
 |---|---:|---:|---:|
 | b501aaa | 16/16 | 0/10 | 0/6 |
 | #601 including #597 | 16/16 | 10/10 | 0/6 |
+| [#610 at 3fb8527](https://github.com/pablogonz12/OpenMali/commit/3fb8527a997dff978b223f706cd3b6feb233c27a) | 16/16 | 10/10 | 6/6 |
 
-For BC4 the bytes `c5 7f b6 6d db b6 6d db` encode endpoints 197 and 127 and selector 6 everywhere. Unsigned interpolation produces 147. With signed endpoints -59 and 127 the same selector chooses the negative extreme, encoded as 128 by [bc4.comp](../vk/shader/bc4.comp). A byte reinterpretation would give -109. The host reference found 16 different bytes in both directions. BC5 and BC6H were checked at the planner and view level only.
+For BC4 the bytes `c5 7f b6 6d db b6 6d db` encode endpoints 197 and 127 and selector 6 everywhere. Unsigned interpolation produces 147. With signed endpoints -59 and 127 the same selector chooses the negative extreme, encoded as 128 by [bc4.comp](../vk/shader/bc4.comp). A byte reinterpretation would give -109. The reduced probe found 16 differing bytes per direction on both earlier revisions and zero on #610. For BC5 and BC6H this probe checks mode, descriptor format selection and destination address. The separate t_bc tests use Mesa block decoders. Neither test runs a shader on the phone.
 
 For Megabonk the first check is the material multiplier. The [prior capture analysis](https://github.com/pablogonz12/OpenMali/pull/465) found a blue vector in 11 matching draws. The original issue traces the earlier material work to a CMF capture. On X8 check the four floats at offset 64 of the matching 96-byte block only after confirming the shader layout and current descriptor generation. If they are already blue with two distinct colour selections, investigate upstream material updates and binding history. If the bytes change correctly, check GPU visibility and what the shader actually reads. Never substitute a hardcoded tint.
 
 The BC mechanism could affect that material only if the bad draw actually samples such a view. Compare the same character with two colour choices. Check the submitted material uniform and push bytes, texture views, final shader outputs, blend mask and render target before changing decoding. If the view never switches signedness, deprioritize this mechanism for that defect.
 
-A possible fix uses a second decoded plane only for mutable sampled images that allow both interpretations. Account for memory at image creation and query time. Update both representations after buffer uploads and image copies, including partial edges, mip levels, layers and 3D slices. Verify simultaneous sampling in both view orders before and after updates. Measure extra memory and upload cost separately.
+### What the fix costs
+
+[PR #610](https://github.com/pablogonz12/OpenMali/pull/610) combines the shared transfer-function view fix with the allocation-free upload planner. Without the second job on the direct upload path from #584, the alternate plane could be stale even with a passing list-planner test. Both paths now retarget the original job after recording it. Partial copies reuse exactly the same region and compressed source.
+
+The following sizes come from the layout planner for one 2D layer, one mip and no additional allocation padding. They include compressed storage. The second decode is enabled for sampled mutable BC4/5/6H images when the opposite signedness is allowed. A [missing or empty format list](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageFormatListCreateInfo.html) leaves the choice open, so the cost applies even if the application never creates the other view. A list restricted to the base format keeps one shadow.
+
+| Image | One shadow | Two shadows | Extra per image |
+|---|---:|---:|---:|
+| 4096² BC4 | 24 MiB | 40 MiB | 16 MiB |
+| 4096² BC5 | 48 MiB | 80 MiB | 32 MiB |
+| 4096² BC6H | 144 MiB | 272 MiB | 128 MiB |
+| 8192² BC6H | 576 MiB | 1088 MiB | 512 MiB |
+
+The last row exceeds the [advertised maximum allocation](../vk/src/mali_physical_device.c) of at most 1 GiB. Keep the candidate experimental pending a workload inventory. Count mutable images by format, dimensions, allowed view list and actual view pair, plus updated blocks per frame. Check before/after sampling of both views across uploads and image copies. Separate upload spikes and peak memory from steady-state frame times.
 
 ## Device decision
 

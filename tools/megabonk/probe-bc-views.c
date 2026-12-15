@@ -7,15 +7,26 @@
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "fixture failed: %s\n", #x); exit(2); } } while (0)
 
-struct image { struct mali_bc_layout bc_lay; };
-struct image_view { struct { VkFormat format; } vd; };
+struct image { struct mali_bc_layout bc_lay; uint64_t va; bool bc; };
+struct mali_image_view { struct { VkFormat format, view_format; } vk; struct { VkFormat format; } vd; };
+
+#ifdef DUAL_SHADOW
+static VkFormat
+#include "requested.inc"
+#endif
 
 static VkFormat
-selected_shadow(struct image *img, VkFormat requested)
+selected_shadow(struct image *img, VkFormat requested, uint64_t *address)
 {
-   struct image_view obj = { .vd.format = requested };
-   struct image_view *v = &obj;
+   struct mali_image_view obj = { .vd.format = requested, .vk.view_format = requested, .vk.format = img->bc_lay.fmt->vk };
+   struct mali_image_view *v = &obj;
 #include "select.inc"
+#ifdef DUAL_SHADOW
+#include "address.inc"
+#else
+   uint64_t va = img->va;
+#endif
+   *address = va + img->bc_lay.shadow.base;
    return v->vd.format;
 }
 
@@ -65,26 +76,38 @@ int main(void)
                   VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 1) == VK_SUCCESS);
          struct image img;
          REQUIRE(!mali_bc_layout_init(f, VK_IMAGE_TYPE_2D, (VkExtent3D){4,4,1}, 1, 1, &img.bc_lay));
+#ifdef DUAL_SHADOW
+         VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = f,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+         mali_bc_enable_alternate(&img.bc_lay, &ci, NULL);
+#endif
          uint8_t *data = calloc(1, img.bc_lay.size);
          REQUIRE(data);
+         img.va = (uintptr_t)data;
+         img.bc = true;
          struct mali_bc_list jobs = {0};
          REQUIRE(!mali_bc_plan_decode_all(&jobs, &img.bc_lay, (uintptr_t)data));
-         REQUIRE(jobs.n == 1 && jobs.j[0].fmt == base);
-         uint32_t mode = jobs.j[0].push[9];
-         REQUIRE(selected_shadow(&img, f) == base->shadow && mode == base->mode);
+         REQUIRE((jobs.n == 1 || jobs.n == 2) && jobs.j[0].fmt == base);
+         uint64_t primary, other;
+         REQUIRE(selected_shadow(&img, f, &primary) == base->shadow && jobs.j[0].push[9] == base->mode);
+         REQUIRE(primary == jobs.j[0].bind[1].va);
          same++;
-         VkFormat shadow = selected_shadow(&img, g);
-         bool ok = shadow == alt->shadow && mode == alt->mode;
+         VkFormat shadow = selected_shadow(&img, g, &other);
+         unsigned index = other != primary;
+         REQUIRE(index < jobs.n && jobs.j[index].bind[1].va == other);
+         uint32_t mode = jobs.j[index].push[9];
+         bool ok = shadow == alt->shadow && mode == alt->mode && jobs.n == 1u + (base->mode != alt->mode);
          if (f == VK_FORMAT_BC4_UNORM_BLOCK || f == VK_FORMAT_BC4_SNORM_BLOCK) {
             memcpy(data + img.bc_lay.comp.base, block, sizeof block);
-            mali_bc_ref_run(&jobs.j[0], decode_vector);
+            for (unsigned j = 0; j < jobs.n; j++) mali_bc_ref_run(&jobs.j[j], decode_vector);
             unsigned expected = g == VK_FORMAT_BC4_UNORM_BLOCK ? 147 : 128;
             const uint8_t *plane = data + img.bc_lay.shadow.base;
             REQUIRE(plane[0] == (f == VK_FORMAT_BC4_UNORM_BLOCK ? 147 : 128));
+            const uint8_t *view = (const uint8_t *)(uintptr_t)other;
             unsigned different = 0;
             for (unsigned y = 0; y < 4; y++)
                for (unsigned x = 0; x < 4; x++)
-                  different += plane[y * img.bc_lay.shadow.lv[0].row + x] != expected;
+                  different += view[y * img.bc_lay.shadow.lv[0].row + x] != expected;
             printf("BC4 host reference: base byte %u, twin needs %u, different %u/16\n",
                    plane[0], expected, different);
             ok = ok && different == 0;
