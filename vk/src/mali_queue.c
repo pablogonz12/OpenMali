@@ -658,6 +658,9 @@ mali_queue_device_init(struct mali_device *dev)
 {
    pthread_condattr_t ca;
 
+   /* Backend creation can fail before queue setup. Its unwind already calls
+    * mali_queue_device_finish, so a zero-filled device must not own fd 0. */
+   dev->present_fence_fd = -1;
    pthread_mutex_init(&dev->sync_lock, NULL);
    pthread_condattr_init(&ca);
    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
@@ -889,28 +892,24 @@ mali_queue_submit_impl(struct vk_queue *vq, struct vk_queue_submit *submit, uint
    VkResult res = VK_SUCCESS;
    for (uint32_t i = 0; i < submit->signal_count && res == VK_SUCCESS; i++) {
       struct vk_sync *s = submit->signals[i].sync;
-      res = vk_sync_import_sync_file(&dev->vk, s, fd);
-      if (res == VK_SUCCESS && s->type == &mali_sync_type && fd >= 0) {
-         pthread_mutex_lock(&dev->sync_lock);
-         container_of(s, struct mali_sync, vk)->owner = vq;
-         pthread_mutex_unlock(&dev->sync_lock);
-      }
+      if (s->type == &mali_sync_type && fd >= 0)
+         res = mali_sync_attach_fence(&dev->vk, s, fd, vq);
+      else
+         res = vk_sync_import_sync_file(&dev->vk, s, fd);
       if (res == VK_SUCCESS)
          *imported = i + 1;
    }
-   /* Keep a duplicate of this submission's sync_file for the CPU-side present paths (X11 shared memory): they have no
-    * CPU-visible semaphore to wait, so they wait this fence before reading the image this submission wrote. */
+   /* Signal imports take their own references. Hand the backend's original fd
+    * to the device instead of duplicating it and closing it on every submit.
+    * Present readers still duplicate under sync_lock, so their references
+    * survive replacement. A submit without a fence leaves the last one live. */
    if (fd >= 0) {
-      int d = dup(fd);
       pthread_mutex_lock(&dev->sync_lock);
       if (dev->present_fence_fd >= 0)
          close(dev->present_fence_fd);
-      /* -1 on a failed dup: keeping the previous submission's fence would make the shm present wait a dependency
-       * that has nothing to do with the frame it is about to copy. No fence means "present it now". */
-      dev->present_fence_fd = d;
+      dev->present_fence_fd = fd;
       pthread_mutex_unlock(&dev->sync_lock);
    }
-   close(fd);
    /* M15: vk_common's present submit has no command buffers, the image acquire semaphores as waits and the render
     * semaphore as signal (an app's fence-only submit has no waits, so it is not counted). */
    if (dev->hw && dev->hw->fp.on && submit->command_buffer_count == 0 && submit->wait_count > 0 && submit->signal_count > 0)
@@ -1041,7 +1040,6 @@ mali_device_check_status(struct vk_device *vk)
 void
 mali_queue_setup(struct mali_device *dev)
 {
-   dev->present_fence_fd = -1;
    dev->queue.vk.driver_submit = mali_queue_submit;
    dev->vk.check_status = mali_device_check_status;
 }

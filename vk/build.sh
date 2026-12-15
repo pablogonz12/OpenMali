@@ -145,7 +145,7 @@ $CXX -o "$OUT/libvulkan_mali.so" -shared -fPIC -Wl,--as-needed -Wl,--no-undefine
 # 4b. t_resources: M5/M7 end-to-end, linked statically with the driver objects (white-box, reads descriptor memory).
 eval "$CC -I$GEN -I$V/src -I$KB/include -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -o $OBJ/t_resources.o -c $V/tests/t_resources.c"
 # shellcheck disable=SC2086
-$CXX -o "$OUT/t_resources" $OBJ/t_resources.o $OBJS \
+$CXX -o "$OUT/t_resources" $OBJ/t_resources.o $OBJS -Wl,--wrap=pthread_mutex_unlock \
    -Wl,--wrap=memset -Wl,--whole-archive -Wl,--start-group $WHOLE -Wl,--no-whole-archive $LIBS $LDSYS ${MALI_EXTRA_LD:-} -Wl,--end-group
 
 # 4c. shaderdb: offline compile statistics over a SPIR-V corpus (tools/shaderdb/run.sh).
