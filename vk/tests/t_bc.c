@@ -4,7 +4,8 @@
  *   2. planner + software reference vs Mesa's util_format decoders, every BC format, 2D arrays + mips + 3D, sub-regions, untouched bytes
  *   3. the REAL SPIR-V shaders executed on the host Vulkan device (if any), whole-allocation byte compare against (2)
  *   4. mali_compile of the four shaders for v11 and v13: limits (work regs / TLS / WLS / push) + regression golden
- * Usage: t_bc [-v] [--no-gpu] [--gen-golden <out.h>]. GPU VAs are host pointers in 1/2; 3 needs a Vulkan loader + ICD (skipped, not failed, otherwise). */
+ * Usage: t_bc [-v] [--no-gpu] [--gen-golden <out.h>]. GPU VAs are host pointers in 1/2; 3 needs a Vulkan loader + ICD (skipped, not failed, otherwise).
+ *        t_bc --direct-gpu runs just the direct upload vectors and requires Vulkan. */
 #include "../src/mali_bc.h"
 #include "../src/mali_compile.h"
 #include "../src/mali_meta.h"
@@ -405,10 +406,14 @@ static void run_ref(const struct mali_bc_list *jl)
    for (unsigned i = 0; i < jl->n; i++) mali_bc_ref_run(&jl->j[i], mesa_dec);
 }
 
+struct gpu;
+static int gpu_run(struct gpu *g, const struct mali_bc_list *jl, uint8_t *mem, size_t size, uint64_t image_va);
+
 /* Mip 1 is 14x11. Upload its bottom-right 3x2 blocks in layers or slices 1
  * and 2, using a staging offset past 4 KiB and padding between rows and slices. */
-static void t_direct_upload(VkFormat format, bool volume)
+static bool t_direct_upload(VkFormat format, bool volume, struct gpu *g)
 {
+   const int before = g_fail;
    const struct mali_bc_fmt *f = mali_bc_format(format);
    const unsigned bs = f->block_bytes, bpt = f->shadow_bpt;
    VkImageCreateInfo ci = {
@@ -425,17 +430,20 @@ static void t_direct_upload(VkFormat format, bool volume)
    bool ok = !mali_bc_image_layout(&ci, NULL, &l) && l.direct_upload && !l.comp.size &&
              !l.shadow.base && l.size && l.size == l.shadow.size;
    CHECK(ok, "%s direct layout (3D=%d)", f->name, volume);
-   if (!ok) return;
+   if (!ok) return false;
 
-   _Alignas(64) uint8_t staging[4112 + 23 * 16] = {0};
+   /* One allocation so gpu_run can translate both bindings to buffer offsets.
+    * Keep the descriptors page-aligned with guard bytes either side of the image. */
+   const size_t prefix = 8192 - 64, bytes = l.size + 128;
+   uint8_t *staging = aligned_alloc(64, prefix + bytes), *expected = malloc(bytes);
+   CHECK(staging && expected, "%s direct allocation", f->name);
+   if (!staging || !expected) { free(staging); free(expected); return false; }
+   memset(staging, 0, prefix);
+   uint8_t *mem = staging + prefix;
    struct mali_bc_source src = { .va = (uintptr_t)staging, .offset = 4112, .size = 4112 + 23 * bs,
                                  .row = 5 * bs, .slice = 15 * bs };
    bcv_fill(format, 731, staging + src.offset, 23, bs, 0);
-   const uint64_t hash = bcv_fnv(staging, sizeof staging, BCV_FNV0);
-   const size_t bytes = l.size + 128;
-   uint8_t *mem = aligned_alloc(64, bytes), *expected = malloc(bytes);
-   CHECK(mem && expected, "%s direct allocation", f->name);
-   if (!mem || !expected) { free(mem); free(expected); return; }
+   const uint64_t hash = bcv_fnv(staging, prefix, BCV_FNV0);
    memset(mem, 0xaa, bytes);
    memcpy(expected, mem, bytes);
    const uint64_t va = (uintptr_t)(mem + 64);
@@ -465,12 +473,18 @@ static void t_direct_upload(VkFormat format, bool volume)
                   memcpy(expected + 64 + dst + z * stride + (4 * y + t) * s->row + 4 * x * bpt,
                          block + 4 * t * bpt, 4 * bpt);
             }
-      mali_bc_ref_run(&j, mesa_dec);
+      if (g) {
+         const struct mali_bc_list one = { .j = &j, .n = 1, .cap = 1 };
+         CHECK(gpu_run(g, &one, staging, prefix + bytes, src.va), "%s direct dispatch (3D=%d)", f->name, volume);
+      } else {
+         mali_bc_ref_run(&j, mesa_dec);
+      }
       CHECK(!memcmp(mem, expected, bytes), "%s direct pixels or guard mismatch (3D=%d)", f->name, volume);
-      CHECK(hash == bcv_fnv(staging, sizeof staging, BCV_FNV0), "%s staging changed", f->name);
+      CHECK(hash == bcv_fnv(staging, prefix, BCV_FNV0), "%s staging changed", f->name);
    }
    free(expected);
-   free(mem);
+   free(staging);
+   return g_fail == before;
 }
 
 /* A mutable signed/unsigned pair shares compressed bytes but needs two distinct
@@ -657,13 +671,20 @@ static void t_etc1_cross(void)
    CHECK(n > 50000 && bad == 0, "ETC2 port vs Mesa ETC1 decoder: %u blocks, %u differ", n, bad);
 }
 
+static void t_direct_cases(struct gpu *g)
+{
+   unsigned passed[2] = {0};
+   for (unsigned i = 0; i < 16; i++)
+      for (unsigned volume = 0; volume < 2; volume++)
+         passed[volume] += t_direct_upload(g_all[i], volume, g);
+   CHECK(passed[0] == 16 && passed[1] == 16, "direct uploads: arrays=%u volumes=%u", passed[0], passed[1]);
+}
+
 static void t_ref(void)
 {
    t_bc1_rgb_endpoints();
    t_etc1_cross();
-   for (unsigned i = 0; i < 16; i++)
-      for (unsigned volume = 0; volume < 2; volume++)
-         t_direct_upload(g_all[i], volume);
+   t_direct_cases(NULL);
    for (unsigned i = 8; i < 14; i++)
       for (unsigned volume = 0; volume < 2; volume++)
          t_mutable_pair(g_all[i], g_all[i ^ 1], volume);
@@ -818,7 +839,7 @@ static int gpu_init(struct gpu *g)
       VKC(vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pi, NULL, &g->pipe[s]));
    }
    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 };
-   VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 2048, 1, &ps };
+   VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 2048, 1, &ps };
    VKC(vkCreateDescriptorPool(g->dev, &dpi, NULL, &g->pool));
    VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g->qf };
    VKC(vkCreateCommandPool(g->dev, &cpi, NULL, &g->cp));
@@ -869,17 +890,32 @@ static int gpu_run(struct gpu *g, const struct mali_bc_list *jl, uint8_t *mem, s
       vkCmdPushConstants(cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, j->push);
       vkCmdDispatch(cb, j->groups[0], j->groups[1], j->groups[2]);
    }
+   VkMemoryBarrier readback = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &readback, 0, NULL, 0, NULL);
    VKC(vkEndCommandBuffer(cb));
    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb };
    VKC(vkQueueSubmit(g->q, 1, &si, VK_NULL_HANDLE));
    VKC(vkQueueWaitIdle(g->q));
    memcpy(mem, map, size);
+   vkUnmapMemory(g->dev, dm);
    vkFreeCommandBuffers(g->dev, g->cp, 1, &cb);
    vkFreeDescriptorSets(g->dev, g->pool, jl->n, sets);
    free(sets);
    vkDestroyBuffer(g->dev, buf, NULL);
    vkFreeMemory(g->dev, dm, NULL);
    return 1;
+}
+
+static void gpu_finish(struct gpu *g)
+{
+   vkDestroyCommandPool(g->dev, g->cp, NULL);
+   vkDestroyDescriptorPool(g->dev, g->pool, NULL);
+   for (int i = 0; i < MALI_BC_NSHADERS; i++)
+      vkDestroyPipeline(g->dev, g->pipe[i], NULL);
+   vkDestroyPipelineLayout(g->dev, g->pl, NULL);
+   vkDestroyDescriptorSetLayout(g->dev, g->dsl, NULL);
+   vkDestroyDevice(g->dev, NULL);
+   vkDestroyInstance(g->inst, NULL);
 }
 
 static void gpu_case(struct gpu *g, VkFormat f, VkImageType t, VkExtent3D e, uint32_t lv, uint32_t ly, uint64_t seed, const char *tag)
@@ -916,6 +952,7 @@ static void t_gpu(void)
       gpu_case(&g, every(i), VK_IMAGE_TYPE_3D, (VkExtent3D){ 9, 6, 3 }, 3, 1, 600 + i, "3D");
       gpu_case(&g, every(i), VK_IMAGE_TYPE_2D, (VkExtent3D){ 256, 256, 1 }, 1, 1, 700 + i, "256sq");
    }
+   gpu_finish(&g);
 }
 
 /* ---------- 4. compile ---------- */
@@ -1033,6 +1070,16 @@ static int gen_golden(const char *path)
 
 int main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--direct-gpu")) {
+      struct gpu g;
+      if (!gpu_init(&g)) { puts("t_bc: direct uploads require Vulkan"); return 1; }
+      printf("  GPU: %s\n", g.name);
+      t_direct_cases(&g);
+      gpu_finish(&g);
+      if (g_fail) return 1;
+      puts("t_bc: DIRECT_UPLOAD_PASS formats=16 arrays=16 volumes=16");
+      return 0;
+   }
    int no_gpu = 0;
    const char *gold = NULL;
    for (int i = 1; i < argc; i++) {
