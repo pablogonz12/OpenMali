@@ -28,6 +28,8 @@ static PFN_vkGetPhysicalDeviceImageFormatProperties image_properties;
 static VkPhysicalDeviceMemoryProperties memory_props;
 static VkCommandPool pool;
 static unsigned arch, captured_count;
+static unsigned descriptor_allocations;
+static uint64_t descriptor_bytes;
 static bool capture;
 static struct mali_meta_job captured[64];
 
@@ -41,7 +43,13 @@ __wrap_mali_meta_materialize(const struct mali_meta_job *j, struct mali_meta_mem
       CHECK(!j->inline_data, "unexpected inline data");
       captured[captured_count++] = *j;
    }
-   return __real_mali_meta_materialize(j, m, d);
+   unsigned before = m->n;
+   int r = __real_mali_meta_materialize(j, m, d);
+   if (capture && !r) {
+      descriptor_allocations += m->n - before;
+      for (unsigned i = before; i < m->n; i++) descriptor_bytes += m->a[i].size;
+   }
+   return r;
 }
 
 static unsigned
@@ -330,6 +338,8 @@ test_case(VkFormat format, bool volume, unsigned variant, VkBuffer staging, stru
    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
    VK_OK(p_BeginCommandBuffer(cb, &bi));
    captured_count = 0;
+   descriptor_allocations = 0;
+   descriptor_bytes = 0;
    capture = true;
    transition(cb, &src, false);
    transition(cb, &dst, false);
@@ -343,12 +353,15 @@ test_case(VkFormat format, bool volume, unsigned variant, VkBuffer staging, stru
    capture = false;
    VK_OK(p_EndCommandBuffer(cb));
    replay((struct memory[]){staging_mem, src.mem, dst.mem}, 3, &src, &dst);
+   CHECK(descriptor_allocations == captured_count && descriptor_bytes == 64ull * captured_count,
+      "materialized descriptor allocations");
    CHECK(!memcmp(src.mem.cpu, src.expected, src.mem.size), "source compressed bytes and guards");
    CHECK(!memcmp(dst.mem.cpu, dst.expected, dst.mem.size), "destination compressed bytes and guards");
    printf("{\"test\":\"native_upload_case\",\"arch\":%u,\"format\":%u,\"volume\":%s,\"variant\":%u,"
-      "\"native_bytes\":%llu,\"allocation_bytes\":%llu,\"destination_copy_jobs\":8,\"destination_decode_jobs\":%u,\"pass\":true}\n",
+      "\"native_bytes\":%llu,\"allocation_bytes\":%llu,\"destination_copy_jobs\":8,\"destination_decode_jobs\":%u,"
+      "\"command_descriptor_allocations\":%u,\"command_descriptor_bytes\":%llu,\"pass\":true}\n",
       arch, format, volume ? "true" : "false", variant, (unsigned long long)dst.native_size,
-      (unsigned long long)dst.bytes, dst.obj->bc ? 8 : 0);
+      (unsigned long long)dst.bytes, dst.obj->bc ? 8 : 0, descriptor_allocations, (unsigned long long)descriptor_bytes);
    p_FreeCommandBuffers(dev, pool, 1, &cb);
    destroy_image(&dst);
    destroy_image(&src);
