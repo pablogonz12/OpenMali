@@ -293,10 +293,26 @@ jobs:
           git merge-base --is-ancestor "$previous" HEAD
           git diff --exit-code "$previous" HEAD -- vk/tests/t_vk_draw.c
           git worktree add --detach "$RUNNER_TEMP/previous" "$previous"
-          git worktree add --detach "$RUNNER_TEMP/no-split" HEAD
-          git -C "$RUNNER_TEMP/no-split" apply -R vk/patches/split-bind.patch
-          git -C "$RUNNER_TEMP/no-split" diff --stat > "$ARM_EVIDENCE/reverted-bind.txt"
-          for variant in previous no-split; do
+          middle=d5e80a2ed305797f7c67489238d0757aabc38e22
+          git merge-base --is-ancestor "$middle" HEAD
+          git worktree add --detach "$RUNNER_TEMP/no-vertex" HEAD
+          git -C "$RUNNER_TEMP/no-vertex" apply -R vk/patches/vertex-table.patch
+          git -C "$RUNNER_TEMP/no-vertex" diff --stat -- vk/src libkbase > "$ARM_EVIDENCE/vertex-change.txt"
+          git worktree add --detach "$RUNNER_TEMP/with-stream" "$middle"
+          git -C "$RUNNER_TEMP/with-stream" apply "$PWD/vk/patches/vertex-table.patch"
+          git -C "$RUNNER_TEMP/with-stream" diff --stat "$GITHUB_SHA" -- vk/src libkbase > "$ARM_EVIDENCE/stream-change.txt"
+          for test_tree in "$RUNNER_TEMP/no-vertex" "$PWD"; do
+            timeout 120 cc -O2 -Wall -Werror -ffunction-sections -Wl,--gc-sections \
+              -Ithird_party/mesa/include -I"$test_tree/vk/src" -I"$test_tree/libkbase/include" \
+              vk/tests/t_vertex_table.c "$test_tree/vk/src/mali_blend.c" \
+              "$test_tree/libkbase/src/draw.c" "$test_tree/libkbase/src/draw_v13.c" -lm -pthread -o "$RUNNER_TEMP/test-table"
+            if [ "$test_tree" = "$PWD" ]; then
+              timeout 120 "$RUNNER_TEMP/test-table" | tee "$ARM_EVIDENCE/vertex-after.log"
+            else
+              timeout 120 "$RUNNER_TEMP/test-table" --allow-preclear | tee "$ARM_EVIDENCE/vertex-before.log"
+            fi
+          done
+          for variant in previous no-vertex with-stream; do
             tree="$RUNNER_TEMP/$variant"
             mkdir -p "$tree/third_party"
             ln -s "$PWD/third_party/venv" "$tree/third_party/venv"
@@ -306,7 +322,8 @@ jobs:
           done
           timeout -k 5 120 python3 -I vk/tests/bench_batch_frame.py \
             "$RUNNER_TEMP/previous/vk/out/arm64-ci/libvulkan_mali.so" \
-            "$RUNNER_TEMP/no-split/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/no-vertex/vk/out/arm64-ci/libvulkan_mali.so" \
+            "$RUNNER_TEMP/with-stream/vk/out/arm64-ci/libvulkan_mali.so" \
             vk/out/arm64-ci/libvulkan_mali.so | tee "$ARM_EVIDENCE/dxvk-frame-arm.log"
 
       - name: Collect binary and build evidence
