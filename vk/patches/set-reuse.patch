@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: MIT
+diff --git a/vk/src/mali_cs_emit.c b/vk/src/mali_cs_emit.c
+index d9e38c5..e446e6b 100644
+--- a/vk/src/mali_cs_emit.c
++++ b/vk/src/mali_cs_emit.c
+@@ -219,8 +219,8 @@ struct ddesc {   /* per-draw GPU blocks */
+    uint8_t *vsset;           /* the driver set (VS and FS share it and one SRT: the FS reads only the all-zero dummy sampler), reused by every draw with the same static state */
+    uint64_t vsset_va;
+    uint32_t bl23[2];         /* words 2..3 of the blend descriptor (CPU copy: the arena is write-combined, never read back) */
+-   bool static_same;         /* this draw's static state (pipeline, FX, bound sets, firstInstance) equals the previous draw's (s1) */
+-   bool dyn_same;            /* ... and so do its dynamic offsets (s2) */
++   bool static_same;         /* this draw's static state (pipeline, FX, vertex buffers, firstInstance) equals the previous draw's (s1) */
++   bool dyn_same;            /* ... and so do its sets and dynamic offsets (s2) */
+ };
+
+ static bool
+@@ -274,19 +274,28 @@ check_dirty(void)
+    return c;
+ }
+
+-/* Draws that differ only in counts / dynamic offsets / push constants / viewport share the pipeline-derived blocks (shader program
++/* Draws that differ only in counts / sets / dynamic offsets / push constants / viewport share the pipeline-derived blocks (shader program
+  * descriptors, blend, depth-stencil): `a` is the previous draw of the frame. Everything these blocks are built from is compared. */
+ static bool
+ same_static(const struct mali_draw *a, const struct mali_draw *b)
+ {
+    if (!a || memcmp(&a->gfx, &b->gfx, sizeof a->gfx) || memcmp(&a->fx, &b->fx, sizeof a->fx))
+       return false;
+-   if (a->nsets != b->nsets || a->ndyn != b->ndyn || a->first_instance != b->first_instance)
++   if (a->first_instance != b->first_instance)
+       return false;
+    if (memcmp(a->vb_va, b->vb_va, sizeof a->vb_va) || memcmp(a->vb_size, b->vb_size, sizeof a->vb_size) ||
+        (a->gfx.dyn_stride && memcmp(a->vb_stride, b->vb_stride, sizeof a->vb_stride)))   /* a stride change between draws rebuilds the shared driver set */
+       return false;
+-   return !memcmp(a->set_va, b->set_va, b->nsets * sizeof b->set_va[0]) && !memcmp(a->set_bytes, b->set_bytes, b->nsets * sizeof b->set_bytes[0]);
++   return true;
++}
++
++static bool
++same_resources(const struct mali_draw *a, const struct mali_draw *b)
++{
++   if (a->nsets != b->nsets || a->ndyn != b->ndyn)
++      return false;
++   return !memcmp(a->set_va, b->set_va, b->nsets * sizeof b->set_va[0]) && !memcmp(a->set_bytes, b->set_bytes, b->nsets * sizeof b->set_bytes[0]) &&
++          !memcmp(a->dyn_desc, b->dyn_desc, b->ndyn * sizeof b->dyn_desc[0]);
+ }
+
+ static int
+@@ -324,17 +333,17 @@ build_draw_descs(const struct mali_hw *hw, const struct mali_frame *f, const str
+    /* s1/s2/s3 from the record-time dirty mask (no state compares). first_instance is a per-draw parameter.
+     * A GPU-read indirect draw (`ind_va`) never reuses: its arguments are unknown at build, so the FAU block that carries
+     * BaseVertex/BaseInstance is patched per draw by the command stream (emit_draw_regs) and must not be shared. */
+-   const bool s1 = po && pd && !d->ind_va && !pd->ind_va && !(d->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_BIND)) &&
++   const bool s1 = po && pd && !d->ind_va && !pd->ind_va && !(d->dirty & (MALI_D_PIPE | MALI_D_FX | MALI_D_VB)) &&
+                    pd->first_instance == d->first_instance;
+-   /* s1: static state incl. first_instance, vertex buffers and bound sets: shader programs, blend, depth-stencil and the driver set are reused.
+-    * s2: also the same dynamic offsets: the SRT and dynamic table are reused too. */
+-   const bool s2 = s1 && !(d->dirty & MALI_D_DYNBUF);
++   /* s1: static state incl. first_instance and vertex buffers: shader programs, blend, depth-stencil and the driver set are reused.
++    * s2: also the same bound sets and dynamic offsets: the SRT and dynamic table are reused too. */
++   const bool s2 = s1 && !(d->dirty & (MALI_D_SETS | MALI_D_DYNBUF));
+    o->static_same = s1;   /* emit_draw_regs skips the registers derived from the static state when the previous draw set them */
+    o->dyn_same = s2;
+    const bool s3 = s1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !(d->dirty & (MALI_D_VP | MALI_D_PUSH));   /* FAUs reusable */
+    if (check_dirty()) {   /* trap: whatever the mask lets us reuse must be byte-equal to what the compares would have reused */
+       const bool o1 = po && same_static(pd, d);
+-      const bool o2 = o1 && !memcmp(pd->dyn_desc, d->dyn_desc, d->ndyn * sizeof d->dyn_desc[0]);
++      const bool o2 = o1 && same_resources(pd, d);
+       const bool o3 = o1 && pd->first_vertex == d->first_vertex && pd->draw_id == d->draw_id && !memcmp(pd->vp, d->vp, sizeof d->vp) &&
+                       !memcmp(pd->push, d->push, sizeof d->push);
+       if ((s1 && !o1) || (s2 && !o2) || (s3 && !o3)) {
+@@ -860,10 +869,10 @@ emit_draw_regs(struct cs *c, const struct mali_env *env, const struct mali_frame
+    memcpy(&maxz, &d->vp[5], 4);
+
+    /* The registers derived from the static state (shader programs, blend, depth-stencil, the frame's tiler/FBD pointers) are re-emitted
+-    * only when this draw's record says the previous draw of the frame did not already write the identical values: MALI_D_PIPE/FX/BIND
++    * only when this draw's record says the previous draw of the frame did not already write the identical values: MALI_D_PIPE/FX/VB
+     * clean and the same firstInstance (`static_same`, the same predicate build_draw_descs reuses the blocks with). The hardware keeps
+     * the last write, and the `known` shadow would have suppressed an identical value anyway, so the command stream is unchanged.
+-    * The SRT pointers follow the per-draw dynamic table, so they belong to the `dyn_same` group instead. */
++    * The SRT pointers follow the bound sets and per-draw dynamic table, so they belong to the `dyn_same` group instead. */
+    if (!v13) {
+       if (!o->dyn_same) {
+          M48(c, KB_IDVS_VERTEX_SRT, kb_draw_srt_ptr(o->vst, d->ndyn ? MALI_DYN_TABLE + 1 : 1 + d->nsets));
+diff --git a/vk/src/mali_cs_emit.h b/vk/src/mali_cs_emit.h
+index 0b0b6eb..57fce06 100644
+--- a/vk/src/mali_cs_emit.h
++++ b/vk/src/mali_cs_emit.h
+@@ -147,7 +147,7 @@ int mali_blend_equation(const struct mali_fixed *f, uint32_t *eq, unsigned *cons
+ #define MALI_D_VP     0x04u   /* viewport (feeds the FAUs) */
+ #define MALI_D_VB     0x08u   /* vertex buffer addresses, sizes and dynamic strides */
+ #define MALI_D_SETS   0x80u   /* descriptor set addresses, sizes and set/dynamic counts */
+-#define MALI_D_BIND   (MALI_D_VB | MALI_D_SETS)   /* either change invalidates static descriptor reuse */
++#define MALI_D_BIND   (MALI_D_VB | MALI_D_SETS)   /* either change invalidates resource table reuse */
+ #define MALI_D_DYNBUF 0x10u   /* dynamic buffer descriptor values (dynamic offsets) */
+ #define MALI_D_PUSH   0x20u   /* push constants */
+ #define MALI_D_SC     0x40u   /* scissor (a per-draw register: only the pipe block is renewed, the descriptor tables are unaffected) */
+diff --git a/vk/tests/t_set_reuse.c b/vk/tests/t_set_reuse.c
+new file mode 100644
+index 0000000..d094ecd
+--- /dev/null
++++ b/vk/tests/t_set_reuse.c
+@@ -0,0 +1,107 @@
++/* SPDX-License-Identifier: MIT */
++/* Compare each descriptor reuse decision with a full, independent rebuild.
++ * Include the emitter to exercise build_draw_descs like t_draw_descs.c. */
++#include "mali_cs_emit.c"
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
++#define BASE 0x121300000000ull
++static _Alignas(64) uint8_t arena[8192];
++
++static void *alloc_nz(void *u, size_t n, size_t al, uint64_t *va)
++{
++   size_t *off = u, start = (*off + al - 1) & ~(al - 1);
++   if (start > sizeof arena || n > sizeof arena - start)
++      abort();
++   *off = start + n;
++   *va = BASE + start;
++   return arena + start;
++}
++
++static void *alloc_zero(void *u, size_t n, size_t al, uint64_t *va)
++{
++   return memset(alloc_nz(u, n, al, va), 0, n);
++}
++
++static uint64_t address(const uint32_t *r)
++{
++   return ((uint64_t)(r[1] & 0xffffff) << 32) | r[0];
++}
++
++enum change { SAME, SET, PUSH_SET, DYNAMIC, ADD_DYNAMIC, VERTEX, PIPE, FIXED, INSTANCE, INDIRECT, AFTER_INDIRECT };
++static const struct {
++   unsigned dirty;
++   bool reuse_static, reuse_table, reuse_fau;
++} cases[] = {
++   [SAME]           = {0,                         true,  true,  true},
++   [SET]            = {MALI_D_SETS,               true,  false, true},
++   [PUSH_SET]       = {MALI_D_SETS | MALI_D_PUSH, true,  false, false},
++   [DYNAMIC]        = {MALI_D_DYNBUF,             true,  false, true},
++   [ADD_DYNAMIC]    = {MALI_D_SETS | MALI_D_DYNBUF, true, false, true},
++   [VERTEX]         = {MALI_D_SETS | MALI_D_VB,   false, false, false},
++   [PIPE]           = {MALI_D_SETS | MALI_D_PIPE, false, false, false},
++   [FIXED]          = {MALI_D_SETS | MALI_D_FX,   false, false, false},
++   [INSTANCE]       = {MALI_D_SETS,               false, false, false},
++   [INDIRECT]       = {MALI_D_SETS,               false, false, false},
++   [AFTER_INDIRECT] = {MALI_D_SETS,               false, false, false},
++};
++
++static int test(unsigned arch, unsigned i)
++{
++   size_t off = 0;
++   memset(arena, 0xab, sizeof arena);
++   struct mali_hw hw = {.env.arch = arch, .alloc = alloc_zero, .alloc_nz = alloc_nz, .user = &off};
++   struct mali_frame f = {.has_colour = true};
++   struct mali_compiled vs = {.bin_size = 128, .fau_count = 16, .push_const_bytes = 16}, fs = vs;
++   struct mali_draw a = {
++      .gfx = {.vs = &vs, .fs = &fs, .push_base = {40, 0}, .dyn_stride = true, .nattr = 1,
++              .attr = {{.pixfmt = KB_PIXFMT_RGBA8, .instance = true, .divisor = 3}}},
++      .vb_va = {0x400000}, .vb_size = {2048}, .vb_stride = {16}, .vp = {0, 0, 960, 720, 0, 1},
++      .nsets = 1, .set_va = {0x600000}, .set_bytes = {64}, .ndyn = i == DYNAMIC,
++      .ind_va = i == AFTER_INDIRECT ? 0x800000 : 0,
++   };
++   struct mali_draw b = a;
++   b.dirty = cases[i].dirty;
++   if (b.dirty & MALI_D_SETS) { b.set_va[0] += 64; b.set_bytes[0] = 128; }
++   if (i == PUSH_SET) b.push[0][0] = 5;
++   if (i == DYNAMIC || i == ADD_DYNAMIC) { b.ndyn = 1; b.dyn_desc[0][0] = 123; }
++   if (i == VERTEX) b.vb_stride[0] = 32;
++   if (i == PIPE) b.gfx.attr[0].offset = 8;
++   if (i == FIXED) b.fx.front_ccw = true;
++   if (i == INSTANCE) b.first_instance = 7;
++   if (i == INDIRECT) b.ind_va = 0x900000;
++
++   struct ddesc first = {0}, out = {0}, full = {0};
++   CHECK(!build_draw_descs(&hw, &f, &a, &first, NULL, NULL));
++   CHECK(!build_draw_descs(&hw, &f, &b, &out, &a, &first));
++   CHECK(!build_draw_descs(&hw, &f, &b, &full, NULL, NULL));
++   CHECK(out.static_same == cases[i].reuse_static && out.dyn_same == cases[i].reuse_table);
++   CHECK((out.vsset == first.vsset) == cases[i].reuse_static);
++   CHECK((out.vst == first.vst) == cases[i].reuse_table);
++   CHECK((out.vfau_va == first.vfau_va) == cases[i].reuse_fau);
++   CHECK(!memcmp(out.vsset, full.vsset, (KB_VS_ATTRS + 2) * KB_DESC_SET_STRIDE));
++   CHECK(!memcmp(arena + (out.vfau_va - BASE), arena + (full.vfau_va - BASE), 64));
++   const uint32_t *srt = (const uint32_t *)(arena + (out.vst - BASE));
++   CHECK(address(srt) == out.vsset_va && out.vsset == arena + (out.vsset_va - BASE));
++   CHECK(address(srt + 4) == b.set_va[0] && srt[6] == b.set_bytes[0]);
++   if (b.ndyn) {
++      uint64_t va = address(srt + 4 * MALI_DYN_TABLE);
++      CHECK(va >= BASE && va - BASE <= sizeof arena - KB_DESC_SET_STRIDE);
++      CHECK(!memcmp(arena + (va - BASE), b.dyn_desc[0], KB_DESC_SET_STRIDE));
++   }
++   return 0;
++}
++
++int main(void)
++{
++   const unsigned arch[] = {10, 11, 13};
++   for (unsigned a = 0; a < 3; a++) {
++      kb_v10 = arch[a] == 10;
++      for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
++         if (test(arch[a], i)) {
++            fprintf(stderr, "set reuse failed v%u case %u\n", arch[a], i);
++            return 1;
++         }
++   }
++   puts("set reuse: PASS");
++   return 0;
++}

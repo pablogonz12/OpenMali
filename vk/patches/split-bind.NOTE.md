@@ -2,19 +2,19 @@
 
 # Independent draw binding snapshots
 
-The command and emission owners can apply this patch against main at
+The command and emission owners can apply these patches against main at
 b501aaa09defddd3889fc3db4ec0fced5ae6e7ab. The focused draft contains
-the patch only. If applying with the prefix snapshots from #598, use
+the two patches only. If applying with the prefix snapshots from #598, use
 the combined version of split-bind.patch from validation PR #591 at
 d5e80a2ed305797f7c67489238d0757aabc38e22. Its initializer and context
-account for the tagged push pointer. Apply one version only.
+account for the tagged push pointer. Apply one version of split-bind.patch, then set-reuse.patch.
 
 ## State ownership
 
 A descriptor set switch used to snapshot all vertex addresses, lengths and
 strides, then copy them again while expanding the draw. Vertex and set
-snapshots now have independent flags. Either invalidates the same static
-descriptor reuse decisions as before. Growing the dynamic descriptor count
+snapshots now have independent flags. Either invalidates the shader resource
+table (SRT). Growing the dynamic descriptor count
 also forces a dynamic snapshot, even for an all-zero new slot. Zero dynamic
 descriptors need no allocation. Each record still references the current
 blocks even if its own dirty mask is empty. The mask now shares space with
@@ -25,13 +25,42 @@ iterations. Carry its dirty bits to the next surviving record just as for
 zero vertices or instances. The new test changes vertex and descriptor state
 across six such records and expands the seventh.
 
+## Descriptor reuse
+
+After applying the split, set-reuse.patch lets a set-only rebind keep the
+previous shader programs, blend and depth/stencil descriptors, and vertex
+driver table. Both shader stages still get the new SRT. The independent
+dirty-state check compares counts, set addresses and lengths and dynamic
+descriptors before allowing SRT reuse. The FAU blocks still depend on the
+viewport, push constants, first vertex and draw ID.
+
+The static group is rebuilt on pipeline, fixed-function or vertex-buffer
+changes and on a change of first instance. A GPU-indirect draw can patch
+vertex offsets and FAU contents. Neither that draw nor the next draw can
+share its static group. Unlike the approach in #163, there is no comparison
+of vertex layouts across pipeline changes.
+
 ## Verification
 
-From a clean disposable checkout under the command and emission owners:
+Use a disposable checkout under the command and emission owners with
+the pinned Mesa headers available.
 
     git apply --check vk/patches/split-bind.patch
     git apply vk/patches/split-bind.patch
+    git apply --check vk/patches/set-reuse.patch
+    git apply vk/patches/set-reuse.patch
     timeout 120 vk/tests/build-t_cmd.sh
+    mkdir -p vk/out
+    timeout 120 cc -Werror -O2 -ffunction-sections -Wl,--gc-sections \
+      -Ivk/src -Ithird_party/mesa/include -Ilibkbase/include \
+      vk/tests/t_set_reuse.c vk/src/mali_blend.c libkbase/src/draw.c \
+      libkbase/src/draw_v13.c -lm -pthread -o vk/out/t_set_reuse
+    MALI_DIRTY_CHECK=1 timeout 120 vk/out/t_set_reuse
+
+The fixture checks the selected pointers, resource entries and descriptor
+contents against independent rebuilds on v10, v11 and v13. To isolate
+the regression, run the same fixture after the first patch alone. The
+set-only case should fail its static reuse check.
 
 Run the full offline gate and compare all six command-stream goldens. For
 timing, compare the same dxvk_frame client on both builds with the same
