@@ -3,7 +3,7 @@
  * timeline semaphores, sync_file export/import, many empty submits, device loss. Loader-free: dlopens
  * the ICD like t_icd --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_queue --direct <icd.so> [--submits N] [--burst N] [--only mem|dmabuf|submits|binary|timeline|syncfile|fault|idle|teardown]
+ *   t_queue --direct <icd.so> [--submits N] [--burst N] [--only mem|dmabuf|submits|binary|timeline|syncfile|fault|idle|teardown|waitany]
  *   fault mode needs MALI_FAULT_INJECT=n in the environment (n-th submission fails).
  */
 #define _DEFAULT_SOURCE
@@ -66,7 +66,7 @@ now_us(void)
    X(ResetFences) X(WaitForFences) X(GetFenceStatus) X(CreateSemaphore) X(DestroySemaphore)        \
    X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) X(GetSemaphoreCounterValueKHR)                   \
    X(WaitSemaphoresKHR) X(SignalSemaphoreKHR) X(GetMemoryFdKHR) X(GetSemaphoreFdKHR)                     \
-   X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
+   X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(ImportFenceFdKHR) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
    X(BindBufferMemory) X(GetMemoryFdPropertiesKHR) X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(GetImageSubresourceLayout) X(CreateCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdFillBuffer) X(CmdCopyBuffer)
 
 #define DECL(n) static PFN_vk##n n;
@@ -299,6 +299,74 @@ test_poll0(void)
    CHECK(WaitForFences(dev, 1, &f, VK_TRUE, 0) == VK_SUCCESS, "signalled fence, timeout 0");
    DestroyFence(dev, f, NULL);
    printf("{\"test\":\"poll0\",\"pending\":%d,\"worst_us\":%.0f,\"ok\":true}\n", pending, worst);
+   return 1;
+}
+
+static void *
+signal_later(void *arg)
+{
+   usleep(10000);
+   eventfd_write(*(int *)arg, 1);
+   return NULL;
+}
+
+/* Fake backend only. An eventfd stays pending for the full timeout, so
+ * thread CPU time distinguishes a sleeping wait from Mesa's spin loop. */
+static int
+test_waitany(void)
+{
+   VkFenceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   VkFence f[3];
+   int before = count_fds();
+   for (int i = 0; i < 3; i++)
+      CHECK(CreateFence(dev, &ci, NULL, &f[i]) == VK_SUCCESS, "create fence %d", i);
+   CHECK(WaitForFences(dev, 3, f, VK_FALSE, 2000000) == VK_TIMEOUT, "unsubmitted");
+
+   int fd[2];
+   VkImportFenceFdInfoKHR ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
+      .flags = VK_FENCE_IMPORT_TEMPORARY_BIT, .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT};
+   for (int i = 0; i < 2; i++) {
+      fd[i] = eventfd(0, EFD_CLOEXEC);
+      ii.fence = f[i];
+      ii.fd = dup(fd[i]);
+      CHECK(ii.fd >= 0 && ImportFenceFdKHR(dev, &ii) == VK_SUCCESS, "import fence %d", i);
+   }
+   CHECK(WaitForFences(dev, 2, f, VK_FALSE, 0) == VK_TIMEOUT, "pending poll");
+   struct timespec a, b;
+   double start = now_us();
+   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+   VkResult r = WaitForFences(dev, 2, f, VK_FALSE, 100000000);
+   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+   double elapsed = now_us() - start;
+   double cpu = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
+   CHECK(r == VK_TIMEOUT && elapsed >= 99000, "timeout %d after %.0f us", r, elapsed);
+
+   pthread_t th;
+   CHECK(!pthread_create(&th, NULL, signal_later, &fd[1]), "signaler");
+   r = WaitForFences(dev, 3, f, VK_FALSE, 1000000000);
+   pthread_join(th, NULL);
+   CHECK(r == VK_SUCCESS && GetFenceStatus(dev, f[0]) == VK_NOT_READY, "second fence in mixed set");
+   CHECK(WaitForFences(dev, 2, f, VK_FALSE, 0) == VK_SUCCESS, "ready poll");
+   CHECK(WaitForFences(dev, 2, f, VK_TRUE, 0) == VK_TIMEOUT, "wait-all still pending");
+   CHECK(!eventfd_write(fd[0], 1), "signal first fence");
+   CHECK(WaitForFences(dev, 2, f, VK_TRUE, 1000000000) == VK_SUCCESS, "wait-all ready");
+   close(fd[0]);
+   close(fd[1]);
+
+   /* A pipe writer without a reader reports POLLERR. A wakeup must still
+    * pass through the backend, which maps that error to device loss. */
+   CHECK(ResetFences(dev, 3, f) == VK_SUCCESS, "reset");
+   CHECK(!pipe(fd), "pipe");
+   close(fd[0]);
+   ii.fence = f[1];
+   ii.fd = fd[1];
+   CHECK(ImportFenceFdKHR(dev, &ii) == VK_SUCCESS, "import error fd");
+   CHECK(WaitForFences(dev, 2, f, VK_FALSE, 1000000000) == VK_ERROR_DEVICE_LOST, "fault");
+   for (int i = 0; i < 3; i++)
+      DestroyFence(dev, f[i], NULL);
+   CHECK(count_fds() == before, "leaked fd");
+   CHECK(cpu < 25000, "wait-any used %.0f us CPU in %.0f us", cpu, elapsed);
+   printf("{\"test\":\"waitany\",\"cpu_us\":%.1f,\"elapsed_us\":%.1f,\"ok\":true}\n", cpu, elapsed);
    return 1;
 }
 
@@ -1179,6 +1247,7 @@ main(int argc, char **argv)
    if (ok && g_only && !strncmp(g_only, "extgate-", 8) && g_only[8] >= 'a' && g_only[8] <= 'e' && !g_only[9])
       ok &= test_extgate(g_only[8]);
    if (ok && g_only && !strcmp(g_only, "poll0")) ok &= test_poll0();
+   if (ok && g_only && !strcmp(g_only, "waitany")) ok &= test_waitany();
    if (ok && g_only && !strcmp(g_only, "gpufence")) ok &= test_gpufence();
    if (ok && g_only && !strcmp(g_only, "order")) ok &= test_order(getenv("MALI_PRESENT_FENCE") && atoi(getenv("MALI_PRESENT_FENCE")));
    if (ok && CASE_ON("submits")) ok &= test_submits(submits);
