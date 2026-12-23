@@ -37,6 +37,17 @@ static void
 test_rtfmt(unsigned arch)
 {
    bool ok;
+   CHECK(!mali_rtfmt_find(VK_FORMAT_R8G8B8A8_UNORM, &ok) && ok, "RGBA8 default must remain a supported NULL row");
+   const int invalid[] = { -1, VK_FORMAT_UNDEFINED, VK_FORMAT_D16_UNORM, VK_FORMAT_MAX_ENUM };
+   for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+      ok = true;
+      CHECK(!mali_rtfmt_find(invalid[i], &ok) && !ok, "invalid colour format %d", invalid[i]);
+   }
+   /* A mutable BGRA8 window can render through either view of the same image. */
+   const struct mali_rtfmt *bu = mali_rtfmt_find(VK_FORMAT_B8G8R8A8_UNORM, &ok);
+   const struct mali_rtfmt *bs = mali_rtfmt_find(VK_FORMAT_B8G8R8A8_SRGB, &ok);
+   CHECK(bu && bs && bu->swizzle == SW(2, 1, 0, 3) && bs->swizzle == bu->swizzle &&
+         !(bu->blend_pixfmt & SRGB) && bs->blend_pixfmt == (bu->blend_pixfmt | SRGB), "BGRA8 view encodings");
    const struct mali_rtfmt *u = mali_rtfmt_find(VK_FORMAT_A8B8G8R8_UNORM_PACK32, &ok);
    CHECK(ok && u && u->wb == 19 && u->internal == 1 && u->ncomp == 4 && u->swizzle == SW(0, 1, 2, 3), "A8B8G8R8_UNORM row");
    const struct mali_rtfmt *s = mali_rtfmt_find(VK_FORMAT_A8B8G8R8_SRGB_PACK32, &ok);
@@ -50,6 +61,7 @@ test_rtfmt(unsigned arch)
    unsigned nraw = 0;
    for (int v = 1; v < 1000; v++) {
       const struct mali_rtfmt *row = mali_rtfmt_find(v, &ok);
+      CHECK(ok == (row != NULL || v == VK_FORMAT_R8G8B8A8_UNORM) && (!row || row->vk_format == v), "mismatched render-target row %d", v);
       if (!ok || !row || row->internal < 32)
          continue;
       nraw++;
