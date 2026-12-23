@@ -231,6 +231,55 @@ static void t_const(void)
    }
 }
 
+static void t_clear_samples(void)
+{
+   const uint32_t c[4] = { 0x11223344, 0x55667788, 0, 0 };
+   /* Clear the middle two layers. Compare the entire allocation including row,
+    * sample and layer padding, plus the untouched first and last layers. */
+   for (unsigned pad = 0; pad <= 64; pad += 64) {
+      const uint32_t row = 128, pitch = row * 5, layer = pitch * 4 + pad;
+      for (uint32_t bpt = 1; bpt <= 8; bpt *= 2) {
+         uint8_t *b = mk(4 * layer, 3), *expected = malloc(4 * layer);
+         memcpy(expected, b, 4 * layer);
+         for (unsigned z = 1; z < 3; z++) for (unsigned k = 0; k < 4; k++)
+            for (unsigned y = 0; y < 4; y++) for (unsigned x = 0; x < 13; x++)
+               memcpy(expected + z * layer + k * pitch + y * row + x * bpt, c, bpt);
+         struct mali_meta_list l = { 0 };
+         struct mali_meta_surf d = S(b, 4 * layer, layer, row, layer);
+         CHECK(!mali_meta_plan_clear(&l, &d, bpt, 13, 4, 2, 4, pitch, c), "layered clear");
+         CHECK(l.n == (pad ? 4u : 1u), "4x clear pad=%u bpt=%u jobs=%u", pad, bpt, l.n);
+         run(&l);
+         CHECK(!memcmp(b, expected, 4 * layer), "4x clear footprint pad=%u bpt=%u", pad, bpt);
+         mali_meta_list_free(&l);
+         free(b); free(expected);
+      }
+   }
+   /* The copy shader uses 32768 groups per full row. Don't trade fewer
+    * dispatches for extra workgroups at the transition to a padded grid. */
+   static const struct { uint32_t w, h, layers, jobs, groups; } cases[] = {
+      {1024, 512, 1, 1, 32768}, {1024, 513, 1, 2, 32832}, {1024, 1024, 1, 1, 65536},
+      {1024, 1025, 1, 4, 65600}, {1024, 2049, 1, 1, 163840}, {1024, 257, 2, 2, 32896},
+      {1280, 720, 1, 2, 57600}, {1920, 1080, 1, 4, 129600}, {2560, 1440, 1, 1, 262144},
+      {16384, 16384, 1, 4, 16777216}, /* combined binding would span 4 GiB */
+   };
+   for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+      const uint32_t w = cases[i].w, h = cases[i].h, layers = cases[i].layers, pitch = w * h * 4;
+      struct mali_meta_list l = { 0 };
+      struct mali_meta_surf d = S(NULL, 4ull * pitch * layers, 0, w * 4, 4u * pitch);
+      CHECK(!mali_meta_plan_clear(&l, &d, 4, w, h, layers, 4, pitch, c), "clear grid %u", i);
+      uint32_t groups = 0, slices = 0;
+      for (unsigned j = 0; j < l.n; j++) {
+         const struct mali_meta_job *job = &l.j[j];
+         CHECK(job->bind[1].va + job->push[3] == (uint64_t)slices * pitch, "clear grid %u base", i);
+         groups += job->groups[0] * job->groups[1];
+         slices += job->push[8];
+      }
+      CHECK(l.n == cases[i].jobs && groups == cases[i].groups && slices == 4 * layers,
+            "clear grid %u jobs=%u groups=%u slices=%u", i, l.n, groups, slices);
+      mali_meta_list_free(&l);
+   }
+}
+
 static void mkblit(struct mali_meta_blit *bl, uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst, uint32_t dw, uint32_t dh, unsigned n, bool f32)
 {
    uint32_t bpp = f32 ? 4 * n : n;
@@ -387,6 +436,7 @@ int main(int argc, char **argv)
    t_narrow_rect();
    t_image_copy();
    t_const();
+   t_clear_samples();
    t_blit();
    t_qcopy();
    CHECK(mali_meta_ref_oob == 0, "reference ran %d out-of-bounds / short-grid accesses", mali_meta_ref_oob);

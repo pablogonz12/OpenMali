@@ -643,14 +643,10 @@ clear_range(struct mali_meta_list *l, const struct mali_image *img, VkImageAspec
       VkExtent3D e = { lvl(img->lay.d.extent.width, sub.mipLevel), lvl(img->lay.d.extent.height, sub.mipLevel), lvl(img->lay.d.extent.depth, sub.mipLevel) };
       if (p->bw != 1 || p->bh != 1 || p->bs > 16)
          return -EINVAL;
-      /* multisampled: sample k of each layer sits at k * surface_stride */
-      for (uint32_t k = 0; k < img->lay.d.samples; k++) {
-         struct mali_meta_surf dk = d;
-         dk.off += (uint64_t)k * p->slice[sub.mipLevel].surface_stride;
-         int r = mali_meta_plan_const(l, &dk, p->bs, e.width, e.height, zcount(img, sub, e), cst);
-         if (r)
-            return r;
-      }
+      int r = mali_meta_plan_clear(l, &d, p->bs, e.width, e.height, zcount(img, sub, e),
+                                   img->lay.d.samples, p->slice[sub.mipLevel].surface_stride, cst);
+      if (r)
+         return r;
    }
    return 0;
 }
