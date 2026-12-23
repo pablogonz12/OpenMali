@@ -3,8 +3,8 @@
  *  - an uncached exported BO (swapchain image) is host-lazy: no sync until bo_host_touch (vkMapMemory)
  *  - after bo_host_touch it is synced at EVERY submit (persistent map: the CPU may read/write it between any two submits)
  *  - a CACHED export (foreign CPU writers) is never lazy
- *  - an imported dma-buf: kbase_bo_import does not track_bo(), so imports are NOT synced per submit (pre-existing, not a regression of the lazy-export
- *    change; pinned here so a change is deliberate). Foreign CPU writers must use DMA_BUF_IOCTL_SYNC / implicit fences.
+ *  - imported dma-bufs participate in device-to-CPU sweeps but are never pushed on submit.
+ *    CPU readers block async fence admission until their last import is freed.
  *  - VkDeviceMemory (HOSTLAZY) is lazy until touched, then synced every submit
  *  - an arch 11 driver-internal BO (NOCOH) is never synced; with MALI_INT_NOCOH=0 it is
  *  - MALI_SYNC_DIRTY (CPU -> device): only a VkDeviceMemory BO this driver allocated (HOSTLAZY, not exported) whose CPU
@@ -181,7 +181,7 @@ int main(int argc, char **argv)
    if (fd < 0 || b->bo_import(k, fd, 65536, 0, &imp)) { printf("FAIL  bo_export/import\n"); return 1; }
 
    {
-      struct mali_bo reader;
+      struct mali_bo reader, bound;
       unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
       EXPECT(b->has_observable_imports && !b->has_observable_imports(k),
              "unread import does not need fence import sweep");
@@ -193,8 +193,16 @@ int main(int argc, char **argv)
       EXPECT(b->has_observable_imports(k), "CPU-touched import requires fence sweep");
       b->bo_host_unmap(k, &reader);
       EXPECT(b->has_observable_imports(k), "unmapped import retains sticky CPU-reader state");
+      if (b->bo_import(k, fd, 65536, 0, &bound)) { printf("FAIL  bound import\n"); return 1; }
+      EXPECT(b->bo_import_buffer_reader(k, &bound) == 0 &&
+             b->bo_import_buffer_reader(k, &bound) == 0, "repeat a buffer reader binding");
       b->bo_free(k, &reader);
-      EXPECT(!b->has_observable_imports(k), "freed CPU reader no longer requires fence sweep");
+      EXPECT(b->has_observable_imports(k), "second CPU reader survives removal of first");
+      b->bo_free(k, &bound);
+      EXPECT(!b->has_observable_imports(k), "repeated bindings count once, unread import remains");
+      setenv("MALI_SYNC_IMPORTS_ALWAYS", "1", 1);
+      EXPECT(b->has_observable_imports(k), "remaining unread import still honors always-sync");
+      unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
    }
 
    {
@@ -502,6 +510,11 @@ int main(int argc, char **argv)
          close(event);
       }
    }
+   close(fd);
+   b->bo_free(k, &imp);
+   setenv("MALI_SYNC_IMPORTS_ALWAYS", "1", 1);
+   EXPECT(!b->has_observable_imports(k), "no live imports after freeing the last CPU reader, even with always-sync");
+   unsetenv("MALI_SYNC_IMPORTS_ALWAYS");
    {
       int p[2], fence = eventfd(0, EFD_CLOEXEC);
       if (pipe(p) != 0 || fence < 0) { printf("FAIL  OOM injection descriptors\n"); return 1; }
