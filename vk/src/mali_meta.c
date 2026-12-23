@@ -305,13 +305,14 @@ mali_meta_plan_qcopy(struct mali_meta_list *l, const struct mali_meta_surf *pool
 
 /* ---------------------------------------------------------------- device seam, shader cache, materialise */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_shader_ready = PTHREAD_COND_INITIALIZER;
 static struct mali_meta_dev g_dev;
 static bool g_dev_set;
 static unsigned g_gen;   /* bumped by mali_meta_set_dev: a compile that finished for an older device is dropped */
 static pthread_t g_pw;
 static bool g_pw_run;
 static struct {
-   bool ok;
+   bool ok, compiling;
    struct mali_compiled c;
    uint64_t va;
 } g_sh[MALI_META_NSHADERS];
@@ -327,18 +328,21 @@ mali_meta_set_dev(const struct mali_meta_dev *dev)
    pthread_t pw = g_pw;
    pthread_mutex_unlock(&g_lock);
    if (join)
-      pthread_join(pw, NULL);   /* the worker sees the new generation and drops its result; never held under g_lock */
+      pthread_join(pw, NULL);   /* the worker needs g_lock to publish before exiting */
    pthread_mutex_lock(&g_lock);
    /* Bump the generation in the same critical section that installs the device. Bumping it in the earlier
     * section left a window where g_gen was new but g_dev still described the old device: a compile there
     * captured the new generation with the old arch, and the install did not change g_gen again, so its
     * publication check passed and an old-arch binary was uploaded to the new device. */
    g_gen++;
-   for (int i = 0; i < MALI_META_NSHADERS; i++)
+   for (int i = 0; i < MALI_META_NSHADERS; i++) {
+      g_sh[i].compiling = false;
       if (g_sh[i].ok) {
          mali_compiled_free(&g_sh[i].c);
          g_sh[i].ok = false;
       }
+   }
+   pthread_cond_broadcast(&g_shader_ready);
    /* the graphics preload slots keep a VA uploaded through the old device's allocator: a draw recorded for the new
     * device would read the previous device's memory (g_pre was never cleared before this) */
    preload_reset_locked();
@@ -417,32 +421,12 @@ meta_layout(struct mali_compile_layout *lay, struct mali_lbinding b[2], unsigned
    lay->push_size = push;
 }
 
-/* Compiles outside g_lock (a first-use compile is tens to hundreds of ms and g_lock also guards every meta/query/event allocation),
- * publishes under it. Two racing first uses may both compile; the loser's result is freed. */
 static int
-shader_get(enum mali_meta_shader sh, const struct mali_compiled **c, uint64_t *va)
+compile_shader(enum mali_meta_shader sh, unsigned arch, struct mali_compiled *comp)
 {
-   /* A generation change does not mean "no device": set(A) after set(B) is legal while A is still recording. Retry a
-    * small number of times against the device that is installed now; only a cleared device is -ENODEV. */
-   for (unsigned attempt = 0;; attempt++) {
-   pthread_mutex_lock(&g_lock);
-   if (!g_dev_set) {
-      pthread_mutex_unlock(&g_lock);
-      return -ENODEV;
-   }
-   if (g_sh[sh].ok) {
-      *c = &g_sh[sh].c;
-      *va = g_sh[sh].va;
-      pthread_mutex_unlock(&g_lock);
-      return 0;
-   }
-   const unsigned gen = g_gen, arch = g_dev.arch;
-   pthread_mutex_unlock(&g_lock);
-
    struct mali_compile_layout lay;
    struct mali_lbinding b[2];
    char err[256] = "";
-   struct mali_compiled comp;
    const uint32_t *spv = g_src[sh].spv;
    size_t words = g_src[sh].words, push = g_src[sh].push;
    if (sh >= MALI_META_BC_FIRST) {
@@ -459,42 +443,79 @@ shader_get(enum mali_meta_shader sh, const struct mali_compiled **c, uint64_t *v
    o.spirv_words = words;
    o.layout = &lay;
    o.fau_reserved = (push + 3) / 4;   /* compute: the push block is copied to FAU word 0 on, immediates go after it */
-   if (mali_compile(&o, &comp, err, sizeof err) < 0) {
+   if (mali_compile(&o, comp, err, sizeof err) < 0) {
       fprintf(stderr, "mali_meta: compile of shader %d failed: %s\n", sh, err);
       return -EINVAL;
    }
+   return 0;
+}
+
+/* One compiler per shader and device generation. A cold compile can take tens of ms, so keep g_lock
+ * available for other shaders and meta/query/event allocations. Prewarm can skip work already underway. */
+static int
+shader_get(enum mali_meta_shader sh, const struct mali_compiled **c, uint64_t *va, bool prewarm)
+{
+   if ((unsigned)sh >= MALI_META_NSHADERS)
+      return -EINVAL;
 
    pthread_mutex_lock(&g_lock);
-   int r = 0;
-   if (!g_dev_set || g_gen != gen) {
-      mali_compiled_free(&comp);
-      if (g_dev_set && attempt < 3) {   /* device swapped underneath: recompile for the installed one */
-         pthread_mutex_unlock(&g_lock);
-         continue;
+   for (unsigned attempt = 0;; attempt++) {
+      while (g_sh[sh].compiling) {
+         if (prewarm) {
+            pthread_mutex_unlock(&g_lock);
+            return -EAGAIN;
+         }
+         pthread_cond_wait(&g_shader_ready, &g_lock);
       }
-      r = -ENODEV;
-   } else if (g_sh[sh].ok) {
-      mali_compiled_free(&comp);
-   } else if (g_dev.upload_shader(g_dev.user, comp.bin, comp.bin_size, &g_sh[sh].va) < 0) {
-      mali_compiled_free(&comp);
-      r = -ENOMEM;
-   } else {
+      if (!g_dev_set) {
+         pthread_mutex_unlock(&g_lock);
+         return -ENODEV;
+      }
+      if (g_sh[sh].ok)
+         break;
+
+      const unsigned gen = g_gen, arch = g_dev.arch;
+      g_sh[sh].compiling = true;
+      pthread_mutex_unlock(&g_lock);
+
+      struct mali_compiled comp;
+      int r = compile_shader(sh, arch, &comp);
+
+      pthread_mutex_lock(&g_lock);
+      if (g_gen != gen) {
+         /* set_dev woke the old waiters. The new slot may already have its own compiler. */
+         if (!r)
+            mali_compiled_free(&comp);
+         if (g_dev_set && attempt < 3)
+            continue;
+         pthread_mutex_unlock(&g_lock);
+         return -ENODEV;
+      }
+
+      g_sh[sh].compiling = false;
+      pthread_cond_broadcast(&g_shader_ready);
+      if (!r && g_dev.upload_shader(g_dev.user, comp.bin, comp.bin_size, &g_sh[sh].va) < 0) {
+         mali_compiled_free(&comp);
+         r = -ENOMEM;
+      }
+      if (r) {
+         pthread_mutex_unlock(&g_lock);
+         return r;
+      }
       g_sh[sh].c = comp;
       g_sh[sh].ok = true;
+      break;
    }
-   if (!r) {
-      *c = &g_sh[sh].c;
-      *va = g_sh[sh].va;
-   }
+   *c = &g_sh[sh].c;
+   *va = g_sh[sh].va;
    pthread_mutex_unlock(&g_lock);
-   return r;
-   }
+   return 0;
 }
 
 int
 mali_meta_shader_get(enum mali_meta_shader sh, const struct mali_compiled **c, uint64_t *va)
 {
-   return shader_get(sh, c, va);
+   return shader_get(sh, c, va, false);
 }
 
 /* Compile the built-in meta shaders (copy, blit, qcopy) on a background thread so the first blit/copy of a frame does not hitch.
@@ -505,7 +526,7 @@ prewarm_main(void *unused)
    const struct mali_compiled *c;
    uint64_t va;
    for (int i = 0; i <= MALI_META_QCOPY; i++)
-      shader_get(i, &c, &va);
+      shader_get(i, &c, &va, true);
    return NULL;
 }
 
@@ -545,7 +566,7 @@ mali_meta_materialize(const struct mali_meta_job *j, struct mali_meta_mem *mem, 
     * be paired with descriptor memory from the one installed now (a foreign VA, and a freed mali_compiled). Retry, and
     * take the VA from the live cache entry rather than from the copy shader_get returned. */
    for (unsigned attempt = 0;; attempt++) {
-   r = shader_get(j->sh, &c, &cs_va);
+   r = mali_meta_shader_get(j->sh, &c, &cs_va);
    if (r)
       return r;
    pthread_mutex_lock(&g_lock);
