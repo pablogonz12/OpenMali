@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 static int g_fail, g_verbose;
@@ -916,6 +917,30 @@ test_cache_mutations(void)
    CHECK(!mali_compile(&o, &c, NULL, 0), "dir: explicit"); mali_compiled_free(&c);
    CHECK(count_files(e2, "\\.bin") == 1, "dir: explicit cache_dir wins and nested dirs are created");
    CHECK(access(e1, F_OK) != 0, "dir: env untouched when cache_dir is set");
+   /* Force a short write to an existing cache directory without changing the parent's limits.
+    * No partial entry may be published, and the next unrestricted store must succeed. */
+   o.spirv = vs2.w;
+   o.spirv_words = vs2.n;
+   pid_t child = fork();
+   if (child == 0) {
+      struct rlimit limit = { 64, 64 };
+      if (setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
+      mali_compile_stats(&s0);
+      if (mali_compile(&o, &c, NULL, 0) || c.cache_hit) _exit(3);
+      mali_compiled_free(&c);
+      mali_compile_stats(&s1);
+      _exit(s1.stores != s0.stores);
+   }
+   int status;
+   CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "store: short write leaves the compile successful without counting a store");
+   CHECK(count_files(e2, "\\.bin") == 1 && count_files(e2, "\\.tmp[0-9][0-9]*\\.[0-9][0-9]*") == 0,
+         "store: short write publishes nothing and removes the temporary");
+   CHECK(!mali_compile(&o, &c, NULL, 0) && !c.cache_hit, "store: retry after short write misses");
+   mali_compiled_free(&c);
+   CHECK(!mali_compile(&o, &c, NULL, 0) && c.cache_hit, "store: retry produced a readable entry");
+   mali_compiled_free(&c);
+   o = BASEO(MALI_STAGE_VERTEX, &vs);
    o.cache_dir = NULL;
    CHECK(!mali_compile(&o, &c, NULL, 0), "dir: env"); mali_compiled_free(&c);
    CHECK(count_files(e1, "\\.bin") == 1, "dir: MALI_SHADER_CACHE used when cache_dir is NULL");
