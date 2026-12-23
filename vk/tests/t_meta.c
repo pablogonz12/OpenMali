@@ -4,7 +4,9 @@
 #include "../src/mali_meta.h"
 #include "../src/mali_compile.h"
 
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +58,69 @@ static void t_compile(unsigned arch)
          CHECK(c->push_const_bytes <= pmax[s], "shader %d push use %u > %u", s, c->push_const_bytes, pmax[s]);
       }
    }
+}
+
+struct blit_request {
+   pthread_barrier_t *start;
+   const struct mali_compiled *c;
+   uint64_t va;
+   int result;
+};
+
+static void *request_blit(void *data)
+{
+   struct blit_request *r = data;
+   pthread_barrier_wait(r->start);
+   r->result = mali_meta_shader_get(MALI_META_BLIT, &r->c, &r->va);
+   return NULL;
+}
+
+static int fail_first_upload(void *u, const uint8_t *b, uint32_t sz, uint64_t *va)
+{
+   unsigned *uploads = u;
+   if (++*uploads == 1)
+      return -ENOMEM;
+   return d_up(u, b, sz, va);
+}
+
+/* Count cache hits too: even with a warm disk cache, parallel readers should share one lookup.
+ * A failed upload must release the slot so one waiter can retry it. */
+static void t_parallel_blit(bool fail_first)
+{
+   enum { N = 6 };
+   unsigned uploads = 0;
+   struct mali_meta_dev dev = { &uploads, 13, d_alloc, d_free, fail_first ? fail_first_upload : d_up };
+   mali_meta_set_dev(&dev);
+   struct mali_compile_stats before, after;
+   mali_compile_stats(&before);
+   pthread_barrier_t start;
+   pthread_t threads[N];
+   struct blit_request req[N] = { 0 };
+   if (pthread_barrier_init(&start, NULL, N))
+      exit(1);
+   for (unsigned i = 0; i < N; i++) {
+      req[i].start = &start;
+      if (pthread_create(&threads[i], NULL, request_blit, &req[i]))
+         exit(1);
+   }
+   unsigned failures = 0;
+   const struct mali_compiled *shared = NULL;
+   for (unsigned i = 0; i < N; i++) {
+      pthread_join(threads[i], NULL);
+      if (req[i].result == -ENOMEM) {
+         failures++;
+         continue;
+      }
+      CHECK(!req[i].result && req[i].c && req[i].va == 0x7f0000001000ull, "blit worker %u r=%d", i, req[i].result);
+      CHECK(!shared || req[i].c == shared, "worker %u got a different shader", i);
+      shared = req[i].c;
+   }
+   pthread_barrier_destroy(&start);
+   mali_compile_stats(&after);
+   uint64_t calls = after.hits + after.misses - before.hits - before.misses;
+   CHECK(failures == fail_first, "unexpected failed blits %u", failures);
+   CHECK(calls == 1u + fail_first, "parallel blit compile calls %llu, expected %u", (unsigned long long)calls, 1u + fail_first);
+   mali_meta_set_dev(NULL);
 }
 
 static void t_materialize(void)
@@ -381,6 +446,8 @@ int main(int argc, char **argv)
    g_verbose = argc > 1 && !strcmp(argv[1], "-v");
    t_compile(11);
    t_compile(13);
+   t_parallel_blit(false);
+   t_parallel_blit(true);
    t_materialize();
    t_buffer_copy();
    t_fill_update();
