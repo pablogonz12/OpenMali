@@ -496,6 +496,61 @@ static struct vk_command_buffer *new_cmd(VkCommandPool pool, VkCommandBuffer *h)
 }
 
 static void
+test_event_wait_batch(VkCommandPool pool)
+{
+   DFN(CreateEvent); DFN(DestroyEvent); DFN(CmdSetEvent); DFN(CmdWaitEvents); DFN(EndCommandBuffer);
+   enum { N = 17 };  /* full group plus a single wait */
+   VkEvent events[N];
+   VkEventCreateInfo info = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+   VkCommandBuffer cb;
+   struct mali_cmd_buffer *cmd = mali_cmd_buffer_from_vk(new_cmd(pool, &cb));
+   for (unsigned i = 0; i < N; i++) {
+      VkResult r = CreateEvent(dev, &info, NULL, &events[i]);
+      CHECK(r == VK_SUCCESS, "create event %u", i);
+      if (r != VK_SUCCESS) {
+         while (i) DestroyEvent(dev, events[--i], NULL);
+         return;
+      }
+      CmdSetEvent(cb, events[i], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+   }
+   CmdWaitEvents(cb, N, events, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                 0, NULL, 0, NULL, 0, NULL);
+   CHECK(EndCommandBuffer(cb) == VK_SUCCESS, "end event batch");
+   CHECK(cmd->nframes == N + 2, "17 event waits need two groups, got %u frames total", cmd->nframes);
+   unsigned seen = 0;
+   for (unsigned i = N; i < cmd->nframes; i++) {
+      const struct mali_frame *f = &cmd->frames[i];
+      CHECK(f->nops == (i == N ? 16u : 1u), "group %u has %u waits", i - N, f->nops);
+      for (unsigned j = 0; j < f->nops; j++, seen++)
+         CHECK(seen < N && cmd->frames[seen].nops == 1 && f->ops[j].kind == MALI_OP_EVENT_WAIT &&
+               f->ops[j].va == cmd->frames[seen].ops[0].va,
+               "event %u out of order", seen);
+      struct mali_env env = {.arch = ARCH, .sync_va = 0x10000};
+      uint64_t *cs;
+      unsigned count;
+      CHECK(mali_ops_build(&env, f->ops, f->nops, &cs, &count) == 0, "emit wait group");
+      unsigned waits = 0, flushes = 0, retires = 0;
+      for (unsigned w = 0; w < count; w++) {
+         unsigned op = cs[w] >> 56;
+         if (op == 39) waits++;   /* SYNC_WAIT32 */
+         if (op == KB_CS_OP_FLUSH_CACHE2) {
+            CHECK(waits == f->nops, "premature flush");
+            flushes++;
+         }
+         if (op == KB_CS_OP_SYNC_ADD64) {
+            CHECK(flushes == 1, "retired before flush");
+            retires++;
+         }
+      }
+      CHECK(waits == f->nops && flushes == 1 && retires == 1, "wait group stream");
+      free(cs);
+   }
+   CHECK(seen == N, "expected %u waits, got %u", N, seen);
+   for (unsigned i = 0; i < N; i++)
+      DestroyEvent(dev, events[i], NULL);
+}
+
+static void
 test_resolve_mismatched_view(VkCommandPool pool)
 {
    struct mali_image src = {0}, dst = {0};
@@ -1874,6 +1929,7 @@ int main(int argc, char **argv)
       return g_fail != 0;
    }
    if (extra) {
+      test_event_wait_batch(pool);
       test_crc_default_stream(pool);
       test_resolve_mismatched_view(pool);
       test_stencil_store_recording(pool);

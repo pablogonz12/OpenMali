@@ -95,9 +95,17 @@ VKAPI_ATTR void VKAPI_CALL
 mali_CmdWaitEvents2(VkCommandBuffer h, uint32_t n, const VkEvent *evs, const VkDependencyInfo *deps)
 {
    CMD(h);
-   for (uint32_t i = 0; i < n; i++) {
-      struct mali_op op = { .kind = MALI_OP_EVENT_WAIT, .va = mali_event_from_handle(evs[i])->va };
-      mali_cmd_push_ops(cmd, &op, 1);
+   /* The uncached event waits in one call have no intervening work. Keep
+    * every SYNC_WAIT32 in order but share the trailing flush and retire.
+    * Sixteen waits plus the frame overhead fit the initial 64 CS words. */
+   struct mali_op ops[16];
+   while (n) {
+      unsigned count = MIN2(n, ARRAY_SIZE(ops));
+      for (unsigned i = 0; i < count; i++)
+         ops[i] = (struct mali_op){ .kind = MALI_OP_EVENT_WAIT, .va = mali_event_from_handle(evs[i])->va };
+      mali_cmd_push_ops(cmd, ops, count);
+      evs += count;
+      n -= count;
    }
 }
 
