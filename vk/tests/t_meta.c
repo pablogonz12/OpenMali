@@ -99,6 +99,54 @@ static void t_buffer_copy(void)
    }
 }
 
+static void t_dense_copy(void)
+{
+   /* Rebase the two descriptors independently. Check every byte, including
+    * untouched row and slice padding and the final partial workgroup. */
+   const unsigned n = 98304;
+   uint8_t *a = mk(n, 5), *b = mk(n, 8), *expected = malloc(n);
+   for (unsigned i = 0; i < n; i++) a[i] ^= (uint8_t)(i >> 8);
+   static const struct { unsigned bpt, x, y, z, so, dst, src_pad, dst_pad, slice_pad, vector; } cases[] = {
+      { 4, 16384, 1, 1, 4112, 8224, 0, 0, 0, 1 },
+      { 4, 16388, 1, 1, 4112, 8224, 0, 0, 0, 1 },
+      { 4, 128, 64, 2, 16, 32, 0, 0, 0, 1 },
+      { 8, 128, 64, 1, 16, 32, 0, 0, 0, 1 },
+      { 16, 64, 64, 1, 16, 32, 0, 0, 0, 1 },
+      { 4, 16380, 1, 1, 16, 32, 0, 0, 0, 0 },
+      { 4, 16385, 1, 1, 16, 32, 0, 0, 0, 0 },
+      { 4, 128, 64, 2, 4, 32, 0, 0, 0, 0 },
+      { 4, 128, 64, 2, 16, 36, 0, 0, 0, 0 },
+      { 4, 128, 64, 2, 16, 32, 16, 0, 0, 0 },
+      { 4, 128, 64, 2, 16, 32, 0, 16, 0, 0 },
+      { 4, 128, 64, 2, 16, 32, 0, 0, 16, 0 },
+   };
+   for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+      const unsigned row = cases[i].x * cases[i].bpt, y = cases[i].y, z = cases[i].z;
+      unsigned sr = row + cases[i].src_pad, dr = row + cases[i].dst_pad;
+      struct mali_meta_surf s = S(a, n, cases[i].so, sr, sr * y);
+      struct mali_meta_surf d = S(b, n, cases[i].dst, dr, dr * y + cases[i].slice_pad);
+      memset(b, 0xcd, n);
+      memcpy(expected, b, n);
+      for (unsigned k = 0; k < z; k++)
+         for (unsigned j = 0; j < y; j++)
+            memcpy(expected + d.off + d.slice * k + dr * j, a + s.off + s.slice * k + sr * j, row);
+      struct mali_meta_list l = { 0 };
+      int r = mali_meta_plan_copy(&l, &d, &s, cases[i].bpt, cases[i].x, y, z);
+      CHECK(!r && l.n == 1, "dense plan %u", i);
+      if (!r && l.n == 1) {
+         const struct mali_meta_job *job = l.j;
+         CHECK(!!(job->push[10] & 4) == cases[i].vector, "dense selection %u", i);
+         if (cases[i].vector)
+            CHECK(job->push[6] == row * y * z / 16 && job->push[7] == 1 && job->push[8] == 1 &&
+                  job->push[9] == 16 && job->groups[0] == (row * y * z + 1023) / 1024, "dense grid %u", i);
+         run(&l);
+         CHECK(!memcmp(b, expected, n), "dense footprint %u", i);
+      }
+      mali_meta_list_free(&l);
+   }
+   free(a); free(b); free(expected);
+}
+
 static void t_fill_update(void)
 {
    uint8_t *b = mk(4096, 5), *e = malloc(4096);
@@ -383,6 +431,7 @@ int main(int argc, char **argv)
    t_compile(13);
    t_materialize();
    t_buffer_copy();
+   t_dense_copy();
    t_fill_update();
    t_narrow_rect();
    t_image_copy();

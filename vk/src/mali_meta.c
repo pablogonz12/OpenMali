@@ -93,6 +93,20 @@ plan_rect(struct mali_meta_list *l, const struct mali_meta_surf *dst, const stru
    } else {
       sb = db;   /* unused second binding of a constant fill: any valid memory */
    }
+   /* Only collapse dense copies. The descriptor spans above still cover exactly
+    * the source and destination bytes. Leave small jobs enough independent lanes. */
+   bool vector = false;
+   if (word && !cst && !((sb.va | db.va | soff | doff) & 15)) {
+      uint64_t row = (uint64_t)ex * bpt, slice = row * ey, bytes = slice * ez;
+      if (bytes >= 65536 && bytes <= UINT32_MAX && !(bytes & 15) &&
+          (ey == 1 || (src->row == row && dst->row == row)) &&
+          (ez == 1 || (src->slice == slice && dst->slice == slice))) {
+         vector = true;
+         ex = bytes / 16;
+         ey = ez = 1;
+         bpt = 16;
+      }
+   }
    struct mali_meta_job *j = list_add(l, MALI_META_COPY);
    if (!j)
       return -ENOMEM;
@@ -107,7 +121,7 @@ plan_rect(struct mali_meta_list *l, const struct mali_meta_surf *dst, const stru
    p[7] = ey;
    p[8] = ez;
    p[9] = bpt;
-   p[10] = (word ? 1u : 0u) | (cst ? 2u : 0u);
+   p[10] = (word ? 1u : 0u) | (cst ? 2u : 0u) | (vector ? 4u : 0u);
    if (cst)
       memcpy(&p[12], cst, 16);
    j->push_bytes = 64;

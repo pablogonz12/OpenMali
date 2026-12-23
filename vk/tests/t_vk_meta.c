@@ -2,7 +2,7 @@
 /* M12/M13 test: meta copies/blits/clears/resolve, events, timestamps through the ICD. Loader-free: dlopens the
  * ICD like t_queue --direct. One JSON line per case; exit 0 = all pass.
  *
- *   t_vk_compute --direct <icd.so> [--loop N] [--only buf|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts]
+ *   t_vk_meta --direct <icd.so> [--loop N] [--only buf|densecopy|fill|img|copyimg|blit|clearc|cleard|resolve|inpass|tiled_reject|argb8srgb|view3d2d|event|ts]
  *             [--spv-dir dir]
  * Pixel checks are skipped on the fake backend (MALI_BACKEND=fake): it renders nothing.
  * --loop N repeats the triangle case N times; --loop-reset reuses one command buffer via
@@ -227,6 +227,36 @@ case_buf(void)
    }
    rmbuf(&a); rmbuf(&b);
    report("buf", g_fake ? "results: fake backend" : NULL);
+   return 1;
+}
+
+static int
+case_densecopy(void)
+{
+   /* Rebased offsets, 4097 vectors and a partial last workgroup. */
+   const VkBufferCopy region = { 4112, 8224, 65552 };
+   const unsigned size = 81920;
+   struct buf a = {0}, b = {0};
+   TRY(mkbuf(&a, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+   TRY(mkbuf(&b, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+   for (int l = 0; l < g_loop; l++) {
+      uint8_t *pa = a.p, *pb = b.p;
+      for (unsigned i = 0; i < size; i++) pa[i] = (uint8_t)((i * 7 + l) ^ (i >> 8));
+      memset(pb, 0xee, size);
+      VkCommandBuffer cb = begin_cb();
+      CHECK(cb, "cb");
+      CmdCopyBuffer(cb, a.b, b.b, 1, &region);
+      CHECK(submit_wait(cb), "dense copy submit");
+      if (!g_fake) {
+         for (unsigned i = 0; i < size; i++) {
+            uint8_t want = i >= region.dstOffset && i < region.dstOffset + region.size ?
+                           pa[region.srcOffset + i - region.dstOffset] : 0xee;
+            CHECK(pb[i] == want, "dense byte %u got %u want %u", i, pb[i], want);
+         }
+      }
+   }
+   rmbuf(&a); rmbuf(&b);
+   report("densecopy", g_fake ? "results: fake backend" : NULL);
    return 1;
 }
 
@@ -1166,6 +1196,7 @@ main(int argc, char **argv)
 
    int ok = 1;
    if (CASE_ON("buf")) ok &= case_buf();
+   if (ok && g_only && CASE_ON("densecopy")) ok &= case_densecopy();
    if (ok && CASE_ON("fill")) ok &= case_fill();
    if (ok && CASE_ON("img")) ok &= case_img(0);
    if (ok && CASE_ON("copyimg")) ok &= case_img(1);
