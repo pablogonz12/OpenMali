@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 /* Bump when the lowering or the serialized layout changes. */
@@ -274,25 +275,34 @@ mkdirs(char *p)
 static void
 cache_store(const char *dir, const char *hex, const struct mali_compiled *c)
 {
-   char path[1024], tmp[1100], d2[1024];
-   snprintf(d2, sizeof d2, "%s", dir);
-   mkdirs(d2);
+   char path[1024], tmp[1100];
    snprintf(path, sizeof path, "%s/%s.bin", dir, hex);
    /* pid + a per-process sequence. Two workers storing the same key at the same time used to share "<path>.tmp<pid>":
     * one could truncate the file the other was writing and then rename half-written data into the cache (cache_load
-    * rejects it, so it cost a recompile rather than a wrong shader). "x" makes the create exclusive: a collision is an
+    * rejects it, so it cost a recompile rather than a wrong shader). O_EXCL makes the create exclusive: a collision is an
     * error we retry, never a silent truncation. The temporary is unlinked on every failure path below. */
+   const int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
    for (unsigned try_ = 0; try_ < 8; try_++) {
       snprintf(tmp, sizeof tmp, "%s.tmp%d.%u", path, (int)getpid(), atomic_fetch_add(&g_tmp_seq, 1));
-      FILE *f = fopen(tmp, "wbx");
-      if (f) {
+      int fd = open(tmp, flags, 0666);
+      /* Avoid one mkdir per path component on every new shader in an existing cache. */
+      if (fd < 0 && errno == ENOENT) {
+         char d2[1024];
+         snprintf(d2, sizeof d2, "%s", dir);
+         mkdirs(d2);
+         fd = open(tmp, flags, 0666);
+      }
+      if (fd >= 0) {
          struct mali_compiled h = *c;
          uint32_t magic = CACHE_MAGIC;
          h.bin = NULL; h.imm = NULL; h.cache_hit = 0;
-         int ok = fwrite(&magic, 4, 1, f) == 1 && fwrite(&h, sizeof h, 1, f) == 1 &&
-                  fwrite(c->bin, 1, c->bin_size, f) == c->bin_size &&
-                  (!c->nimm || fwrite(c->imm, sizeof *c->imm, c->nimm, f) == c->nimm);
-         ok = (fclose(f) == 0) && ok;
+         size_t imm_size = c->nimm * sizeof *c->imm;
+         const struct iovec entry[] = {
+            { &magic, sizeof magic }, { &h, sizeof h }, { c->bin, c->bin_size }, { c->imm, imm_size },
+         };
+         ssize_t bytes = writev(fd, entry, 4);
+         int ok = bytes >= 0 && (size_t)bytes == sizeof magic + sizeof h + c->bin_size + imm_size;
+         ok = (close(fd) == 0) && ok;
          if (ok && rename(tmp, path) == 0) atomic_fetch_add(&g_stores, 1);
          else unlink(tmp);
          return;
@@ -307,21 +317,25 @@ cache_load(const char *dir, const char *hex, struct mali_compiled *c)
 {
    char path[1024];
    snprintf(path, sizeof path, "%s/%s.bin", dir, hex);
-   FILE *f = fopen(path, "rb");
-   if (!f) return 0;
+   int fd = open(path, O_RDONLY | O_CLOEXEC);
+   if (fd < 0) return 0;
    uint32_t magic = 0;
    struct mali_compiled h;
-   int ok = fread(&magic, 4, 1, f) == 1 && magic == CACHE_MAGIC && fread(&h, sizeof h, 1, f) == 1 &&
+   /* Read straight into the result buffers, with no stdio buffer or implicit padding after the magic.
+    * A short read is a cache miss. Check EOF separately so a short read cannot hide trailing bytes. */
+   const struct iovec header[] = { { &magic, sizeof magic }, { &h, sizeof h } };
+   int ok = readv(fd, header, 2) == sizeof magic + sizeof h && magic == CACHE_MAGIC &&
             h.bin_size < (64u << 20) && h.nimm < (1u << 20);
    if (ok) {
+      size_t imm_size = h.nimm * sizeof *h.imm;
       h.bin = malloc(h.bin_size ? h.bin_size : 1);
       h.imm = malloc((h.nimm ? h.nimm : 1) * sizeof *h.imm);
-      ok = h.bin && h.imm && fread(h.bin, 1, h.bin_size, f) == h.bin_size &&
-           (!h.nimm || fread(h.imm, sizeof *h.imm, h.nimm, f) == h.nimm);
-      if (ok) { char x; ok = fread(&x, 1, 1, f) == 0; }   /* no trailing bytes */
+      const struct iovec payload[] = { { h.bin, h.bin_size }, { h.imm, imm_size } };
+      char x;
+      ok = h.bin && h.imm && readv(fd, payload, 2) == (ssize_t)(h.bin_size + imm_size) && read(fd, &x, 1) == 0;
       if (!ok) { free(h.bin); free(h.imm); }
    }
-   fclose(f);
+   close(fd);
    if (!ok) return 0;
    h.cache_hit = 1;
    *c = h;
