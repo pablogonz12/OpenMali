@@ -11,6 +11,7 @@
 #include "vk_format.h"
 #include "vk_util.h"
 
+#include <pthread.h>
 #include <string.h>
 
 /* Only the v10 (G610), v11 (G615) and v13 (G925) tables are linked; pan_format_table() would pull in every arch. */
@@ -123,12 +124,10 @@ format_get_ycbcr(unsigned arch, struct mali_fmt *o)
    return true;
 }
 
-bool
-mali_format_get(unsigned arch, VkFormat f, struct mali_fmt *o)
+static bool
+build_core_format(unsigned arch, VkFormat f, struct mali_fmt *o)
 {
    memset(o, 0, sizeof *o);
-   if (f == MALI_YCBCR_FORMAT) return arch >= 10 && arch <= 14 && format_get_ycbcr(arch, o);
-   if (arch < 10 || arch > 14 || f < FMT_FIRST || f > FMT_LAST) return false;
    enum pipe_format p = vk_format_to_pipe_format(f);
    if (fmt_skipped(f, p)) return false;
 
@@ -235,6 +234,51 @@ mali_format_get(unsigned arch, VkFormat f, struct mali_fmt *o)
    }
    if (!(o->optimal | o->buffer)) return false;
    return true;
+}
+
+/* Only the linked pan_format and blend tables determine these rows. Leave usage,
+ * tiling and runtime switches such as the sample-count policy to the query. */
+struct format_table {
+   struct mali_fmt row[FMT_LAST + 1];
+   bool supported[FMT_LAST + 1];
+};
+
+static struct format_table formats10, formats11, formats13;
+
+static void
+init_formats(unsigned arch, struct format_table *t)
+{
+   for (unsigned f = FMT_FIRST; f <= FMT_LAST; f++)
+      t->supported[f] = build_core_format(arch, (VkFormat)f, &t->row[f]);
+}
+
+static void init_formats10(void) { init_formats(10, &formats10); }
+static void init_formats11(void) { init_formats(11, &formats11); }
+static void init_formats13(void) { init_formats(13, &formats13); }
+
+bool
+mali_format_get(unsigned arch, VkFormat f, struct mali_fmt *o)
+{
+   if (arch < 10 || arch > 14 || f < FMT_FIRST || f > FMT_LAST) {
+      memset(o, 0, sizeof *o);
+      return arch >= 10 && arch <= 14 && f == MALI_YCBCR_FORMAT && format_get_ycbcr(arch, o);
+   }
+
+   /* Keep the same architecture aliases as fmt_table and blend_table. */
+   static pthread_once_t once10 = PTHREAD_ONCE_INIT, once11 = PTHREAD_ONCE_INIT, once13 = PTHREAD_ONCE_INIT;
+   const struct format_table *t;
+   if (arch >= 13) {
+      pthread_once(&once13, init_formats13);
+      t = &formats13;
+   } else if (arch == 10) {
+      pthread_once(&once10, init_formats10);
+      t = &formats10;
+   } else {
+      pthread_once(&once11, init_formats11);
+      t = &formats11;
+   }
+   *o = t->row[f];
+   return t->supported[f];
 }
 
 unsigned
