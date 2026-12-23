@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* vk_sync type over sync_files from the kbase KCPU queue. The runtime's vk_sync_timeline (emulated
  * timeline semaphores) uses this as its point type. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "mali_queue.h"
 
 #include <errno.h>
@@ -173,6 +176,93 @@ mali_sync_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
    }
 }
 
+static VkResult
+wait_for_activity(struct vk_device *vk, uint32_t count, const struct vk_sync_wait *waits,
+                  uint64_t deadline)
+{
+   struct mali_device *dev = to_dev(vk);
+   /* Pin a bounded set across unlock. Recheck CPU signals under the
+    * lock so a publication between the last pass and sleep isn't lost. */
+   struct pollfd pf[64];
+   unsigned n = 0;
+   bool ready = false, partial = false;
+   pthread_mutex_lock(&dev->sync_lock);
+   for (uint32_t i = 0; i < count; i++) {
+      struct mali_sync *s = to_sync(waits[i].sync);
+      if (s->signaled) {
+         ready = true;
+         break;
+      }
+      if (s->fd < 0)
+         continue;
+      if (n == ARRAY_SIZE(pf)) {
+         partial = true;
+         break;
+      }
+      int fd = fcntl(s->fd, F_DUPFD_CLOEXEC, 0);
+      if (fd < 0) {
+         partial = true;
+         break;
+      }
+      pf[n++] = (struct pollfd){.fd = fd, .events = POLLIN};
+   }
+
+   /* All unsubmitted: sync_cv wakes on publication. All submitted:
+    * ppoll wakes on completion. When the two sources coexist or the
+    * snapshot is incomplete, rescan within 1 ms. Otherwise use the
+    * single-wait 100 ms bound for rechecking device loss. */
+   uint64_t now = now_ns();
+   uint64_t left = deadline > now ? deadline - now : 0;
+   uint64_t slice = partial || (n && n != count) ? 1000000ull : 100000000ull;
+   if (left < slice)
+      slice = left;
+   if (!ready && !n && slice) {
+      uint64_t end = now + slice;
+      struct timespec ts = {end / 1000000000ull, end % 1000000000ull};
+      pthread_cond_timedwait(&dev->sync_cv, &dev->sync_lock, &ts);
+   }
+   pthread_mutex_unlock(&dev->sync_lock);
+
+   int err = 0;
+   if (!ready && n && slice) {
+      struct timespec ts = {0, slice};
+      if (ppoll(pf, n, &ts, NULL) < 0 && errno != EINTR)
+         err = errno;
+   }
+   for (unsigned i = 0; i < n; i++)
+      close(pf[i].fd);
+   if (err)
+      return vk_errorf(vk, VK_ERROR_UNKNOWN, "fence group poll failed: %d", err);
+   return VK_SUCCESS;
+}
+
+/* Mesa otherwise implements WAIT_ANY by continuously polling every sync.
+ * Sleep between passes. Only mali_sync_wait decides completion, including
+ * the backend's fault checks and device-to-CPU cache maintenance. */
+static VkResult
+mali_sync_wait_many(struct vk_device *vk, uint32_t count, const struct vk_sync_wait *waits,
+                    enum vk_sync_wait_flags flags, uint64_t deadline)
+{
+   bool any = flags & VK_SYNC_WAIT_ANY;
+
+   for (;;) {
+      for (uint32_t i = 0; i < count; i++) {
+         VkResult r = mali_sync_wait(vk, waits[i].sync, waits[i].wait_value,
+                                     flags & ~VK_SYNC_WAIT_ANY, any ? 0 : deadline);
+         if (r != (any ? VK_TIMEOUT : VK_SUCCESS))
+            return r;
+      }
+      if (!any)
+         return VK_SUCCESS;
+      if (now_ns() >= deadline)
+         return VK_TIMEOUT;
+
+      VkResult r = wait_for_activity(vk, count, waits, deadline);
+      if (r != VK_SUCCESS)
+         return r;
+   }
+}
+
 /* Attach a fence (caller keeps ownership of fd; -1 = signalled). */
 static VkResult
 mali_sync_import_sync_file(struct vk_device *vk, struct vk_sync *sync, int sync_file)
@@ -240,13 +330,15 @@ mali_sync_export_sync_file(struct vk_device *vk, struct vk_sync *sync, int *sync
 const struct vk_sync_type mali_sync_type = {
    .size = sizeof(struct mali_sync),
    .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
-               VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL,
+               VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL |
+               VK_SYNC_FEATURE_WAIT_ANY,
    .init = mali_sync_init,
    .finish = mali_sync_finish,
    .signal = mali_sync_signal,
    .reset = mali_sync_reset,
    .move = mali_sync_move,
    .wait = mali_sync_wait,
+   .wait_many = mali_sync_wait_many,
    .import_sync_file = mali_sync_import_sync_file,
    .export_sync_file = mali_sync_export_sync_file,
 };
