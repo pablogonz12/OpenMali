@@ -266,6 +266,42 @@ test_pool_limits(unsigned arch)
 }
 
 static void
+test_batch_free(unsigned arch)
+{
+   printf("batch free and rollback, v%u\n", arch);
+   VkDescriptorSetLayoutBinding b = { .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1,
+                                      .stageFlags = VK_SHADER_STAGE_ALL };
+   struct mali_dsl *l = mk_layout(arch, 1, &b);
+   VkDescriptorPool p = mk_pool(arch, 8, b.descriptorType, 8, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+   VkDescriptorPool q = mk_pool(arch, 1, b.descriptorType, 1, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+   struct mali_dpool *pool = mali_dpool_from_handle(p);
+   VkDescriptorSet s[8], foreign;
+   CHECK(alloc_n(p, 8, l, s) == VK_SUCCESS, "batch setup");
+   CHECK(alloc_n(q, 1, l, &foreign) == VK_SUCCESS, "other pool setup");
+
+   /* Remove two neighbours, then their predecessor. Cross the tail and
+    * a foreign handle before returning to the middle of the pool. */
+   VkDescriptorSet batch[] = { s[2], VK_NULL_HANDLE, s[3], s[1], s[6], s[7], foreign, s[5] };
+   CHECK(mali_free_descriptor_sets(&g_dev, p, ARRAY_SIZE(batch), batch) == VK_SUCCESS, "batch free");
+   struct mali_dset *first = mali_dset_from_handle(s[0]), *last = mali_dset_from_handle(s[4]);
+   CHECK(pool->nsets == 2 && pool->sets == first && first->next == last && !last->next, "batch survivors");
+   CHECK(mali_dpool_from_handle(q)->sets == mali_dset_from_handle(foreign), "foreign set survives");
+
+   VkDescriptorSet refill[7];
+   CHECK(alloc_n(p, 7, l, refill) == VK_ERROR_OUT_OF_POOL_MEMORY, "fail after filling both gaps");
+   for (unsigned i = 0; i < ARRAY_SIZE(refill); i++)
+      CHECK(!refill[i], "rollback handle %u", i);
+   CHECK(pool->nsets == 2 && pool->sets == first && first->next == last && !last->next, "rollback preserves both survivors");
+   CHECK(alloc_n(p, 6, l, refill) == VK_SUCCESS, "refill both gaps");
+   const unsigned slots[] = { 1, 2, 3, 5, 6, 7 };
+   for (unsigned i = 0; i < ARRAY_SIZE(slots); i++)
+      CHECK(refill[i] && mali_dset_from_handle(refill[i])->off == slots[i] * MALI_DESC_SLOT_SIZE, "refill offset %u", i);
+   mali_destroy_descriptor_pool(&g_dev, q, NULL);
+   mali_destroy_descriptor_pool(&g_dev, p, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+}
+
+static void
 test_write_copy(unsigned arch)
 {
    printf("write spill, copy, dynamic, null, v%u\n", arch);
@@ -664,6 +700,7 @@ main(int argc, char **argv)
    test_pool();
    for (unsigned a = 11; a <= 13; a += 2) {
       test_pool_limits(a);
+      test_batch_free(a);
       test_write_copy(a);
       test_inline_template_imm(a);
    }

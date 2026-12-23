@@ -376,12 +376,18 @@ VkResult
 mali_free_descriptor_sets(struct vk_device *dev, VkDescriptorPool h, uint32_t n, const VkDescriptorSet *sets)
 {
    struct mali_dpool *p = mali_dpool_from_handle(h);
+   struct mali_dset **l = &p->sets;
    for (uint32_t i = 0; i < n; i++) {
       struct mali_dset *s = mali_dset_from_handle(sets[i]);
       if (!s) continue;
-      struct mali_dset **l = &p->sets;
-      while (*l && *l != s) l = &(*l)->next;
-      if (!*l) continue;   /* not a live set of this pool (already freed, or another pool's): nothing to unlink or free */
+      /* After unlinking, the predecessor's link points at the next set in
+       * pool order. Reuse it for contiguous batches, including rollback
+       * behind a live prefix. Restart at the head for any other order. */
+      if (*l != s) {
+         l = &p->sets;
+         while (*l && *l != s) l = &(*l)->next;
+         if (!*l) continue;   /* not a live set of this pool */
+      }
       *l = s->next;
       p->nsets--;
       dset_free(dev, s);
