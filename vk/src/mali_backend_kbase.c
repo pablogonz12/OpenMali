@@ -52,6 +52,8 @@ struct mali_kdev {
    pthread_mutex_t bo_lock;
    struct kb_bo **bos;
    unsigned nbos, capbos;
+   /* Subsets of bos[] under bo_lock. A reader stays counted through unmap. */
+   unsigned nimports, nimport_readers;
    bool sync_all_pending;   /* M15: a write the front end could not pin to a BO: next device->CPU sync sweeps everything */
    struct {
       uint64_t calls, ns, ioctls, bytes, mapped, dirty, internal, imported, imported_bytes, other;
@@ -236,6 +238,17 @@ track_bo(struct mali_kdev *k, struct kb_bo *bo, bool add)
             k->bos[i] = k->bos[--k->nbos];
             break;
          }
+   }
+   /* A failed import registration returns above and releases the BO.
+    * Every live import therefore has exactly one matching removal. */
+   if (bo->imported) {
+      if (add) {
+         k->nimports++;
+      } else {
+         k->nimports--;
+         if (bo->import_cpu_reader)
+            k->nimport_readers--;
+      }
    }
    pthread_mutex_unlock(&k->bo_lock);
    return true;
@@ -487,6 +500,7 @@ kbase_bo_host_touch(struct mali_kdev *k, struct mali_bo *b)
    pthread_mutex_lock(&k->bo_lock);
    if (bo->imported && !bo->import_cpu_reader) {
       bo->import_cpu_reader = true;
+      k->nimport_readers++;
    }
    if (bo->imported && !bo->import_reader_ready)
       needs_invalidate = true;
@@ -559,18 +573,16 @@ kbase_bo_import_buffer_reader(struct mali_kdev *k, struct mali_bo *b)
 static bool
 kbase_has_observable_imports(struct mali_kdev *k)
 {
-   bool found = false;
-   const char *always = getenv("MALI_SYNC_IMPORTS_ALWAYS");
+   /* Both the queue precheck and the submit-locked recheck need this
+    * predicate. Neither needs to walk unrelated BOs or perform a sync. */
    pthread_mutex_lock(&k->bo_lock);
-   for (unsigned i = 0; i < k->nbos; i++) {
-      const struct kb_bo *bo = k->bos[i];
-      if (bo->imported && (bo->import_cpu_reader || (always && always[0] == '1'))) {
-         found = true;
-         break;
-      }
-   }
+   bool imports = k->nimports != 0;
+   bool readers = k->nimport_readers != 0;
    pthread_mutex_unlock(&k->bo_lock);
-   return found;
+   if (readers || !imports)
+      return readers;
+   const char *always = getenv("MALI_SYNC_IMPORTS_ALWAYS");
+   return always && always[0] == '1';
 }
 
 /* MALI_SYNC_DIRTY: vkUnmapMemory leaves dirty set until the next sync. */
