@@ -88,6 +88,40 @@ product_name(unsigned arch_major)
    }
 }
 
+/* GET_CPU_GPU_TIMEINFO's timestamp clock is GPU-global (kbase.h). Repeated
+ * instances on one thread can reuse its frequency, never a context or an fd.
+ * Match the opened node, including replacements at the same device number. */
+static uint64_t
+kbase_probe_timestamp_hz(struct kb_ctx *ctx, const struct mali_gpu_info *gpu, const struct stat *st)
+{
+   static _Thread_local struct calibration {
+      pid_t pid;
+      dev_t dev, rdev;
+      ino_t ino;
+      struct timespec ctime;
+      uint32_t gpu_id;
+      uint16_t major, minor;
+      uint64_t hz;
+   } last;
+
+   if (!st || !S_ISCHR(st->st_mode) || !st->st_dev || !st->st_ino || !st->st_rdev ||
+       (!st->st_ctim.tv_sec && !st->st_ctim.tv_nsec) || !gpu->gpu_id || !gpu->uapi_major) {
+      last.hz = 0;
+      return kb_timestamp_hz(ctx);
+   }
+
+   pid_t pid = getpid();
+   if (last.hz && last.pid == pid && last.dev == st->st_dev && last.rdev == st->st_rdev &&
+       last.ino == st->st_ino && last.ctime.tv_sec == st->st_ctim.tv_sec && last.ctime.tv_nsec == st->st_ctim.tv_nsec &&
+       last.gpu_id == gpu->gpu_id && last.major == gpu->uapi_major && last.minor == gpu->uapi_minor)
+      return last.hz;
+
+   /* A failed calibration returns zero and must be retried on the next probe. */
+   last = (struct calibration){pid, st->st_dev, st->st_rdev, st->st_ino, st->st_ctim,
+                               gpu->gpu_id, gpu->uapi_major, gpu->uapi_minor, kb_timestamp_hz(ctx)};
+   return last.hz;
+}
+
 static int
 kbase_probe(struct mali_gpu_info *out)
 {
@@ -108,7 +142,6 @@ kbase_probe(struct mali_gpu_info *out)
    out->core_count = __builtin_popcountll(p->shader_present);
    out->core_id_range = p->shader_present ? 64 - __builtin_clzll(p->shader_present) : 1;
    out->tls_threads = p->max_threads ? p->max_threads : 2048;
-   out->ts_hz = kb_timestamp_hz(ctx);
    out->uapi_major = major;
    out->uapi_minor = minor;
 
@@ -117,8 +150,10 @@ kbase_probe(struct mali_gpu_info *out)
    snprintf(out->name, sizeof(out->name), "%s MC%u", product_name(p->arch_major), out->core_count);
 
    struct stat st;
-   if (fstat(kb_fd(ctx), &st) == 0)   /* the descriptor actually probed: the path may have been replaced since */
+   bool have_stat = fstat(kb_fd(ctx), &st) == 0;
+   if (have_stat)   /* the descriptor actually probed: the path may have been replaced since */
       out->node_rdev = st.st_rdev;
+   out->ts_hz = kbase_probe_timestamp_hz(ctx, out, have_stat ? &st : NULL);
 
    kb_close(ctx); /* the probe holds no fd after returning */
    return 0;
