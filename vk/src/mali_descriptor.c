@@ -97,12 +97,27 @@ type_ok(VkDescriptorType t)
 #define MALI_MAX_INLINE_BYTES 256u
 static inline uint32_t inline_slots(uint32_t bytes) { return (bytes + MALI_DESC_SLOT_SIZE - 1) / MALI_DESC_SLOT_SIZE; }
 
+/* Built once per layout. Immutable sampler bytes are final, while each inline
+ * buffer header needs the address of its own set at allocation time. */
+struct mali_set_init {
+   uint32_t slot, inline_bytes;
+   struct mali_hw_desc sampler;
+};
+
+static bool
+immutable_binding(const VkDescriptorSetLayoutBinding *b)
+{
+   return (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+          b->pImmutableSamplers;
+}
+
 static void
 dsl_destroy(struct vk_device *dev, struct vk_descriptor_set_layout *l)
 {
    struct mali_dsl *d = container_of(l, struct mali_dsl, vk);
    vk_free(&dev->alloc, d->b);
-   vk_free(&dev->alloc, d->imm);
+   vk_free(&dev->alloc, d->init);
    vk_free(&dev->alloc, d->ycbcr);
    vk_object_free(dev, NULL, d);
 }
@@ -110,20 +125,27 @@ dsl_destroy(struct vk_device *dev, struct vk_descriptor_set_layout *l)
 VkResult
 mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayoutCreateInfo *ci, struct mali_dsl **out)
 {
-   uint32_t nb = 0, nimm = 0, nycbcr = 0;
+   uint32_t nb = 0, nycbcr = 0;
+   uint64_t nimm = 0, ninline = 0;
    for (uint32_t i = 0; i < ci->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &ci->pBindings[i];
       if (!type_ok(b->descriptorType)) return VK_ERROR_FEATURE_NOT_PRESENT;   /* inline uniform, accel structs: not supported */
       nb = MAX2(nb, b->binding + 1);
-      if (b->pImmutableSamplers) nimm += b->descriptorCount;
+      if (immutable_binding(b)) nimm += b->descriptorCount;
+      if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) ninline++;
    }
+   uint64_t ninit = nimm + ninline;
+   if (ninit > UINT32_MAX || ninit > SIZE_MAX / sizeof(struct mali_set_init) ||
+       nimm > SIZE_MAX / sizeof(struct vk_ycbcr_conversion_state))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    struct mali_dsl *d = vk_descriptor_set_layout_zalloc(dev, sizeof *d, ci);
    if (!d) return VK_ERROR_OUT_OF_HOST_MEMORY;
    d->vk.destroy = dsl_destroy;
    d->b = vk_zalloc(&dev->alloc, (nb ? nb : 1) * sizeof *d->b, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   d->imm = vk_zalloc(&dev->alloc, (nimm ? nimm : 1) * sizeof *d->imm, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (ninit)
+      d->init = vk_zalloc(&dev->alloc, ninit * sizeof *d->init, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    d->ycbcr = vk_zalloc(&dev->alloc, (nimm ? nimm : 1) * sizeof *d->ycbcr, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!d->b || !d->imm || !d->ycbcr) {
+   if (!d->b || (ninit && !d->init) || !d->ycbcr) {
       dsl_destroy(dev, &d->vk);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
@@ -177,10 +199,19 @@ mali_dsl_create(struct vk_device *dev, unsigned arch, const VkDescriptorSetLayou
          b->dyn_idx = d->dyn_count;
          d->dyn_count += b->count;
       }
-      if (src->pImmutableSamplers) {
+      if (b->inline_bytes) {
+         d->init[d->init_count++] = (struct mali_set_init){ .slot = b->slot, .inline_bytes = b->inline_bytes };
+      } else if (immutable_binding(src)) {
          b->imm_off = d->imm_count;
-         for (uint32_t k = 0; k < b->count; k++)
-            d->imm[d->imm_count++] = src->pImmutableSamplers[k];
+         d->imm_count += b->count;
+         for (uint32_t k = 0; k < b->count; k++) {
+            struct mali_hw_desc hw;
+            if (g_res && g_res->sampler && !g_res->sampler(src->pImmutableSamplers[k], &hw)) {
+               /* Sampler-only and combined bindings (including YCbCr) put the sampler last. */
+               uint32_t slot = b->slot + (k + 1) * b->stride - 1;
+               d->init[d->init_count++] = (struct mali_set_init){ .slot = slot, .sampler = hw };
+            }
+         }
       }
    }
    d->vk.dynamic_descriptor_count = d->dyn_count;
@@ -291,22 +322,6 @@ mali_reset_descriptor_pool(struct vk_device *dev, VkDescriptorPool h)
    return VK_SUCCESS;
 }
 
-static void
-write_immutable(struct mali_dset *s)
-{
-   const struct mali_dsl *l = s->layout;
-   for (uint32_t n = 0; n < l->nbindings; n++) {
-      const struct mali_lbinding *b = &l->b[n];
-      if (b->type == MALI_DT_NONE || b->imm_off == MALI_NO_IMM_SAMPLER || !g_res) continue;
-      for (uint32_t k = 0; k < b->count; k++) {
-         unsigned sub = b->type == MALI_DT_COMBINED_IMAGE_SAMPLER ? (b->ycbcr_planes ? b->ycbcr_planes : 1) : 0;
-         struct mali_hw_desc hw;
-         if (g_res->sampler(l->imm[b->imm_off + k], &hw) == 0)
-            memcpy(s->cpu + (size_t)(b->slot + k * b->stride + sub) * MALI_DESC_SLOT_SIZE, &hw, sizeof hw);
-      }
-   }
-}
-
 /* first fit between the sets (list sorted by offset) */
 static VkResult
 alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struct mali_dset **out)
@@ -338,13 +353,16 @@ alloc_set(struct vk_device *dev, struct mali_dpool *p, struct mali_dsl *l, struc
    s->va = p->va + at;
    s->arch = p->arch;
    if (bytes) memset(s->cpu, 0, bytes);   /* zero-capacity pool: s->cpu is NULL (memset(NULL, 0, 0) is UB) */
-   write_immutable(s);
-   for (uint32_t n = 0; n < l->nbindings; n++) {
-      const struct mali_lbinding *b = &l->b[n];
-      if (b->type == MALI_DT_NONE || !b->inline_bytes) continue;
-      struct mali_hw_desc hw;
-      mali_pack_buffer(p->arch, &hw, s->va + (uint64_t)(b->slot + 1) * MALI_DESC_SLOT_SIZE, b->inline_bytes);
-      memcpy(s->cpu + (size_t)b->slot * MALI_DESC_SLOT_SIZE, &hw, sizeof hw);
+   for (uint32_t n = 0; n < l->init_count; n++) {
+      const struct mali_set_init *init = &l->init[n];
+      size_t off = (size_t)init->slot * MALI_DESC_SLOT_SIZE;
+      if (init->inline_bytes) {
+         struct mali_hw_desc hw;
+         mali_pack_buffer(p->arch, &hw, s->va + off + MALI_DESC_SLOT_SIZE, init->inline_bytes);
+         memcpy(s->cpu + off, &hw, sizeof hw);
+      } else {
+         memcpy(s->cpu + off, &init->sampler, sizeof init->sampler);
+      }
    }
    s->next = *link;
    *link = s;

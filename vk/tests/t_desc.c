@@ -388,6 +388,68 @@ test_write_copy(unsigned arch)
    vk_descriptor_set_layout_unref(&g_dev, &l->vk);
 }
 
+static unsigned sampler_lookups;
+
+static int
+count_sampler(VkSampler s, struct mali_hw_desc *hw)
+{
+   sampler_lookups++;
+   mali_pack_sampler(11, hw, 1, 1, (uintptr_t)s);
+   return 0;
+}
+
+static int
+test_conversion(VkSampler s, struct vk_ycbcr_conversion_state *state)
+{
+   return (uintptr_t)s >= 5;
+}
+
+static void
+test_set_initializers(unsigned arch)
+{
+   struct mali_desc_res_ops ops = k_res;
+   ops.sampler = count_sampler;
+   ops.sampler_ycbcr = test_conversion;
+   mali_desc_set_res_ops(&ops);
+   sampler_lookups = 0;
+
+   VkSampler samplers[6];
+   for (unsigned i = 0; i < 6; i++)
+      samplers[i] = (VkSampler)(uintptr_t)(i + 1);
+   VkDescriptorSetLayoutBinding bindings[] = {
+      { 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, samplers + 4 },
+      { 63, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 36, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, samplers },
+      { 0, VK_DESCRIPTOR_TYPE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, samplers + 2 },
+      { 19, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, samplers },
+   };
+   struct mali_dsl *l = mk_layout(arch, ARRAY_SIZE(bindings), bindings);
+   CHECK(sampler_lookups == 6, "layout resolves only immutable sampler elements (%u)", sampler_lookups);
+   VkDescriptorPool pool = mk_pool(arch, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32, 0);
+   for (unsigned pass = 0; pass < 2; pass++) {
+      VkDescriptorSet sets[2];
+      CHECK(alloc_n(pool, 2, l, sets) == VK_SUCCESS, "allocate two sparse sets");
+      for (unsigned i = 0; i < 2; i++) {
+         struct mali_dset *s = mali_dset_from_handle(sets[i]);
+         /* Sampler-only, combined, two-plane combined, UBO with ignored
+          * sampler pointer, inline block. Verify the untouched slots too. */
+         struct mali_hw_desc expected[16] = { 0 };
+         const unsigned slots[] = { 3, 5, 0, 1, 8, 11 };
+         for (unsigned j = 0; j < ARRAY_SIZE(slots); j++)
+            mali_pack_sampler(11, &expected[slots[j]], 1, 1, j + 1);
+         mali_pack_buffer(arch, &expected[13], s->va + 14 * MALI_DESC_SLOT_SIZE, 36);
+         CHECK(s->bytes == sizeof expected && !memcmp(s->cpu, expected, sizeof expected),
+               "sparse set bytes, v%u pass %u set %u", arch, pass, i);
+         memset(s->cpu, 0xad, s->bytes);
+      }
+      mali_reset_descriptor_pool(&g_dev, pool);
+   }
+   CHECK(sampler_lookups == 6, "allocations repeated immutable sampler resolution (%u)", sampler_lookups);
+   mali_destroy_descriptor_pool(&g_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&g_dev, &l->vk);
+   mali_desc_set_res_ops(&k_res);
+}
+
 static void
 test_inline_template_imm(unsigned arch)
 {
@@ -662,7 +724,9 @@ main(int argc, char **argv)
    test_bytes(11);
    test_bytes(13);
    test_pool();
+   test_set_initializers(10);
    for (unsigned a = 11; a <= 13; a += 2) {
+      test_set_initializers(a);
       test_pool_limits(a);
       test_write_copy(a);
       test_inline_template_imm(a);

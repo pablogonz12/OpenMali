@@ -42,7 +42,8 @@ struct mali_dsl {
    struct vk_descriptor_set_layout vk;
    uint32_t nbindings, slot_count, dyn_count, imm_count;
    struct mali_lbinding *b;     /* nbindings entries */
-   VkSampler *imm;              /* immutable samplers */
+   struct mali_set_init *init;  /* only slots requiring nonzero initialization */
+   uint32_t init_count;
    struct vk_ycbcr_conversion_state *ycbcr;   /* conversion of each immutable sampler that has one (index = b->ycbcr_off + element), else NULL */
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(mali_dsl, vk.base, VkDescriptorSetLayout, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
