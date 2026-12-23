@@ -56,6 +56,9 @@ int mali_meta_plan_buffer_copy(struct mali_meta_list *l, const struct mali_meta_
 /* Constant fill: bpt <= 16 bytes of `cst` (4 words) replicated over the rectangle. */
 int mali_meta_plan_const(struct mali_meta_list *l, const struct mali_meta_surf *dst, uint32_t bpt, uint32_t ex, uint32_t ey, uint32_t ez,
                          const uint32_t cst[4]);
+/* Image clear: each layer contains samples surfaces separated by sample_stride bytes. */
+int mali_meta_plan_clear(struct mali_meta_list *l, const struct mali_meta_surf *dst, uint32_t bpt, uint32_t ex, uint32_t ey,
+                         uint32_t layers, uint32_t samples, uint64_t sample_stride, const uint32_t cst[4]);
 /* vkCmdFillBuffer: off and size multiples of 4. */
 int mali_meta_plan_fill(struct mali_meta_list *l, const struct mali_meta_surf *dst, uint64_t size, uint32_t value);
 /* vkCmdUpdateBuffer: size <= 65536, off multiple of 4. data is copied. */

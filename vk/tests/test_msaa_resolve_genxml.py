@@ -149,20 +149,19 @@ def choose_control(ps):
     matches = [p for p in ps if resolve_shape(p, 32, 4096)]
     require(len(matches)==1, 'explicit resolve control is missing or ambiguous')
     r = matches[0]
-    require(len(ps)==6 and ps[4] is r, 'expected four clear planes, one resolve and one readback')
+    require(len(ps)==3 and ps[1] is r, 'expected one four-plane clear, one resolve and one readback')
     require(r.src.length==16384 and r.dst.length==4096 and disjoint(r.src,r.dst),
             'explicit resolve bindings overlap or are incomplete')
-    # Confirm the existing public case actually cleared each plane before this
-    # shader and copies the very same single-sample target to its buffer after.
-    for i,p in enumerate(ps[:4]):
-        require(p.src==p.dst and p.dst.obj==r.src.obj and p.dst.length==4096 and
-                p.dst.address==r.src.address+i*4096 and p.args[4:11]==(128,16384,32,32,1,4,3) and
-                p.args[12]==0xff00ff00, 'case_resolve clear does not cover its four source planes')
-    rd=ps[5]
+    # One 32x32x4 pitched clear must write the entire resolve source.
+    # Check the launch as well as the arguments: four slices need 4096 lanes.
+    clear, _, rd = ps
+    require(clear.src == clear.dst == r.src and clear.wg == (64,1,1) and clear.groups == (64,1,1) and
+            len(clear.args) >= 13 and clear.args[:11] == (0,0,0,0,128,4096,32,32,4,4,3) and
+            clear.args[12] == 0xff00ff00, 'case_resolve clear does not cover its four source planes')
     require(rd.src==r.dst and rd.dst.length==4096 and disjoint(rd.dst,r.dst) and
             rd.args[:11]==(0,128,4096,0,128,4096,32,32,1,4,1),
             'case_resolve readback does not read the resolved destination')
-    require(all(p.shader==rd.shader for p in ps[:4]) and rd.shader != r.shader,
+    require(clear.shader == rd.shader and rd.shader != r.shader,
             'explicit resolve program not distinct from clear/copy program')
     return r.shader
 
@@ -190,10 +189,16 @@ ctrl = trace(control_trace, control=True)
 require(len(ctrl)==1 and ctrl[0][1]==1 and not ctrl[0][2], 'unexpected explicit control submission count or mode')
 ctrl_jobs = ctrl[0][3]
 shader = choose_control(ctrl_jobs)
-expect_failure(lambda: choose_control(ctrl_jobs[:3]+[ctrl_jobs[4]]+ctrl_jobs[4:]),
+clear, resolve, readback = ctrl_jobs
+expect_failure(lambda: choose_control([clear, resolve, resolve, readback]),
                'explicit resolve control is missing or ambiguous')
-expect_failure(lambda: choose_control(ctrl_jobs[:4]+ctrl_jobs[5:]),
+expect_failure(lambda: choose_control([clear, readback]),
                'explicit resolve control is missing or ambiguous')
+for damaged in (replace(clear, args=clear.args[:8]+(3,)+clear.args[9:]),
+                replace(clear, args=clear.args[:5]+(0,)+clear.args[6:]),
+                replace(clear, groups=(63,1,1))):
+    expect_failure(lambda: choose_control([damaged, resolve, readback]),
+                   'case_resolve clear does not cover its four source planes')
 
 paired = []
 for toggle in (0,1):
@@ -221,5 +226,6 @@ print(json.dumps(dict(resolve_commands_each_toggle=len(paired[0]), control='expl
     full_exec_bo_bytes=len(shader), dynamic_exec_bo_sha256=hashlib.sha256(shader).hexdigest(),
     distinct_source_destination_pairs=len(set(paired[0])), src_bytes=1048576,dst_bytes=262144,
     negative_controls=['missing executable page','missing FAU page','missing control','ambiguous control',
+                       'missing clear plane','zero clear stride','short clear launch',
                        'wrong executable','duplicate matching job','wrong order','short source','aliased destination'],
     physical_or_pixel_validation=False),indent=2))

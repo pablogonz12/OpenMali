@@ -146,6 +146,48 @@ mali_meta_plan_const(struct mali_meta_list *l, const struct mali_meta_surf *dst,
    return plan_rect(l, dst, NULL, bpt, ex, ey, ez, cst);
 }
 
+static uint64_t
+clear_groups(uint64_t elements)
+{
+   struct mali_meta_job j;
+   set_groups(&j, elements);
+   return (uint64_t)j.groups[0] * j.groups[1];
+}
+
+int
+mali_meta_plan_clear(struct mali_meta_list *l, const struct mali_meta_surf *dst, uint32_t bpt, uint32_t ex, uint32_t ey,
+                     uint32_t layers, uint32_t samples, uint64_t sample_stride, const uint32_t cst[4])
+{
+   if (samples == 1)
+      return mali_meta_plan_const(l, dst, bpt, ex, ey, layers, cst);
+
+   /* Consecutive sample surfaces, including across layer boundaries, are one
+    * pitched volume. Stay within one rebased 32-bit descriptor. A partially
+    * filled last grid row can be expensive: use two equal spans or the old
+    * per-sample jobs if a single dispatch would launch more workgroups. */
+   uint32_t batch = 1;
+   if (samples == 4 && layers <= UINT32_MAX / 4 && sample_stride <= UINT32_MAX &&
+       (layers == 1 || dst->slice == 4 * sample_stride) &&
+       (dst->off & 4095u) + 4 * sample_stride * layers <= UINT32_MAX - 3u) {
+      uint64_t n = (uint64_t)ex * ey * layers;
+      uint64_t single = clear_groups(n);
+      if (clear_groups(4 * n) <= 4 * single)
+         batch = 4;
+      else if (clear_groups(2 * n) <= 2 * single)
+         batch = 2;
+   }
+   for (uint32_t k = 0; k < samples; k += batch) {
+      struct mali_meta_surf d = *dst;
+      if (batch > 1)
+         d.slice = (uint32_t)sample_stride;
+      d.off += k * sample_stride * (batch > 1 ? layers : 1);
+      int r = mali_meta_plan_const(l, &d, bpt, ex, ey, layers * batch, cst);
+      if (r)
+         return r;
+   }
+   return 0;
+}
+
 int
 mali_meta_plan_fill(struct mali_meta_list *l, const struct mali_meta_surf *dst, uint64_t size, uint32_t value)
 {
