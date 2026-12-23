@@ -4,6 +4,7 @@
 #include "../src/mali_crc.h"
 #include "../src/mali_rtfmt_tab.h"
 #include "../../libkbase/include/kbase_draw.h"
+#include "vk_format.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -338,6 +339,41 @@ test_texel_buffer(unsigned arch)
    CHECK(d.w[1] == 256 && d.w[2] == 0x00400000u && d.w[3] == 0x7f00 && d.w[4] == 16 && d.w[7] == f.hw, "texel words");
 }
 
+/* A warm format query should no longer need to translate VkFormat through Mesa.
+ * Count translations in the host binary only, without a timing threshold. */
+static unsigned rgba8_translations;
+enum pipe_format __real_vk_format_to_pipe_format(VkFormat format);
+enum pipe_format __wrap_vk_format_to_pipe_format(VkFormat format);
+enum pipe_format
+__wrap_vk_format_to_pipe_format(VkFormat format)
+{
+   if (format == VK_FORMAT_R8G8B8A8_UNORM)
+      rgba8_translations++;
+   return __real_vk_format_to_pipe_format(format);
+}
+
+static void
+test_format_reuse(void)
+{
+   static const unsigned archs[] = { 10, 11, 13 };
+   struct mali_fmt f;
+   for (unsigned i = 0; i < ARRAY_SIZE(archs); i++) {
+      unsigned arch = archs[i], before = rgba8_translations;
+      CHECK(mali_format_get(arch, VK_FORMAT_R8G8B8A8_UNORM, &f), "v%u first lookup", arch);
+      CHECK(rgba8_translations > before, "v%u reused another architecture's row", arch);
+   }
+   unsigned warm = rgba8_translations;
+   for (unsigned arch = 10; arch <= 14; arch++) {
+      CHECK(mali_format_get(arch, MALI_YCBCR_FORMAT, &f) && f.ycbcr && f.nplanes == 2, "v%u NV12", arch);
+      CHECK(mali_format_get(arch, VK_FORMAT_R8G8B8A8_UNORM, &f) && f.hw == KB_PIXFMT_RGBA8 &&
+            !f.ycbcr && f.nplanes == 1, "v%u warm lookup", arch);
+   }
+   CHECK(rgba8_translations == warm, "warm lookup rebuilt RGBA8");
+   CHECK(!mali_format_get(9, VK_FORMAT_R8G8B8A8_UNORM, &f) && !f.hw, "invalid low arch");
+   CHECK(!mali_format_get(15, MALI_YCBCR_FORMAT, &f) && !f.ycbcr, "invalid high arch");
+   CHECK(!mali_format_get(13, VK_FORMAT_MAX_ENUM, &f) && !f.nplanes, "invalid high format");
+}
+
 static void
 test_format_table(unsigned arch)
 {
@@ -455,6 +491,7 @@ test_crc_groundwork(void)
 int
 main(int argc, char **argv)
 {
+   test_format_reuse();
    test_crc_groundwork();
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "-v")) g_verbose = 1;

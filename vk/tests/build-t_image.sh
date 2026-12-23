@@ -29,6 +29,6 @@ eval "$CC -w -I$D/libkbase/include -c $D/libkbase/src/draw.c -o $OUT/kb_draw.o" 
 wait
 # shellcheck disable=SC2086
 c++ -o "$OUT/t_image" "$OUT/t_image.o" "$OUT/mali_bc.o" "$OUT/mali_format.o" "$OUT/mali_image.o" "$OUT/mali_buffer.o" "$OUT/mali_sampler.o" \
-  "$OUT/mali_descriptor.o" "$OUT/kb_draw.o" -Wl,--start-group $LIBS -Wl,--end-group $SYS
+  "$OUT/mali_descriptor.o" "$OUT/kb_draw.o" -Wl,--wrap=vk_format_to_pipe_format -Wl,--start-group $LIBS -Wl,--end-group $SYS
 cd "$D/.."
 timeout -k 5 120 "$OUT/t_image" "$@"
